@@ -34,6 +34,8 @@ pub enum AcpError {
     EmptyReply,
     #[error("请求已取消")]
     Cancelled,
+    #[error("无效的沙箱目录")]
+    InvalidSandbox,
     #[error("找不到会话")]
     UnknownConversation,
 }
@@ -83,6 +85,8 @@ pub struct AcpSendRequest {
     pub arguments: String,
     pub model: String,
     pub thought_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_dir: Option<String>,
     pub parts: Vec<PromptPart>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,8 @@ pub struct AcpConversationOpenRequest {
     pub arguments: String,
     pub model: String,
     pub thought_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_dir: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

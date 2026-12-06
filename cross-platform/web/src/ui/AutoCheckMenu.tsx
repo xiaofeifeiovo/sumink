@@ -7,7 +7,7 @@ import { copy } from './copy';
 import { AutoCheckIcon, ChevronDownIcon, RefreshIcon, WarningIcon } from './icons';
 import { Popover } from './Popover';
 import { keepFocus } from './ToolPopovers';
-import { useAi, useAiSettings } from './useAi';
+import { useAi, useAiSettings, useReferences } from './useAi';
 
 export type AutoCheckVisual = 'off' | 'on' | 'busy' | 'error';
 
@@ -90,7 +90,10 @@ function Info({ children, tone }: { children: ReactNode; tone?: 'error' }) {
 export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => void }) {
   const snapshot = useAi(ai);
   const settings = useAiSettings(ai);
+  const refs = useReferences(ai);
   const checker = ai.checker;
+  // Attached material is used by every check (L0 map + the reader's page fixed per open page).
+  const banner = refs.items.length > 0 ? <Info>{copy.reference.autoCheckBanner(refs.items.map((i) => i.name).join('、'))}</Info> : null;
   const act = (fn: () => void) => () => {
     fn();
     onDone();
@@ -138,6 +141,7 @@ export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => 
 
   return (
     <div className="menu menu--autocheck" role="menu">
+      {banner}
       {stage && (
         <Section title={copy.autoCheck.sectionChecking}>
           {stage.kind === 'transcribingPage' && <Info>{copy.autoCheck.fixingPageNote}</Info>}

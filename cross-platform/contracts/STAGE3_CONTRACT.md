@@ -50,9 +50,10 @@ Built-in preset IDs (matching macOS `AISettings.swift`):
 
 ### 2.4 `AcpTargetRequest`, `AcpSendRequest`, `AcpConversation*`
 - `AcpTargetRequest`: `{ "command": string, "arguments": string }`
-- `AcpSendRequest`: `{ "command": string, "arguments": string, "model": string, "thoughtLevel": string, "parts": PromptPart[] }`
-- `AcpConversationOpenRequest`: `{ "command": string, "arguments": string, "model": string, "thoughtLevel": string }`
+- `AcpSendRequest`: `{ "command": string, "arguments": string, "model": string, "thoughtLevel": string, "parts": PromptPart[], "sandboxDir"?: string | null }`
+- `AcpConversationOpenRequest`: `{ "command": string, "arguments": string, "model": string, "thoughtLevel": string, "sandboxDir"?: string | null }`
 - `AcpConversationSendRequest`: `{ "conversationId": string, "parts": PromptPart[] }`
+- `sandboxDir` note: optional per-document read-only reference copy (`$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref`, built by `prepare_acp_sandbox`). Only honored by the local desktop Tauri client; `sumink-acp` canonicalizes and verifies it lies strictly under `$TMPDIR/Sumink-ACP/docs/` before granting read-only `session/request_permission` (`read`/`search`/`glob`/`grep`) on paths strictly inside it. Remote Companion Bridge routes always strip `sandboxDir` to `null`.
 
 ### 2.5 `OpenAiProxyRequest` & `OpenAiProxyResponse`
 - Request:
@@ -88,6 +89,14 @@ Built-in preset IDs (matching macOS `AISettings.swift`):
 }
 ```
 
+### 2.7 Reference Material & ACP Sandbox DTOs (Desktop Tauri IPC)
+- `ReferenceFileDto`: `{ "path": string, "name": string, "kind": "pdf" | "markdown" | "text", "size": number, "sha256": string, "relativePath"?: string | null, "rootPath"?: string | null }`
+- `ReferenceFolderDto`: `{ "path": string, "name": string }`
+- `ReferenceScanDto` (`ReferenceScanResult`): `{ "files": ReferenceFileDto[], "truncated": boolean, "skippedCount": number, "skipped": string[] }`
+- `SandboxEntry` (`AcpSandboxEntry`): `{ "refId": string, "sourcePath": string, "relativePath": string }`
+- `SandboxDto` (`AcpSandboxResult`): `{ "sandboxDir": string, "files": Array<{ "refId": string, "relativePath": string, "size": number, "sha256": string }>, "skipped": string[], "totalBytes": number }`
+- Shared hard limits (`references.rs` & `platform/types.ts` `REFERENCE_LIMITS`): allowed extensions `.pdf/.md/.markdown/.txt/.tex`, symlinks never followed, max folder depth `3`, max files `40`, max reference file size `50 MB`, max sandbox total `150 MB`; `read_image_bytes` max image size `25 MB` (`.png/.jpg/.jpeg/.gif/.webp/.heic/.heif/.bmp/.avif/.tif/.tiff`, symlinks rejected).
+
 ## 3. Local Companion Bridge REST API (`sumink-bridge`)
 - Default port: `18420`, default bind `127.0.0.1:18420` (optional `--lan` binds `0.0.0.0:<port>`).
 - CORS headers on every response (including `OPTIONS` preflight returning `204 No Content`):
@@ -99,8 +108,8 @@ Built-in preset IDs (matching macOS `AISettings.swift`):
   - `GET /health` (unauthenticated) -> `{ "ok": true, "name": "Sumink Bridge", "version": "0.1.0", "requiresAuth": true }`
   - `GET /v1/presets` -> `{ "presets": AcpPresetDto[] }`
   - `POST /v1/acp/catalog` (body `AcpTargetRequest`) -> `AcpModelCatalog`
-  - `POST /v1/acp/send` (body `AcpSendRequest`) -> `{ "text": string }`
-  - `POST /v1/acp/conversations` (body `AcpConversationOpenRequest`) -> `{ "conversationId": string }`
+  - `POST /v1/acp/send` (body `AcpSendRequest`, `sandboxDir` is always stripped to `null` by the Bridge) -> `{ "text": string }`
+  - `POST /v1/acp/conversations` (body `AcpConversationOpenRequest`, `sandboxDir` is always stripped to `null` by the Bridge) -> `{ "conversationId": string }`
   - `POST /v1/acp/conversations/{id}/send` (body `{ "parts": PromptPart[] }`) -> `{ "text": string }`
   - `DELETE /v1/acp/conversations/{id}` -> `{ "ok": true }`
   - `POST /v1/openai/proxy` (body `OpenAiProxyRequest`) -> `OpenAiProxyResponse`
@@ -129,8 +138,22 @@ Command names invoked from `web/src/platform/tauriAdapter.ts` via Tauri `invoke`
 - `file_save_text` (`{ path?: string | null, suggestedName: string, filterName: string, extensions: string[], content: string }`) -> `{ path: string, name: string } | null`
 - `file_save_sibling_markdown` (`{ boardPath: string, content: string }`) -> `{ path: string, name: string }`
 - `file_save_bytes` (`{ suggestedName: string, filterName: string, extensions: string[], bytes: number[] }`) -> `{ path: string, name: string } | null`
-- `export_pdf_native` (`{ boardJson: string, options?: PdfExportOptions }`) -> `number[] | null`
+- `export_pdf_native` (`{ boardJson: string, options?: PdfExportOptions | null }`) -> `number[] | null` (`PdfExportOptions` accepts optional `overlayImages?: BoardImageRecord[]` painted in the foreground above ink for pinned notes)
 - `take_pending_open_files` -> `string[]`
-- Window events emitted by Rust:
+- `pick_reference_files` -> `ReferenceScanDto`
+- `pick_reference_folder` -> `ReferenceFolderDto | null` (desktop only; mobile returns unsupported error)
+- `scan_reference_sources` (`{ roots: string[] }`) -> `ReferenceScanDto`
+- `read_reference_bytes` (`{ path: string, maxBytes?: number | null }`) -> `ArrayBuffer` (`tauri::ipc::Response` raw binary body; regular non-symlink reference file, capped at `50 MB`)
+- `read_image_bytes` (`{ path: string, maxBytes?: number | null }`) -> `ArrayBuffer` (`tauri::ipc::Response` raw binary body for desktop native drag-and-drop image import; regular non-symlink image file, capped at `25 MB`)
+- `create_board_file` (`{ suggestedDir?: string | null, suggestedName: string, content: string }`) -> `SavedFile | null`
+- `suggest_board_name` (`{ dir: string, refStem: string, refExt?: string | null }`) -> `string`
+- `prepare_acp_sandbox` (`{ docHash: string, entries: SandboxEntry[] }`) -> `SandboxDto` (desktop only; atomically builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` with read-only copies and `manifest.json`)
+- `cleanup_acp_sandbox` (`{ docHash: string }`) -> `void` (idempotent)
+- `compute_relative_path` (`{ boardPath: string, targetPath: string }`) -> `string | null`
+- `resolve_reference_path` (`{ boardPath?: string | null, relPath?: string | null, absPath?: string | null }`) -> `string | null`
+- `reveal_in_folder` (`{ path: string }`) -> `void` (desktop only)
+- `menu_set_enabled` (`{ action: MenuAction, enabled: boolean }`) -> `void` (desktop only; no-op on mobile or unknown action)
+- Window events emitted by Rust / Tauri webview:
   - `sumink://open-file` payload `{ path: string }`
-  - `sumink://menu-action` payload `{ action: "new" | "open" | "save" | "save-as" | "export-png" | "export-pdf" | "settings" | "toggle-grid" | "toggle-blocks" | "formula" | "document" | "segment" | "toggle-autocheck" | "shortcuts" }`
+  - `sumink://menu-action` payload `{ action: MenuAction }` where `MenuAction` is the 19-member union (`menu.rs` `MENU_ACTIONS` & `platform/types.ts` `MENU_ACTIONS`): `"new" | "new-in-folder" | "new-from-reference" | "open" | "save" | "save-as" | "export-png" | "export-pdf" | "settings" | "toggle-grid" | "toggle-blocks" | "toggle-reference-panel" | "formula" | "ask-selection" | "ask-history" | "document" | "segment" | "toggle-autocheck" | "shortcuts"`
+  - Tauri built-in native drag-and-drop events (`tauri://drag-enter`, `tauri://drag-over`, `tauri://drag-drop`, `tauri://drag-leave`) with real filesystem `paths` and physical-pixel `position` (converted to CSS pixels in `tauriAdapter.ts`)

@@ -39,10 +39,16 @@ export interface InputCommands {
   showShortcuts(): void;
   // Stage 2 (optional so the canvas also runs without the AI layer).
   exportPdf?(): void;
-  /** ⇧⌘L: enter / leave 局部转换 capture. */
-  toggleFormulaCapture?(): void;
-  /** A capture box was released (canvas coordinates). */
-  captureFormula?(rect: Rect): void;
+  /** ⇧⌘L: 选区转 LaTeX (no selection: lasso + hint). */
+  convertSelectionLatex?(): void;
+  /** Q / ⌘K: 对选区提问 (no selection: lasso + hint). */
+  askSelection?(): void;
+  /** ⌘N (desktop only; browsers reserve it). */
+  newBoard?(): void;
+  /** ⇧⌘N (desktop only). */
+  newFromReference?(): void;
+  /** A floating panel (提问框, 回答, 预览…) is open: Q stays a plain key. */
+  isOverlayOpen?(): boolean;
   /** ⇧⌘K. */
   checkLatest?(): void;
   /** ⌘,. */
@@ -195,6 +201,16 @@ export class InputController {
 
   private set gesture(g: Gesture | null) {
     this.interaction.gesture = g;
+    // Exposed to the DOM layers above the canvas (selection capsule hides during a gesture; a
+    // palm touching a floating button while the pen writes is ignored).
+    const ds = this.stage.dataset;
+    if (g) {
+      ds.gesture = g.kind;
+      ds.gesturePointer = this.activeType ?? '';
+    } else {
+      delete ds.gesture;
+      delete ds.gesturePointer;
+    }
   }
 
   private get gesture(): Gesture | null {
@@ -234,6 +250,7 @@ export class InputController {
       // Synthetic events can't be captured.
     }
     this.activeType = e.pointerType;
+    this.stage.dataset.gesturePointer = e.pointerType;
     const screen = this.toScreen(e.clientX, e.clientY);
 
     const panByTouch = e.pointerType === 'touch' && this.store.prefs.palmRejection;
@@ -266,12 +283,6 @@ export class InputController {
   private startTool(e: PointerEvent, p: Point): void {
     const store = this.store;
     const scale = this.scale;
-    if (store.capturingFormula) {
-      this.gesture = { kind: 'capture', pointerId: e.pointerId, start: p, current: p };
-      this.renderer.invalidate(Layer.overlay);
-      this.updateCursor();
-      return;
-    }
     switch (store.tool) {
       case 'pen': {
         store.clearSelection();
@@ -419,7 +430,6 @@ export class InputController {
         break;
       }
       case 'rect':
-      case 'capture':
         g.current = p;
         this.renderer.invalidate(Layer.overlay);
         break;
@@ -593,17 +603,6 @@ export class InputController {
           store.commit(translateItems(this.engine, store.board, [...g.ids], 0, g.delta), g.delta > 0 ? 'insertSpace' : 'removeSpace');
         }
         break;
-      case 'capture': {
-        if (cancelled) break;
-        const r: Rect = {
-          x: Math.min(g.start.x, g.current.x),
-          y: Math.min(g.start.y, g.current.y),
-          width: Math.abs(g.current.x - g.start.x),
-          height: Math.abs(g.current.y - g.start.y),
-        };
-        if (Math.max(r.width, r.height) * scale >= TAP_SCREEN_EXTENT) this.commands.captureFormula?.(r);
-        break;
-      }
       case 'pan':
         break;
     }
@@ -681,14 +680,31 @@ export class InputController {
         this.commands.exportPdf();
         return;
       }
-      if ((key === 'l' || code === 'KeyL') && e.shiftKey && this.commands.toggleFormulaCapture) {
+      if ((key === 'l' || code === 'KeyL') && e.shiftKey && this.commands.convertSelectionLatex) {
         e.preventDefault();
-        if (!this.gesture) this.commands.toggleFormulaCapture();
+        if (!this.gesture) this.commands.convertSelectionLatex();
         return;
       }
       if ((key === 'k' || code === 'KeyK') && e.shiftKey && this.commands.checkLatest) {
         e.preventDefault();
         this.commands.checkLatest();
+        return;
+      }
+      // ⌘K (never ⇧⌘K, handled above): ask about the selection.
+      if ((key === 'k' || code === 'KeyK') && !e.shiftKey && this.commands.askSelection) {
+        e.preventDefault();
+        if (!this.gesture) this.commands.askSelection();
+        return;
+      }
+      if ((key === 'n' || code === 'KeyN') && this.commands.newBoard) {
+        // Desktop only (the app passes these commands only where the browser does not own ⌘N).
+        if (e.shiftKey && this.commands.newFromReference) {
+          e.preventDefault();
+          this.commands.newFromReference();
+        } else if (!e.shiftKey) {
+          e.preventDefault();
+          this.commands.newBoard();
+        }
         return;
       }
       if ((key === ',' || code === 'Comma') && !e.shiftKey && this.commands.openSettings) {
@@ -733,13 +749,18 @@ export class InputController {
       return;
     }
     if (key === 'escape') {
-      if (this.gesture && (this.gesture.kind === 'lasso' || this.gesture.kind === 'rect' || this.gesture.kind === 'capture')) this.cancelGesture();
-      if (store.capturingFormula) store.setCapturingFormula(false);
+      if (this.gesture && (this.gesture.kind === 'lasso' || this.gesture.kind === 'rect')) this.cancelGesture();
       store.clearSelection();
       return;
     }
     if (key === '?') {
       this.commands.showShortcuts();
+      return;
+    }
+    if ((key === 'q' || code === 'KeyQ') && this.commands.askSelection) {
+      if (e.repeat || this.gesture || this.commands.isOverlayOpen?.()) return;
+      e.preventDefault();
+      this.commands.askSelection();
       return;
     }
     const tool = TOOL_KEYS[key] ?? TOOL_KEYS[code.replace(/^Key/, '').toLowerCase()];
@@ -802,7 +823,6 @@ export class InputController {
     let cursor: string;
     const overButton = !g && hover && this.commands.autoCheckButtonAt?.(hover);
     if (overButton) cursor = 'default';
-    else if (g?.kind === 'capture' || (!g && store.capturingFormula && !this.interaction.spaceDown)) cursor = 'crosshair';
     else if (g?.kind === 'pan' || g?.kind === 'move') cursor = 'grabbing';
     else if (g?.kind === 'resize') cursor = resizeCursor(g.corner);
     else if (this.interaction.spaceDown) cursor = 'grab';

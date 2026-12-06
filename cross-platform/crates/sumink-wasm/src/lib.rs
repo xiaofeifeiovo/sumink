@@ -519,6 +519,8 @@ struct DecodedBoard<'a> {
     groups: &'a [BlockGroup],
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_check: Option<&'a AutoCheckState>,
+    #[serde(flatten)]
+    extensions: core::BoardExtensions,
 }
 
 fn has_auto_check(s: &AutoCheckState) -> bool {
@@ -528,28 +530,29 @@ fn has_auto_check(s: &AutoCheckState) -> bool {
 /// Decodes `.sumink` v1/v2 JSON into a `BoardState`. An empty auto-check state is omitted.
 #[wasm_bindgen(js_name = decodeSuminkJson)]
 pub fn decode_sumink_json(json: &str) -> JsResult<JsValue> {
-    let (board, state) =
-        core::decode_with_auto_check(json).map_err(|e| JsError::new(&e.to_string()))?;
+    let (board, state, extensions) =
+        core::decode_full(json).map_err(|e| JsError::new(&e.to_string()))?;
     to_js(&DecodedBoard {
         strokes: &board.strokes,
         images: &board.images,
         labels: &board.labels,
         groups: &board.groups,
         auto_check: has_auto_check(&state).then_some(&state),
+        extensions,
     })
 }
 
 /// Encodes the board (with image bytes set via [`BoardHandle::set_image_data`]) and the optional
 /// auto-check state (`undefined` = none) as `.sumink` v2 JSON.
 #[wasm_bindgen(js_name = encodeSuminkJson)]
-pub fn encode_sumink_json(board: &BoardHandle, auto_check: JsValue) -> JsResult<String> {
-    let encoded = if auto_check.is_undefined() || auto_check.is_null() {
-        core::encode_json(&board.board)
-    } else {
-        let state: AutoCheckState = from_js(auto_check)?;
-        core::encode_with_auto_check(&board.board, &state)
-    };
-    encoded.map_err(|e| JsError::new(&e.to_string()))
+pub fn encode_sumink_json(
+    board: &BoardHandle,
+    auto_check: JsValue,
+    extensions: Option<JsValue>,
+) -> JsResult<String> {
+    let state = from_js_or_default(auto_check)?;
+    let extensions = from_js_or_default(extensions.unwrap_or(JsValue::UNDEFINED))?;
+    core::encode_full(&board.board, &state, &extensions).map_err(|e| JsError::new(&e.to_string()))
 }
 
 // MARK: - Stage 2: vector PDF
@@ -559,6 +562,8 @@ pub fn encode_sumink_json(board: &BoardHandle, auto_check: JsValue) -> JsResult<
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PdfExportOptions {
+    #[serde(default)]
+    pub overlay_images: Vec<BoardImage>,
     page_width: Option<f64>,
     page_height: Option<f64>,
     margin: Option<f64>,
@@ -572,6 +577,7 @@ impl From<PdfExportOptions> for PdfLayoutOptions {
         let d = PdfLayoutOptions::default();
         PdfLayoutOptions {
             title: o.title,
+            overlay_images: o.overlay_images,
             page_size: Size {
                 width: o.page_width.unwrap_or(d.page_size.width),
                 height: o.page_height.unwrap_or(d.page_size.height),
@@ -993,6 +999,13 @@ mod tests {
             3,
             "RGB + alpha mask + JPEG"
         );
+        let overlays: PdfExportOptions = serde_json::from_value(json!({
+            "overlayImages": [{
+                "id": A, "frame": {"x": 10., "y": 20., "width": 30., "height": 40.}, "dataBase64": PNG_RGBA
+            }]
+        })).unwrap();
+        let notes_only = core::export_pdf(&Board::default(), overlays.into()).unwrap();
+        assert!(String::from_utf8_lossy(&notes_only).contains("/Subtype /Image"));
         assert!(core::export_pdf(&Board::default(), PdfExportOptions::default().into()).is_none());
     }
 

@@ -235,11 +235,16 @@ async fn catalog(State(s): State<App>, req: Input<AcpTargetRequest>) -> Output<A
     Ok(Json(s.pool.catalog(req?.0).await?))
 }
 async fn send(State(s): State<App>, req: Input<AcpSendRequest>) -> Output<Value> {
-    Ok(Json(json!({"text":s.pool.send(req?.0).await?})))
+    let mut request = req?.0;
+    // Remote clients cannot grant access to desktop reference copies.
+    request.sandbox_dir = None;
+    Ok(Json(json!({"text":s.pool.send(request).await?})))
 }
 async fn open(State(s): State<App>, req: Input<AcpConversationOpenRequest>) -> Output<Value> {
+    let mut request = req?.0;
+    request.sandbox_dir = None;
     Ok(Json(
-        json!({"conversationId":s.pool.open_conversation(req?.0).await?}),
+        json!({"conversationId":s.pool.open_conversation(request).await?}),
     ))
 }
 #[derive(Deserialize)]

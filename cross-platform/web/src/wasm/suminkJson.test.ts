@@ -112,7 +112,7 @@ describe('encodeSuminkJson', () => {
 
 describe('real handwriting samples', () => {
   const testDir = fileURLToPath(new URL('../../../../test/', import.meta.url));
-  for (const name of ['多元统计分析.inkboard', '未命名.inkboard', 'test.inkboard', 'FNO.inkboard']) {
+  for (const name of ['多元统计分析.inkboard', '未命名.inkboard', 'test.inkboard', 'FNO.inkboard', '指数函数线性组合表示幂函数.inkboard']) {
     const path = testDir + name;
     it.skipIf(!existsSync(path))(`${name} round-trips stably`, () => {
       const text = readFileSync(path, 'utf8');
@@ -132,4 +132,51 @@ describe('real handwriting samples', () => {
       for (const s of board.strokes) expect(covered.has(s.id)).toBe(true);
     });
   }
+});
+
+describe('v2 document extensions', () => {
+  const lower = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const upper = lower.toUpperCase();
+  const ask = {
+    id: lower, strokeIds: [lower], imageIds: [], lastCompleteBounds: [-1.125, 2.126, 3, 4],
+    status: 'pending', dismissed: false, unread: true, errorMessage: 'error', model: 'model-1',
+    turns: [{ role: 'assistant', content: '$x$', createdAt: 10, citations: [{ refId: 'ref_1', page: 1, section: 'Intro' }] }],
+    createdAt: 10, updatedAt: 11,
+  } as const;
+  const note = {
+    id: lower, askId: lower, x: -1.125, y: 12.124, width: 33.125, title: 'note',
+    markdown: '$x$', collapsed: false, createdAt: 10, updatedAt: 11,
+  };
+  const item = {
+    id: 'ref_1', name: 'a.pdf', kind: 'pdf', sourceKind: 'folder', path: '/a.pdf',
+    relativePath: 'a.pdf', sha256: 'ab', size: 123, pageCount: 4, charCount: 20, outline: [{ title: 'Intro', page: 1, line: 2 }],
+  };
+  const root = { id: lower, kind: 'folder', name: 'refs', path: '/refs' };
+  const raw = {
+    asks: [null, { ...ask, turns: [false, ...ask.turns] }, { ...ask, strokeIds: ['invalid'] }], notes: [note, {}],
+    context: { items: [false, { ...item, bytes: 'unused' }], roots: [root, {}],
+      activeRefId: 'ref_1', activePage: 1, activeAnchor: 'Intro', panelOpen: false, panelSide: 'right', panelWidth: 300 },
+  };
+
+  it('retains valid entries and normalizes coordinates, UUIDs and interrupted requests', () => {
+    const board = engine.decodeSuminkJson(JSON.stringify({ version: 2, strokes: [], ...raw }));
+    expect(board.asks).toEqual([{ ...ask, id: upper, strokeIds: [upper], lastCompleteBounds: [-1.13, 2.13, 3, 4], status: 'interrupted' }]);
+    expect(board.notes).toEqual([{ ...note, id: upper, askId: upper, x: -1.13, y: 12.12, width: 33.13 }]);
+    expect(board.context).toEqual({ ...raw.context, items: [item], roots: [{ ...root, id: upper }] });
+    const encoded = engine.encodeSuminkJson(board);
+    expect(engine.decodeSuminkJson(encoded)).toEqual(board);
+    const live = { ...board.asks![0], status: 'pending' as const };
+    const overridden = JSON.parse(engine.encodeSuminkJson(board, undefined, { asks: [live] }));
+    expect(overridden.asks[0].status).toBe('interrupted');
+    expect(live.status).toBe('pending');
+    expect(overridden.notes).toBeUndefined();
+    expect(overridden.context).toBeUndefined();
+  });
+
+  it('omits empty or invalid optional envelopes without changing legacy bytes', () => {
+    for (const ext of [{}, { asks: [], notes: [], context: {} }, { asks: false, notes: [2], context: { roots: [], items: [] } }]) {
+      const board = engine.decodeSuminkJson(JSON.stringify({ version: 2, strokes: [], ...ext }));
+      expect(engine.encodeSuminkJson(board)).toBe('{"version":2,"strokes":[],"images":[]}');
+    }
+  });
 });

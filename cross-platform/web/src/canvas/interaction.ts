@@ -66,14 +66,6 @@ export interface InsertSpaceGesture {
   movingBounds: Rect | null;
 }
 
-/** 局部转换: the box dragged around a formula. */
-export interface CaptureGesture {
-  kind: 'capture';
-  pointerId: number;
-  start: Point;
-  current: Point;
-}
-
 export interface PanGesture {
   kind: 'pan';
   pointerId: number;
@@ -97,7 +89,6 @@ export type Gesture =
   | MoveGesture
   | ResizeGesture
   | InsertSpaceGesture
-  | CaptureGesture
   | PanGesture
   | PinchGesture;
 

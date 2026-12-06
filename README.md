@@ -1,6 +1,6 @@
 # Sumink
 
-手绘（数位板 / 手写笔）体验主导、AI 辅助的跨平台矢量手写白板（原名 Inkboard），专注于自然压感书写、数学推导、自由笔记、块级 AI 整理检查与矢量 PDF 导出。
+手绘（数位板 / 手写笔）体验主导、AI 辅助的跨平台矢量手写白板（原名 Inkboard），专注于自然压感书写、数学推导、自由笔记、块级 AI 局部提问与整理检查、参考资料分屏阅读与矢量 PDF 导出。
 
 基于 **纯 Rust 核心（`sumink-core`）→ WASM + Tauri v2 + React/TypeScript + 三层 Canvas 2D** 架构，同一套引擎覆盖 **macOS、Windows、Linux、iPadOS、Android 与 Web / PWA**。
 
@@ -11,12 +11,18 @@
   - 钢笔（三档笔宽 + 7 种预设墨水色 + 自定义颜色）、橡皮擦（4 档预设 + 连续滑块 + 保色切分）、套索 / 矩形框选、插入 / 删除空间、贴图与等比缩放；
   - **压感与防误触**：macOS Tauri 桌面端内置原生 `NSEvent` 压感桥接（支持 Wacom / 第三方数位板、随航 Apple Pencil 与 MacBook Force Touch 触控板）；macOS 浏览器支持 WebKit Force Touch；iPadOS / Windows / Android 支持标准 `PointerEvent`（Apple Pencil / Surface Pen / S-Pen）与高刷合并 / 预测采样，并提供防误触（仅笔写）开关。
 - **`.sumink` v2 文件格式与矢量导出（向下兼容 `.inkboard`）**：
-  - 开放 JSON 格式（见 [cross-platform/docs/sumink-format-v2.md](cross-platform/docs/sumink-format-v2.md)），新建与保存默认使用 `.sumink`，打开、拖放与系统文件关联向下兼容旧版 `.inkboard` v1/v2 文稿；
-  - 支持导出 PNG 与纯 Rust 矢量 PDF（A4 纵向，按块装页不截断公式，笔迹放大不模糊，原图嵌入）。
-- **四大独立 AI 模块（多后端混合配置）**：
-  - **局部转换**（框选公式 → LaTeX 复制到剪贴板）、**全局转换**（整板分页 → Markdown，桌面端直接写入同目录 `.md`）、**分块识别**（本地几何分块 / AI 识别分块类型与分组）、**自动检查**（书写时串行多轮检查 + 画布红/黄框标注 + 原生 MathML 公式详情弹窗）；
-  - 四个模块各自独立选择 **OpenAI 兼容 API** 或 **本地 ACP Agent**（内置 Antigravity `agy acp`、Claude Code、Codex 与自定义 Agent，只读沙箱隔离）；
+  - 开放 JSON 格式（见 [cross-platform/docs/sumink-format-v2.md](cross-platform/docs/sumink-format-v2.md)），新建与保存默认使用 `.sumink`，打开、拖放与系统文件关联向下兼容旧版 `.inkboard` v1/v2 文稿；`version: 2` 顶层可选扩展支持 `asks`（局部提问记录）、`notes`（画布便签）与 `context`（参考资料上下文与面板状态），空字段省略以保持旧文稿字节级兼容；
+  - 支持导出整板 / 选区 PNG 与纯 Rust 矢量 PDF（A4 纵向，按块装页不截断公式，笔迹放大不模糊，原图嵌入）；矢量 PDF 与整板 PNG 均支持导出前景便签层，且允许纯便签画板直接导出。
+- **五大独立 AI 模块（多后端混合配置）**：
+  - **局部提问**：套索 / 框选后在选区右下角浮现悬浮操作胶囊（`[ ✦ 提问 | Σ 转 LaTeX | 🗑 ]`），按 `Q` / `⌘K` 触发提问；内置 4 个快捷芯片（解释这一步、检查推导、继续往下推、只给提示），支持留空直发与手写 `?` / 批注优先回答；请求期间展示淡紫匀速流光边框，完成后以非模态 MathML 浮窗呈现回答，支持轻追问、一键「钉在画布上」持久便签、AI 菜单「问答记录」检索定位，并与自动检查「对此块提问」联动；
+  - **选区转 LaTeX**：由原独立拉框模式统一至选区操作胶囊与 `⇧⌘L`，提供原生 MathML 渲染预览小气泡与原文 / `$…$` / `$$…$$` 一键复制；
+  - **全局转换**（整板分页 → Markdown，支持附带 L0 参考目录与术语参考，桌面端直接写入同目录 `.md`）、**分块识别**（本地几何分块 / AI 识别分块类型与分组）、**自动检查**（书写时串行多轮检查 + 画布红/黄框标注 + 原生 MathML 详情弹窗，支持关联参考资料上下文，全仓统一「忽略」操作）；
+  - 五个模块各自独立选择 **OpenAI 兼容 API** 或 **本地 ACP Agent**（内置 Antigravity `agy acp`、Claude Code、Codex 与自定义 Agent，只读沙箱隔离）；
   - 通过 **Local Companion Bridge**（`sumink-bridge`）让浏览器与 iPadOS / Android 平板安全复用桌面端 ACP Agent 并免 CORS 转发 OpenAI API。
+- **参考资料上下文与可调宽分屏参考面板**：
+  - 支持新建空白笔记（`⌘N`）、在文件夹中新建空白笔记，以及基于参考文件（PDF / MD / TXT / TeX，默认同目录同名如 `paper.sumink`）或整个参考文件夹新建（`⇧⌘N`）；任意笔记均可随时在顶部参考胶囊增删、刷新或拖放关联参考资料；
+  - 左侧（可切换右侧、可拖拽调宽、可折叠，窄屏自适应抽屉）只读参考面板：内置本地打包零 CDN 的 `pdfjs-dist`（目录、搜索、缩放、翻页与框选插图进画布）与 `markdown-it` + 原生 MathML 安全公式渲染；
+  - 渐进式上下文供给：L0 本地清单与目录 → L1 当前阅读页高清图 / 命中片段 → L2 统一按需深查开关（OpenAI 兼容 API 内置 5 个只读工具循环；桌面 ACP 开放 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` 隔离只读沙箱；局部提问默认开启、自动检查默认关闭；Companion Bridge 远程调用自动降级为 L0/L1）。
 
 ## 快速开始
 

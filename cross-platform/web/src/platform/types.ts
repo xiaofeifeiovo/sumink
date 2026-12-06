@@ -73,11 +73,15 @@ export interface AcpSendRequest extends AcpTargetRequest {
   model: string;
   thoughtLevel: string;
   parts: PromptPart[];
+  /** Per-document read-only reference copy (`prepareAcpSandbox`); omitted / `null` = no file access. */
+  sandboxDir?: string | null;
 }
 
 export interface AcpConversationOpenRequest extends AcpTargetRequest {
   model: string;
   thoughtLevel: string;
+  /** Per-document read-only reference copy (`prepareAcpSandbox`); omitted / `null` = no file access. */
+  sandboxDir?: string | null;
 }
 
 export interface AcpConversationSendRequest {
@@ -162,6 +166,8 @@ export interface SaveTextOptions {
 
 export type MenuAction =
   | 'new'
+  | 'new-in-folder'
+  | 'new-from-reference'
   | 'open'
   | 'save'
   | 'save-as'
@@ -170,14 +176,23 @@ export type MenuAction =
   | 'settings'
   | 'toggle-grid'
   | 'toggle-blocks'
+  | 'toggle-reference-panel'
+  /** 「选区转 LaTeX」(⇧⌘L): acts on the current selection. */
   | 'formula'
+  /** 「对选区提问…」(⌘K). */
+  | 'ask-selection'
+  /** 「问答记录」. */
+  | 'ask-history'
   | 'document'
   | 'segment'
   | 'toggle-autocheck'
   | 'shortcuts';
 
+/** Every `MenuAction` (same set as `menu.rs` `MENU_ACTIONS`). */
 export const MENU_ACTIONS: readonly MenuAction[] = [
   'new',
+  'new-in-folder',
+  'new-from-reference',
   'open',
   'save',
   'save-as',
@@ -186,7 +201,10 @@ export const MENU_ACTIONS: readonly MenuAction[] = [
   'settings',
   'toggle-grid',
   'toggle-blocks',
+  'toggle-reference-panel',
   'formula',
+  'ask-selection',
+  'ask-history',
   'document',
   'segment',
   'toggle-autocheck',
@@ -202,6 +220,102 @@ export interface PlatformEventHandlers {
 
 export const OPEN_FILE_EVENT = 'sumink://open-file';
 export const MENU_ACTION_EVENT = 'sumink://menu-action';
+
+// MARK: - Reference material (参考资料)
+
+export type ReferenceFileKind = 'pdf' | 'markdown' | 'text';
+
+/** Hard limits shared with `apps/tauri/src-tauri/src/references.rs`. */
+export const REFERENCE_LIMITS = {
+  /** Folder levels walked below a picked root. */
+  maxDepth: 3,
+  maxFiles: 40,
+  maxFileBytes: 50 * 1024 * 1024,
+  /** One document's ACP sandbox copy. */
+  maxSandboxBytes: 150 * 1024 * 1024,
+} as const;
+
+/** Allowed reference extensions (lower-case, no dot). */
+export const REFERENCE_EXTENSIONS = ['pdf', 'md', 'markdown', 'txt', 'tex'] as const;
+
+/** `pdf` / `markdown` / `text` for an allowed file name, else `null`. */
+export function referenceKindOfName(name: string): ReferenceFileKind | null {
+  const match = /\.([^./\\]+)$/.exec(name);
+  const ext = match ? match[1].toLowerCase() : '';
+  if (ext === 'pdf') return 'pdf';
+  if (ext === 'md' || ext === 'markdown') return 'markdown';
+  if (ext === 'txt' || ext === 'tex') return 'text';
+  return null;
+}
+
+/** One picked / scanned reference file. */
+export interface ReferenceFileDto {
+  /** Absolute path on desktop; "" in the browser (bytes live in IndexedDB by `sha256`). */
+  path: string;
+  name: string;
+  kind: ReferenceFileKind;
+  size: number;
+  sha256: string;
+  /** `/`-separated path below the folder root (folder scans only). */
+  relativePath?: string | null;
+  /** The folder root it was found under (folder scans only). */
+  rootPath?: string | null;
+}
+
+export interface ReferenceScanResult {
+  files: ReferenceFileDto[];
+  /** More eligible files existed than `REFERENCE_LIMITS.maxFiles`. */
+  truncated: boolean;
+  /** Symlinks, oversized / unreadable files, too-deep folders, missing roots, files past the cap. */
+  skippedCount: number;
+  /** Display paths of (the first) skipped entries. */
+  skipped: string[];
+}
+
+export interface ReferenceFolderDto {
+  /** Absolute path on desktop; "" in the browser. */
+  path: string;
+  name: string;
+  /** Browser only: the folder is read once at pick time (no path to rescan later). */
+  scan?: ReferenceScanResult;
+}
+
+/** What `readReferenceBytes` needs: a desktop path, or the browser cache key. */
+export interface ReferenceByteSource {
+  path?: string | null;
+  sha256?: string | null;
+}
+
+export interface AcpSandboxEntry {
+  refId: string;
+  /** Absolute source path (must have been authorized by the user on this device). */
+  sourcePath: string;
+  /** Where the copy lands below `ref/` (`/`-separated, no `..`). */
+  relativePath: string;
+}
+
+export interface AcpSandboxResult {
+  /** Canonical `…/Sumink-ACP/docs/<doc-hash>/ref` — pass as `sandboxDir`. */
+  sandboxDir: string;
+  files: Array<{ refId: string; relativePath: string; size: number; sha256: string }>;
+  skipped: string[];
+  totalBytes: number;
+}
+
+export interface CreateBoardFileOptions {
+  /** Folder the save panel opens in (desktop), e.g. the reference file's folder. */
+  suggestedDir?: string | null;
+  /** Default name; `paper.pdf` / `paper` → `paper.sumink` (`paper (2).sumink` on collision). */
+  suggestedName: string;
+  content: string;
+}
+
+/** A native (Tauri) drag-and-drop event; `position` is in CSS pixels of the webview. */
+export type NativeDropEvent =
+  | { type: 'enter'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'over'; position: { x: number; y: number } }
+  | { type: 'drop'; paths: string[]; position: { x: number; y: number } }
+  | { type: 'leave' };
 
 // MARK: - Adapter
 
@@ -242,6 +356,34 @@ export interface PlatformAdapter {
   exportPdfNative(boardJson: string, options?: PdfExportOptions): Promise<Uint8Array | null>;
   takePendingOpenFiles(): Promise<string[]>;
   subscribeEvents(handlers: PlatformEventHandlers): () => void;
+
+  // Reference material (参考资料).
+  /** Multi-select `.pdf/.md/.markdown/.txt/.tex`; an empty `files` list when cancelled. */
+  pickReferenceFiles(): Promise<ReferenceScanResult>;
+  /** Folder picker; `null` when cancelled. The browser reads the folder at once (`scan`). */
+  pickReferenceFolder(): Promise<ReferenceFolderDto | null>;
+  /** Desktop: safe rescan of picked files / folders (symlinks skipped, depth ≤ 3, ≤ 40 files). */
+  scanReferenceSources(roots: string[]): Promise<ReferenceScanResult>;
+  /** Bytes of one reference (desktop path, or the browser's IndexedDB copy by `sha256`). */
+  readReferenceBytes(source: ReferenceByteSource, maxBytes?: number): Promise<Uint8Array>;
+  /** Desktop: bytes of a natively dropped picture (symlinks / non-images / > 25 MB refused). */
+  readImageBytes(path: string, maxBytes?: number): Promise<Uint8Array>;
+  /** Save panel → writes a new `.sumink` at once; `null` when cancelled. */
+  createBoardFile(options: CreateBoardFileOptions): Promise<SavedFile | null>;
+  /** Desktop: (re)builds the document's read-only ACP reference copy. */
+  prepareAcpSandbox(docHash: string, entries: AcpSandboxEntry[]): Promise<AcpSandboxResult>;
+  /** Deletes the document's ACP reference copy (no-op where unsupported). */
+  cleanupAcpSandbox(docHash: string): Promise<void>;
+  /** `target` relative to the board's folder (`../papers/a.pdf`); `null` when not expressible. */
+  computeRelativePath(boardPath: string, targetPath: string): Promise<string | null>;
+  /** First existing of (board folder + `relPath`, `absPath`); `null` when neither exists. */
+  resolveReferencePath(boardPath: string | null, relPath: string | null, absPath: string | null): Promise<string | null>;
+  /** Shows the file in Finder / Explorer. */
+  revealInFolder(path: string): Promise<void>;
+  /** Tauri native drag-and-drop (real paths); a no-op in the browser (use HTML5 drop there). */
+  subscribeNativeDrop(handler: (event: NativeDropEvent) => void): () => void;
+  /** Enables / disables a native menu item (e.g. 「选区转 LaTeX」 follows the selection). */
+  setMenuItemEnabled(action: MenuAction, enabled: boolean): Promise<void>;
 }
 
 /** Thrown by an adapter for a capability its runtime does not have (e.g. ACP in a browser). */

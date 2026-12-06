@@ -13,6 +13,7 @@ pub mod keychain;
 mod menu;
 #[cfg(target_os = "macos")]
 mod pressure;
+pub mod references;
 
 #[cfg(desktop)]
 use sumink_bridge::BridgeStatusDto;
@@ -34,6 +35,8 @@ pub const OPEN_FILE_EVENT: &str = "sumink://open-file";
 pub const ACP_UNSUPPORTED: &str =
     "此平台无法运行本地 ACP agent，请在设置里连接桌面端的 Companion Bridge";
 pub const BRIDGE_UNSUPPORTED: &str = "此平台无法运行 Companion Bridge 服务";
+/// Shown when a mobile shell is asked for a folder picker / file-manager reveal.
+pub const FOLDER_UNSUPPORTED: &str = "此平台不支持选择或显示文件夹";
 
 /// Contract `PlatformInfoDto`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -235,6 +238,19 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>, state: AppState) -> taur
             commands::file_save_bytes,
             commands::export_pdf_native,
             commands::take_pending_open_files,
+            commands::pick_reference_files,
+            commands::pick_reference_folder,
+            commands::scan_reference_sources,
+            commands::read_reference_bytes,
+            commands::read_image_bytes,
+            commands::create_board_file,
+            commands::suggest_board_name,
+            commands::prepare_acp_sandbox,
+            commands::cleanup_acp_sandbox,
+            commands::compute_relative_path,
+            commands::resolve_reference_path,
+            commands::reveal_in_folder,
+            commands::menu_set_enabled,
         ])
 }
 
@@ -282,6 +298,9 @@ pub fn run() {
             pressure::uninstall();
             let state = app.state::<AppState>();
             tauri::async_runtime::block_on(state.shutdown());
+            // Read-only reference copies handed to ACP agents never outlive the app.
+            #[cfg(desktop)]
+            references::cleanup_all_sandboxes_in(&references::sandbox_root());
         }
         _ => {}
     });

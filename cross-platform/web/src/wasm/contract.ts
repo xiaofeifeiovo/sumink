@@ -88,7 +88,98 @@ export interface AutoCheckStateRecord {
   pages: FixedPageRecord[];
 }
 
-export interface BoardState {
+export type AskStatus = 'pending' | 'ready' | 'error' | 'interrupted';
+
+export type ReferenceKind = 'pdf' | 'markdown' | 'text';
+
+export type ReferenceSourceKind = 'file' | 'folder';
+
+interface Citation {
+  refId: string;
+  page?: number;
+  section?: string;
+}
+
+export interface AskTurnRecord {
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: number;
+  citations?: Citation[];
+}
+
+export interface AskRecord {
+  id: string;
+  strokeIds: string[];
+  imageIds: string[];
+  lastCompleteBounds: [number, number, number, number];
+  status: AskStatus;
+  dismissed: boolean;
+  unread?: boolean;
+  errorMessage?: string;
+  model?: string;
+  turns: AskTurnRecord[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PinnedNoteRecord {
+  id: string;
+  askId?: string;
+  x: number;
+  y: number;
+  width: number;
+  title: string;
+  markdown: string;
+  collapsed: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface ReferenceOutline {
+  title: string;
+  page?: number;
+  line?: number;
+}
+
+export interface ReferenceItemRecord {
+  id: string;
+  name: string;
+  kind: ReferenceKind;
+  sourceKind: ReferenceSourceKind;
+  path?: string;
+  relativePath?: string;
+  sha256?: string;
+  size?: number;
+  pageCount?: number;
+  charCount?: number;
+  outline?: ReferenceOutline[];
+}
+
+interface ReferenceRoot {
+  id: string;
+  kind: ReferenceSourceKind;
+  name: string;
+  path?: string;
+}
+
+export interface BoardContextRecord {
+  roots: ReferenceRoot[];
+  items: ReferenceItemRecord[];
+  activeRefId?: string;
+  activePage?: number;
+  activeAnchor?: string;
+  panelOpen?: boolean;
+  panelSide?: 'left' | 'right';
+  panelWidth?: number;
+}
+
+export interface BoardExtensions {
+  asks?: AskRecord[];
+  notes?: PinnedNoteRecord[];
+  context?: BoardContextRecord;
+}
+
+export interface BoardState extends BoardExtensions {
   strokes: StrokeRecord[];
   images: BoardImageRecord[];
   labels: BlockLabelRecord[];
@@ -148,6 +239,7 @@ export type ResizeCorner = 'topLeft' | 'topRight' | 'bottomLeft' | 'bottomRight'
 // MARK: - Stage 2 Contract Types (Vector PDF, MathML, BlockLabeling, AutoCheck)
 
 export interface PdfExportOptions {
+  overlayImages?: BoardImageRecord[];
   pageWidth?: number;  // default 595.28 (A4 portrait)
   pageHeight?: number; // default 841.89
   margin?: number;     // default 36
@@ -267,7 +359,7 @@ export interface InkEngineApi {
 
   /** .sumink / legacy .inkboard v1/v2 JSON persistence (BoardStore). */
   decodeSuminkJson(jsonText: string): BoardState;
-  encodeSuminkJson(board: BoardState): string;
+  encodeSuminkJson(board: BoardState, autoCheck?: AutoCheckStateRecord, extensions?: BoardExtensions): string;
 
   // MARK: - Stage 2: Vector PDF, LaTeX->MathML, AI Parsing & AutoCheck Core
 

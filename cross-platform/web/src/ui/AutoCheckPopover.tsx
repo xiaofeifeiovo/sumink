@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState, type RefObject } from 'react';
+import type { Rect } from '../wasm/contract';
 import type { AiController } from '../ai/controller';
 import { detailsButtonRect } from '../canvas/autoCheckOverlay';
 import type { AppStore } from '../model/store';
 import { copy } from './copy';
-import { ChevronDownIcon, CloseIcon } from './icons';
+import { ChevronDownIcon, CloseIcon, SparkIcon } from './icons';
 import { Popover } from './Popover';
 import { useAi, useStoreChanges } from './useAi';
 
@@ -16,9 +17,21 @@ function MathText({ ai, text, className }: { ai: AiController; text: string; cla
 /**
  * 详情 of a red / yellow box, anchored to its button and following it while the canvas moves:
  * severity pills, issues (formulas rendered as MathML), related blocks (click to reveal them),
- * what the AI read, and 忽视 at the bottom. The block and its related blocks stay highlighted.
+ * what the AI read, and 忽略 / 对此块提问 at the bottom. The block and its related blocks stay
+ * highlighted. Positioned inside `.canvas-workspace` (never over the reference panel).
  */
-export function AutoCheckPopover({ ai, store }: { ai: AiController; store: AppStore }) {
+export function AutoCheckPopover({
+  ai,
+  store,
+  boundsRef,
+  onAskBlock,
+}: {
+  ai: AiController;
+  store: AppStore;
+  boundsRef?: RefObject<HTMLElement | null>;
+  /** 「对此块提问」: open the question box on the checked block (canvas bounds). */
+  onAskBlock?: (tag: string, rect: Rect) => void;
+}) {
   const snapshot = useAi(ai);
   useStoreChanges(store);
   const anchor = useRef<HTMLDivElement>(null);
@@ -27,8 +40,12 @@ export function AutoCheckPopover({ ai, store }: { ai: AiController; store: AppSt
   const details = snapshot.details;
   const check = details ? ai.checker.result(details.tag) : null;
 
-  // Follow the button through pans and zooms (fall back to where it was clicked).
-  let rect = details?.anchor ?? { x: -100, y: -100, width: 0, height: 0 };
+  // Follow the button through pans and zooms (fall back to where it was clicked, client px →
+  // workspace px).
+  const origin = boundsRef?.current?.getBoundingClientRect();
+  let rect = details?.anchor
+    ? { ...details.anchor, x: details.anchor.x - (origin?.left ?? 0), y: details.anchor.y - (origin?.top ?? 0) }
+    : { x: -100, y: -100, width: 0, height: 0 };
   if (details) {
     const mark = ai.marks.find((m) => m.tag === details.tag && m.kind === 'issue');
     const button = mark ? detailsButtonRect(mark, store.viewport.scale) : null;
@@ -42,7 +59,7 @@ export function AutoCheckPopover({ ai, store }: { ai: AiController; store: AppSt
   return (
     <>
       <div ref={anchor} className="popover-anchor" style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }} aria-hidden="true" />
-      <Popover anchor={anchor} open={!!details && !!check} onClose={close} label={details ? strings.title(details.tag) : ''} align="end" className="check-details" revision={`${rect.x},${rect.y},${rect.width}`}>
+      <Popover anchor={anchor} open={!!details && !!check} onClose={close} label={details ? strings.title(details.tag) : ''} align="end" className="check-details" boundsRef={boundsRef} revision={`${rect.x},${rect.y},${rect.width}`}>
         {details && check && (
           <div className="check-details__body">
             <header className="check-details__header">
@@ -89,6 +106,22 @@ export function AutoCheckPopover({ ai, store }: { ai: AiController; store: AppSt
             )}
 
             <footer className="check-details__footer">
+              {onAskBlock && (
+                <button
+                  type="button"
+                  className="button button--small"
+                  onClick={() => {
+                    const bounds = ai.checker.boundsOfTag(details.tag);
+                    if (!bounds) return;
+                    const tag = details.tag;
+                    ai.closeDetails();
+                    onAskBlock(tag, bounds);
+                  }}
+                >
+                  <SparkIcon size={14} />
+                  {copy.ask.autoCheckAskButton}
+                </button>
+              )}
               <button type="button" className="button button--quiet" onClick={() => ai.dismiss(details.tag)}>
                 {strings.dismissButton}
               </button>

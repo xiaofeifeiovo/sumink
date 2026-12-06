@@ -1,4 +1,5 @@
 /** Shared AI types (macOS `PromptPart`, `ModelConversation`, `AutoCheckService`, `AIModule`). */
+import type { ReferenceQuerySource } from './referenceStore';
 
 /** One piece of a prompt: text, or a PNG image (base64, no `data:` prefix). */
 export type PromptPart = { type: 'text'; text: string } | { type: 'png'; base64: string };
@@ -6,9 +7,9 @@ export type PromptPart = { type: 'text'; text: string } | { type: 'png'; base64:
 export const textPart = (text: string): PromptPart => ({ type: 'text', text });
 export const pngPart = (base64: string): PromptPart => ({ type: 'png', base64 });
 
-/** The four independently configured AI features. */
-export type AIModule = 'formula' | 'document' | 'segmentation' | 'check';
-export const AI_MODULES: readonly AIModule[] = ['formula', 'document', 'segmentation', 'check'];
+/** The independently configured AI features (局部提问 first: it is the one people use most). */
+export type AIModule = 'ask' | 'formula' | 'document' | 'segmentation' | 'check';
+export const AI_MODULES: readonly AIModule[] = ['ask', 'formula', 'document', 'segmentation', 'check'];
 
 /**
  * A multi-turn conversation: each `send` adds a user turn and returns the reply, which joins the
@@ -37,18 +38,42 @@ export interface ModelCatalog {
  * One AI service (macOS `ModelBackend`): an OpenAI-compatible API or an ACP agent reached through
  * the desktop's native IPC or the Local Companion Bridge.
  */
+export interface ModelRequestOptions {
+  model: string;
+  thoughtLevel?: string;
+  signal?: AbortSignal;
+  /**
+   * Desktop ACP only: the per-document read-only reference copy (`prepareAcpSandbox`). Ignored by
+   * OpenAI-compatible services and never forwarded through the Companion Bridge (a desktop path
+   * means nothing to — and must not be trusted from — a remote client).
+   */
+  sandboxDir?: string | null;
+}
+
 export interface ModelBackend {
   readonly kind: 'openAI' | 'acp';
-  send(parts: readonly PromptPart[], options: { model: string; thoughtLevel?: string; signal?: AbortSignal }): Promise<string>;
-  openConversation(options: { model: string; thoughtLevel?: string; signal?: AbortSignal }): ModelConversation | Promise<ModelConversation>;
+  send(parts: readonly PromptPart[], options: ModelRequestOptions): Promise<string>;
+  openConversation(options: ModelRequestOptions): ModelConversation | Promise<ModelConversation>;
   fetchModels(signal?: AbortSignal): Promise<ModelCatalog>;
+}
+
+/**
+ * L2 reference access for one 自动检查 request / conversation (only when the user switched
+ * 「自动检查使用参考资料工具」 on): desktop ACP gets the per-document read-only sandbox, an
+ * OpenAI-compatible service the bounded tool loop over a frozen reference view.
+ */
+export interface CheckToolAccess {
+  /** Desktop ACP: `prepareAcpSandbox` result (never sent through the Bridge). */
+  sandboxDir?: string | null;
+  /** OpenAI-compatible single requests: the tool loop's frozen reference view. */
+  toolSource?: ReferenceQuerySource | null;
 }
 
 /** What `AutoChecker` needs from the AI (the transcriber implements it; tests script a fake). */
 export interface AutoCheckService {
-  openCheckConversation(signal?: AbortSignal): Promise<ModelConversation>;
+  openCheckConversation(signal?: AbortSignal, access?: CheckToolAccess): Promise<ModelConversation>;
   /** One independent request (a page request, a transcription, a text-only re-check). */
-  sendCheckRequest(parts: PromptPart[], signal?: AbortSignal): Promise<string>;
+  sendCheckRequest(parts: PromptPart[], signal?: AbortSignal, access?: CheckToolAccess): Promise<string>;
   /** The 全局转换 prompt (from 设置): page transcriptions are built on it. */
   documentPrompt(): string;
 }

@@ -118,6 +118,7 @@ pub fn pages(blocks: &[InkBlock], o: PageOptions) -> Vec<InkPage> {
 }
 #[derive(Clone, Debug)]
 pub struct PdfLayoutOptions {
+    pub overlay_images: Vec<BoardImage>,
     pub title: Option<String>,
     pub page_size: Size,
     pub margin: f64,
@@ -128,6 +129,7 @@ impl Default for PdfLayoutOptions {
     fn default() -> Self {
         Self {
             title: None,
+            overlay_images: Vec::new(),
             page_size: Size {
                 width: 595.28,
                 height: 841.89,
@@ -145,6 +147,32 @@ pub struct PdfPage {
     pub ids: Ids,
 }
 pub fn pdf_layout(board: &Board, o: PdfLayoutOptions) -> Vec<PdfPage> {
+    pdf_layout_with_options(board, &o)
+}
+
+pub(crate) fn pdf_layout_with_options(board: &Board, o: &PdfLayoutOptions) -> Vec<PdfPage> {
+    let layout_board;
+    let board = if o.overlay_images.is_empty() {
+        board
+    } else {
+        // Pagination needs image frames and identities only.
+        layout_board = Board {
+            images: board
+                .images
+                .iter()
+                .chain(&o.overlay_images)
+                .map(|image| BoardImage {
+                    id: image.id,
+                    frame: image.frame,
+                    data: vec![],
+                })
+                .collect(),
+            strokes: board.strokes.clone(),
+            labels: board.labels.clone(),
+            groups: board.groups.clone(),
+        };
+        &layout_board
+    };
     let w = o.page_size.width - 2. * o.margin;
     let h = o.page_size.height - 2. * o.margin;
     let packing = PageOptions {

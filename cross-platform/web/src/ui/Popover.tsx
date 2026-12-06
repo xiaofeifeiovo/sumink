@@ -12,18 +12,64 @@ interface PopoverProps {
   className?: string;
   /** Changes whenever the anchor moves (re-places an open popover). */
   revision?: string | number;
+  /**
+   * Closes on a press outside the panel and its anchor (default). `AskPopover` passes `false`: the
+   * user keeps writing on the canvas while reading the answer; only × / Esc close it.
+   */
+  dismissOnOutsideClick?: boolean;
+  /** Esc closes the popover (default true). */
+  dismissOnEscape?: boolean;
+  /**
+   * The area the panel must stay inside (the `.canvas-workspace` for canvas-anchored popovers,
+   * so they never cover the reference panel). The window when omitted.
+   */
+  boundsRef?: RefObject<HTMLElement | null>;
+  /** Re-places the panel when its own size changes (streamed answers, loading → result). */
+  trackSize?: boolean;
 }
 
 const MARGIN = 8;
 const GAP = 10;
 
+interface Bounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function boundsOf(ref: RefObject<HTMLElement | null> | undefined): Bounds {
+  const el = ref?.current;
+  if (el) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+  }
+  return { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+}
+
 /**
  * Anchored floating panel: opens below its anchor (above when there's no room, e.g. a bottom
- * toolbar on phones), stays inside the window, closes on outside press, Escape or resize.
+ * toolbar on phones), stays inside the window (or `boundsRef`), closes on outside press (unless
+ * `dismissOnOutsideClick` is false), Escape or resize.
  */
-export function Popover({ anchor, open, onClose, children, label, align = 'center', className, revision }: PopoverProps) {
+export function Popover({
+  anchor,
+  open,
+  onClose,
+  children,
+  label,
+  align = 'center',
+  className,
+  revision,
+  dismissOnOutsideClick = true,
+  dismissOnEscape = true,
+  boundsRef,
+  trackSize = false,
+}: PopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; arrow: number; above: boolean } | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; arrow: number; above: boolean; maxHeight: number } | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useLayoutEffect(() => {
     if (!open) {
@@ -34,34 +80,54 @@ export function Popover({ anchor, open, onClose, children, label, align = 'cente
       const a = anchor.current?.getBoundingClientRect();
       const panel = panelRef.current;
       if (!a || !panel) return;
+      const b = boundsOf(boundsRef);
       const w = panel.offsetWidth;
       const h = panel.offsetHeight;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
       const center = a.left + a.width / 2;
       let left = align === 'start' ? a.left : align === 'end' ? a.right - w : center - w / 2;
-      left = Math.max(MARGIN, Math.min(vw - w - MARGIN, left));
+      left = Math.max(b.left + MARGIN, Math.min(b.right - w - MARGIN, left));
       const below = a.bottom + GAP;
-      const above = below + h > vh - MARGIN && a.top - GAP - h >= MARGIN;
-      const top = above ? a.top - GAP - h : Math.min(below, Math.max(MARGIN, vh - h - MARGIN));
-      setPos({ left, top, arrow: Math.max(14, Math.min(w - 14, center - left)), above });
+      const roomBelow = b.bottom - MARGIN - below;
+      const roomAbove = a.top - GAP - (b.top + MARGIN);
+      const above = h > roomBelow && roomAbove > roomBelow;
+      const maxHeight = Math.max(160, Math.floor(above ? roomAbove : Math.max(roomBelow, b.bottom - b.top - 2 * MARGIN)));
+      const shown = Math.min(h, maxHeight);
+      const top = above ? Math.max(b.top + MARGIN, a.top - GAP - shown) : Math.min(below, Math.max(b.top + MARGIN, b.bottom - shown - MARGIN));
+      setPos((prev) => {
+        const arrow = Math.max(14, Math.min(w - 14, center - left));
+        if (prev && prev.left === left && prev.top === top && prev.arrow === arrow && prev.above === above && prev.maxHeight === maxHeight) return prev;
+        return { left, top, arrow, above, maxHeight };
+      });
     };
     place();
     window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
-  }, [open, anchor, align, revision]);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(place);
+      if (trackSize && panelRef.current) observer.observe(panelRef.current);
+      if (boundsRef?.current) observer.observe(boundsRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', place);
+      observer?.disconnect();
+    };
+  }, [open, anchor, align, revision, boundsRef, trackSize]);
 
   useEffect(() => {
     if (!open) return;
     const onPointer = (e: PointerEvent) => {
+      if (!dismissOnOutsideClick) return;
       const target = e.target as Node;
       if (panelRef.current?.contains(target) || anchor.current?.contains(target)) return;
-      onClose();
+      onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && dismissOnEscape) {
+        // Another popover opened later (e.g. a menu over the answer) closes first.
+        const panels = document.querySelectorAll('.popover');
+        if (panels.length > 1 && panels[panels.length - 1] !== panelRef.current) return;
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('pointerdown', onPointer, true);
@@ -70,7 +136,7 @@ export function Popover({ anchor, open, onClose, children, label, align = 'cente
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [open, onClose, anchor]);
+  }, [open, anchor, dismissOnOutsideClick, dismissOnEscape]);
 
   if (!open) return null;
   return createPortal(
@@ -84,6 +150,7 @@ export function Popover({ anchor, open, onClose, children, label, align = 'cente
         top: pos?.top ?? -9999,
         visibility: pos ? 'visible' : 'hidden',
         ['--arrow-x' as string]: `${pos?.arrow ?? 0}px`,
+        ['--popover-max-h' as string]: pos ? `${pos.maxHeight}px` : undefined,
       }}
     >
       {children}

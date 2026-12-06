@@ -4,7 +4,7 @@
  * The app feeds it every committed board (and whether a new pen stroke was written); it finds
  * finished blocks (`WritingTracker`), queues them and sends them to the AI one request at a time,
  * in a multi-turn conversation per open page. Pages that no longer hold the block being checked
- * are transcribed and fixed first. 检查 / 重新检查, 忽视, switching on (a full check of what is not
+ * are transcribed and fixed first. 检查 / 重新检查, 忽略, switching on (a full check of what is not
  * checked yet) and off are handled here too. The document's part is `state` (reported through
  * `onStateChange`, never through undo); the canvas shows `marks`; the toolbar menu shows
  * `activity`, `checkingUnits`, `queuedUnits`, `fullCheck`, `writingUnit`, `modifiedUnits`,
@@ -32,8 +32,19 @@ import { geometryView, type Board } from '../model/board';
 import { integralRect, insetRect, unionRect } from '../model/rect';
 import * as P from './prompts';
 import type { AiImageRenderer, TaggedBox } from './render';
+import { splitL0, type FrozenReferenceSnapshot, type L0Context } from './referenceStore';
 import { disjoint, intersects, isSubset, overlapCount, pageIds, sameIds, sortedIds, union, unitIds, checkIds } from './sets';
-import { CancelledError, errorMessage, isCancelled, pngPart, textPart, type AutoCheckService, type ModelConversation, type PromptPart } from './types';
+import {
+  CancelledError,
+  errorMessage,
+  isCancelled,
+  pngPart,
+  textPart,
+  type AutoCheckService,
+  type CheckToolAccess,
+  type ModelConversation,
+  type PromptPart,
+} from './types';
 import { WritingTracker } from './writingTracker';
 
 // MARK: - Public types
@@ -75,10 +86,35 @@ export function checkSeverity(check: BlockCheckRecord): CheckSeverity | null {
   return check.issues.length > 0 ? 'warning' : null;
 }
 
+/**
+ * The board's references as 自动检查 sees them (the app freezes the reference store per request).
+ * `allowTools` is the 「自动检查使用参考资料工具」 switch (default off): when on, the frozen
+ * 「不要调用任何工具」 rule is lifted, desktop ACP gets the read-only sandbox (`prepareSandbox`) and
+ * an OpenAI-compatible single request runs the bounded tool loop.
+ */
+export interface CheckReferenceContext {
+  frozen: FrozenReferenceSnapshot;
+  allowTools: boolean;
+  /** The 自动检查 route is an ACP agent. */
+  isAcp?: boolean;
+  /** Desktop native ACP only: builds the document's sandbox (null = unavailable → no tools). */
+  prepareSandbox?: () => Promise<{ sandboxDir: string; sandboxPaths: string[] } | null>;
+}
+
+/** References resolved for one request or conversation. */
+interface RequestReference {
+  /** L0 map + L1 focus, inserted after the intro of the first turn / the page request. */
+  parts: PromptPart[];
+  allowTools: boolean;
+  access: CheckToolAccess | undefined;
+}
+
 export interface AutoCheckerOptions {
   engine: InkEngineApi;
   service: AutoCheckService;
   renderer: AiImageRenderer;
+  /** Attached references (null / absent = none). Read when a conversation or page request starts. */
+  referenceContext?: () => CheckReferenceContext | null;
   /** 分块方式 (the app passes `{ useGroups }` from the AI settings). */
   layoutOptions?: () => LayoutOptions;
   /** How open pages are packed (the app passes the 全局转换 page options). */
@@ -107,6 +143,11 @@ interface PageConversation {
   sent: string[];
   /** Turns sent so far; the first one carries the context. */
   turns: number;
+  /**
+   * References fixed when the conversation opened: sent once, with the first turn — browsing other
+   * pages in the reader later never adds images to this conversation.
+   */
+  reference: RequestReference | null;
 }
 
 function job(kind: JobKind, automatic: boolean, continuable: boolean, recheck = false, rejudgingAll = false): Job {
@@ -140,6 +181,11 @@ export class AutoChecker {
   readonly renderer: AiImageRenderer;
   private readonly layoutOptions: () => LayoutOptions;
   private readonly pageOptionsFn: () => PageOptions;
+  private readonly referenceContext: () => CheckReferenceContext | null;
+  /** The running request has reference tools (revoking them cancels and re-queues it). */
+  private toolsInFlight = false;
+  /** Re-queue the job cancelled by `revokeReferenceTools`. */
+  private requeueCancelled = false;
 
   // MARK: Internal state
 
@@ -168,6 +214,7 @@ export class AutoChecker {
     this.renderer = options.renderer;
     this.layoutOptions = options.layoutOptions ?? (() => ({}));
     this.pageOptionsFn = options.pageOptions ?? (() => ({}));
+    this.referenceContext = options.referenceContext ?? (() => null);
     this.state = cloneState(options.state ?? emptyAutoCheckState());
   }
 
@@ -301,7 +348,7 @@ export class AutoChecker {
     return this.units.find((u) => unitIds(u).has(last)) ?? null;
   }
 
-  /** 忽视: hides the box until the block is checked again. */
+  /** 忽略: hides the box until the block is checked again. */
   dismiss(tag: string): void {
     const check = this.state.checks.find((c) => c.tag === tag);
     if (!check || check.dismissed) return;
@@ -320,6 +367,27 @@ export class AutoChecker {
 
   /** The 自动检查 AI settings changed: the conversation is not continued. */
   settingsDidChange(): void {
+    if (!this.task) this.closeConversation();
+    else this.conversationStale = true;
+  }
+
+  /**
+   * 「自动检查使用参考资料工具」 was switched off (or the references were detached): every
+   * conversation that may hold sandbox / tool access is closed now, and a request using them is
+   * cancelled and queued again — the next check starts a conversation without tools.
+   */
+  revokeReferenceTools(): void {
+    const hadTools = this.conversation?.reference?.allowTools === true;
+    if (this.task && (this.toolsInFlight || hadTools)) {
+      this.requeueCancelled = true;
+      this.controller?.abort();
+    }
+    if (hadTools) this.closeConversation();
+  }
+
+  /** The references changed (attached / removed): the next conversation picks up the new map. */
+  referencesDidChange(): void {
+    if (!this.conversation?.reference && !this.referenceContext()?.frozen.hasItems()) return;
     if (!this.task) this.closeConversation();
     else this.conversationStale = true;
   }
@@ -571,7 +639,10 @@ export class AutoChecker {
     this.busyIds = new Set();
     this.jobIds = new Set();
     this.fullCheckRunning = false;
+    this.toolsInFlight = false;
     if (this.conversationStale) this.closeConversation();
+    if (error && isCancelled(error) && this.requeueCancelled) this.queue.unshift(done);
+    this.requeueCancelled = false;
     if (error && !isCancelled(error)) {
       this.closeConversation();
       this.queue.unshift(done);
@@ -592,6 +663,8 @@ export class AutoChecker {
     this.busyIds = new Set();
     this.jobIds = new Set();
     this.fullCheckRunning = false;
+    this.toolsInFlight = false;
+    this.requeueCancelled = false;
     this.resume();
     this.closeConversation();
     this.activity = { kind: 'idle' };
@@ -632,12 +705,57 @@ export class AutoChecker {
   }
 
   private async openConversation(run: number): Promise<PageConversation> {
-    const opened = await this.service.openCheckConversation(this.signal);
+    const reference = await this.prepareReference(true);
+    this.ensureCurrent(run);
+    if (reference?.allowTools) this.toolsInFlight = true;
+    const opened = await this.service.openCheckConversation(this.signal, reference?.access);
     if (run !== this.run) {
       opened.close();
       throw new CancelledError();
     }
-    return { conversation: opened, sent: [], turns: 0 };
+    return { conversation: opened, sent: [], turns: 0, reference };
+  }
+
+  /**
+   * L0 + a fixed L1 snapshot (the reader focus right now), and tool access when allowed. In a
+   * conversation only ACP can use tools (an OpenAI-compatible conversation has no tool loop).
+   */
+  private async prepareReference(conversation: boolean): Promise<RequestReference | null> {
+    let ctx: CheckReferenceContext | null;
+    try {
+      ctx = this.referenceContext();
+    } catch {
+      ctx = null;
+    }
+    if (!ctx || !ctx.frozen.hasItems()) return null;
+    const isAcp = ctx.isAcp === true;
+    let allowTools = ctx.allowTools && !(conversation && !isAcp);
+    let sandbox: { sandboxDir: string; sandboxPaths: string[] } | null = null;
+    if (allowTools && isAcp) {
+      sandbox = ctx.prepareSandbox ? await ctx.prepareSandbox().catch(() => null) : null;
+      allowTools = sandbox !== null;
+    }
+    const signal = this.signal;
+    const l0 = await ctx.frozen.buildL0Context().catch((): L0Context => ({ refs: [], text: '' }));
+    const l1 = await ctx.frozen.buildL1Evidence({ preferActiveView: true, signal }).catch(() => ({ parts: [], sources: [] }));
+    if (signal?.aborted) throw new CancelledError();
+    const { manifestText, inlineExcerpt } = splitL0(l0);
+    const prompt = P.buildReferenceContextPrompt({
+      manifestText,
+      inlineExcerpt,
+      sandboxPaths: sandbox?.sandboxPaths,
+      allowTools,
+      isAcp,
+      mode: 'check',
+    });
+    const access: CheckToolAccess | undefined = allowTools ? (isAcp ? { sandboxDir: sandbox!.sandboxDir } : { toolSource: ctx.frozen }) : undefined;
+    return { parts: [textPart(prompt), ...l1.parts], allowTools, access };
+  }
+
+  /** With tools allowed, the frozen prompts' 「不要调用任何工具」 is lifted. */
+  private finalParts(parts: PromptPart[], reference: RequestReference | null): PromptPart[] {
+    if (!reference?.allowTools) return parts;
+    return parts.map((p) => (p.type === 'text' ? textPart(P.stripNoToolsRule(p.text)) : p));
   }
 
   // MARK: Checking one block
@@ -776,7 +894,7 @@ export class AutoChecker {
     this.stateChanged(); // tags handed out
 
     const prompts = this.engine.aiPrompts().autoCheck;
-    const parts: PromptPart[] = [textPart(prompts.conversationIntro), ...this.previousPagesParts(this.state.pages)];
+    const parts: PromptPart[] = [textPart(prompts.conversationIntro), ...(conv.reference?.parts ?? []), ...this.previousPagesParts(this.state.pages)];
     const context = await this.contextParts(pageUnits.slice(0, start));
     parts.push(...context.parts, textPart(P.recheckFrom(tags, changed)));
     for (let i = 0; i < judge.length; i++) {
@@ -790,7 +908,7 @@ export class AutoChecker {
       if (i >= 0) this.continuationTag = tags[i];
     }
     this.setStage({ kind: 'recheck', tags }, union(judge.map(unitIds)));
-    const reply = await conv.conversation.send(parts, this.signal);
+    const reply = await conv.conversation.send(this.finalParts(parts, conv.reference), this.signal);
     this.ensureCurrent(run);
 
     const results = this.engine.autoCheckParseChecks(reply, tags);
@@ -823,7 +941,7 @@ export class AutoChecker {
 
     if (conv.turns === 0) {
       // Context: the fixed pages' Markdown and this page's other blocks.
-      parts.push(textPart(prompts.conversationIntro), ...this.previousPagesParts(this.state.pages));
+      parts.push(textPart(prompts.conversationIntro), ...(conv.reference?.parts ?? []), ...this.previousPagesParts(this.state.pages));
       const context = await this.contextParts(this.unitsOn(page).filter((u) => !isUnit(u)));
       this.ensureCurrent(run);
       parts.push(...context.parts);
@@ -859,7 +977,7 @@ export class AutoChecker {
     if (continuable) this.continuationTag = tag;
     const laterIds = union(later.map((t) => this.result(t)).filter((c): c is BlockCheckRecord => !!c).map(checkIds));
     this.setStage({ kind: 'block', tag }, union([unitIds(unit), laterIds]));
-    const reply = await conv.conversation.send(parts, this.signal);
+    const reply = await conv.conversation.send(this.finalParts(parts, conv.reference), this.signal);
     this.ensureCurrent(run);
 
     const results = this.engine.autoCheckParseChecks(reply, [tag, ...later]);
@@ -923,14 +1041,19 @@ export class AutoChecker {
     if (!image) return false;
     this.ensureCurrent(run);
     const prompts = this.engine.aiPrompts();
+    const reference = await this.prepareReference(false);
+    this.ensureCurrent(run);
     const parts: PromptPart[] = [
       textPart(prompts.autoCheck.pageRequestIntro),
+      ...(reference?.parts ?? []),
       ...this.previousPagesParts(this.state.pages.slice(0, replacing ?? this.state.pages.length)),
       textPart(P.checkAndTranscribePage(judgeTags, modified, prompts)),
       pngPart(image.base64),
     ];
     this.setStage({ kind: 'page', tags: judgeTags }, union(judge.map(unitIds)));
-    const reply = await this.service.sendCheckRequest(parts, this.signal);
+    if (reference?.allowTools) this.toolsInFlight = true;
+    const reply = await this.service.sendCheckRequest(this.finalParts(parts, reference), this.signal, reference?.access);
+    this.toolsInFlight = this.conversation?.reference?.allowTools === true;
     this.ensureCurrent(run);
 
     const answer = this.engine.autoCheckParsePageCheck(reply, judgeTags);
@@ -1076,12 +1199,13 @@ export class AutoChecker {
     const prompts = this.engine.aiPrompts().autoCheck;
     const parts: PromptPart[] = [
       textPart(prompts.conversationIntro),
+      ...(conv.turns === 0 ? conv.reference?.parts ?? [] : []),
       ...this.previousPagesParts(this.state.pages),
       textPart(P.checkPage(judgeTags)),
       pngPart(image.base64),
     ];
     this.setStage({ kind: 'page', tags: judgeTags }, union(judge.map(unitIds)));
-    const reply = await conv.conversation.send(parts, this.signal);
+    const reply = await conv.conversation.send(this.finalParts(parts, conv.reference), this.signal);
     this.ensureCurrent(run);
 
     const results = this.engine.autoCheckParseChecks(reply, judgeTags);

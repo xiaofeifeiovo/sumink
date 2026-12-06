@@ -41,6 +41,8 @@ impl SavedFile {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PdfExportOptions {
+    #[serde(default)]
+    pub overlay_images: Vec<sumink_core::BoardImage>,
     pub page_width: Option<f64>,
     pub page_height: Option<f64>,
     pub margin: Option<f64>,
@@ -61,6 +63,7 @@ impl From<PdfExportOptions> for sumink_core::PdfLayoutOptions {
             margin: o.margin.unwrap_or(d.margin),
             min_width: o.min_width.unwrap_or(d.min_width),
             padding: o.padding.unwrap_or(d.padding),
+            overlay_images: o.overlay_images,
         }
     }
 }
@@ -218,6 +221,93 @@ pub async fn save_dialog<R: Runtime>(
     }
 }
 
+// MARK: - Reference dialogs
+
+/// Native multi-select panel for reference files (`.pdf` / `.md` / `.markdown` / `.txt` / `.tex`).
+/// Each pick is described with size + SHA-256; files that fail the safety checks (symlink, > 50 MB)
+/// are dropped and counted. Empty when cancelled.
+pub async fn pick_reference_files<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<crate::references::ReferenceScanDto, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let dialog = file_dialog(app).add_filter("参考资料", &crate::references::REFERENCE_EXTENSIONS);
+    dialog.pick_files(move |files| {
+        let _ = tx.send(files);
+    });
+    let picked = rx.await.map_err(|_| "打开面板已关闭".to_string())?;
+    let paths = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|f| f.into_path().ok())
+        .collect::<Vec<_>>();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::references::scan_reference_sources(&paths)
+    })
+    .await
+    .map_err(|e| format!("内部错误：{e}"))
+}
+
+/// Native folder panel (desktop only); `None` when cancelled.
+#[cfg(desktop)]
+pub async fn pick_reference_folder<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Option<crate::references::ReferenceFolderDto>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    file_dialog(app).pick_folder(move |folder| {
+        let _ = tx.send(folder);
+    });
+    match rx.await.map_err(|_| "打开面板已关闭".to_string())? {
+        None => Ok(None),
+        Some(folder) => {
+            let path = into_path(folder)?;
+            Ok(Some(crate::references::ReferenceFolderDto {
+                name: file_name(&path),
+                path: path.to_string_lossy().into_owned(),
+            }))
+        }
+    }
+}
+
+/// Save panel opened in `suggested_dir` with a collision-free `<stem>.sumink` name
+/// ([`crate::references::suggest_board_name`]); the chosen file is written at once. `None` when
+/// cancelled.
+pub async fn create_board_file<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    suggested_dir: Option<String>,
+    suggested_name: &str,
+    content: String,
+) -> Result<Option<SavedFile>, String> {
+    let stem = Path::new(suggested_name.trim())
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = suggested_dir
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute() && d.is_dir());
+    let name = match &dir {
+        Some(d) => crate::references::suggest_board_name(d, &stem, None),
+        None => crate::references::board_file_name(&stem),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = file_dialog(app)
+        .set_file_name(&name)
+        .add_filter("Sumink", &["sumink"]);
+    if let Some(d) = &dir {
+        dialog = dialog.set_directory(d);
+    }
+    dialog.save_file(move |file| {
+        let _ = tx.send(file);
+    });
+    let Some(file) = rx.await.map_err(|_| "存储面板已关闭".to_string())? else {
+        return Ok(None);
+    };
+    let target = ensure_extension(into_path(file)?, &["sumink".to_string()]);
+    tauri::async_runtime::spawn_blocking(move || write_text_file(&target, &content).map(Some))
+        .await
+        .map_err(|e| format!("内部错误：{e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +442,26 @@ mod tests {
             None
         );
         assert!(export_pdf_native("not json", None).is_err());
+    }
+
+    #[test]
+    fn native_pdf_from_overlay_images_alone() {
+        let options: PdfExportOptions = serde_json::from_value(serde_json::json!({
+            "overlayImages": [{
+                "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "frame": { "x": 10, "y": 20, "width": 80, "height": 40 },
+                "dataBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }]
+        })).unwrap();
+        assert_eq!(options.overlay_images.len(), 1);
+        let pdf = export_pdf_native(r#"{"version":2,"strokes":[],"images":[]}"#, Some(options))
+            .unwrap()
+            .expect("overlay-only board exports");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/Subtype /Image"));
+        assert!(text.contains("/Im0 "));
+        assert!(text.ends_with("%%EOF\n"));
     }
 
     #[test]

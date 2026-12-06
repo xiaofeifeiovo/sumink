@@ -55,6 +55,52 @@ export class OpenAIError extends Error {
 type Json = Record<string, unknown>;
 type ChatMessage = { role: 'user' | 'assistant'; content: unknown };
 
+// MARK: - Tool calling (`sendChatStep`)
+
+/** An OpenAI `tools[]` entry (function calling). */
+export interface ChatToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    /** JSON Schema of the arguments object. */
+    parameters: Record<string, unknown>;
+  };
+}
+
+/** One tool call requested by the model; `arguments` is the raw JSON string. */
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+/** Content of a user message: text, or text + image parts (OpenAI content array). */
+export type ChatContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+
+/** A Chat Completions message, tool turns included. */
+export type ChatStepMessage =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string | ChatContentPart[] }
+  | { role: 'assistant'; content: string | null; tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> }
+  | { role: 'tool'; tool_call_id: string; content: string };
+
+export interface ChatStepResult {
+  /** Assistant text ("" when the model only called tools). */
+  text: string;
+  toolCalls: ToolCall[];
+  /** The assistant turn to append to the history before the tool results. */
+  assistantMessage: ChatStepMessage;
+}
+
+export interface ChatStepOptions {
+  model: string;
+  thoughtLevel?: string;
+  /** Sent only when non-empty. */
+  tools?: readonly ChatToolDefinition[];
+  signal?: AbortSignal;
+}
+
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The user message for `parts` (text parts and PNG data URLs, in order). */
@@ -123,21 +169,33 @@ export class OpenAICompatibleClient implements ModelBackend {
     const body: Json = { model, messages };
     if (thoughtLevel) body.reasoning_effort = thoughtLevel;
     const json = await this.call('chat/completions', body, signal);
-    const choice = Array.isArray(json.choices) ? json.choices[0] : undefined;
-    const message = isObject(choice) ? choice.message : undefined;
-    if (!isObject(choice) || !isObject(message)) throw new OpenAIError('badResponse', 'API 返回的内容无法识别。\n\n' + preview(json));
-    if (typeof message.refusal === 'string' && message.refusal) {
-      throw new OpenAIError('refused', '模型拒绝了这个请求。\n\n' + message.refusal);
-    }
-    if (choice.finish_reason === 'content_filter') throw new OpenAIError('refused', '模型拒绝了这个请求。');
-    // `content` is a string or (some servers) a list of text parts.
-    let text = '';
-    if (typeof message.content === 'string') text = message.content;
-    else if (Array.isArray(message.content)) {
-      text = message.content.map((p) => (isObject(p) && typeof p.text === 'string' ? p.text : '')).join('');
-    }
+    const text = messageText(assistantMessageOf(json));
     if (!text.trim()) throw new OpenAIError('emptyReply', '模型没有返回任何文字。');
     return text;
+  }
+
+  /**
+   * One Chat Completions step with optional `tools`. A reply holding only `tool_calls` (empty
+   * content) is a normal result; `emptyReply` is thrown only when there is neither text nor a call.
+   */
+  async sendChatStep(messages: readonly ChatStepMessage[], options: ChatStepOptions): Promise<ChatStepResult> {
+    if (!options.model.trim()) throw new OpenAIError('missingModel', missingModelMessage);
+    const body: Json = { model: options.model, messages };
+    if (options.thoughtLevel) body.reasoning_effort = options.thoughtLevel;
+    if (options.tools?.length) body.tools = options.tools;
+    const json = await this.call('chat/completions', body, options.signal);
+    const message = assistantMessageOf(json);
+    const text = messageText(message);
+    const toolCalls = parseToolCalls(message.tool_calls);
+    if (!text.trim() && toolCalls.length === 0) throw new OpenAIError('emptyReply', '模型没有返回任何文字。');
+    const assistantMessage: ChatStepMessage = toolCalls.length
+      ? {
+          role: 'assistant',
+          content: text || null,
+          tool_calls: toolCalls.map((c) => ({ id: c.id, type: 'function' as const, function: { name: c.name, arguments: c.arguments } })),
+        }
+      : { role: 'assistant', content: text };
+    return { text, toolCalls, assistantMessage };
   }
 
   private async call(path: string, body: Json | null, signal?: AbortSignal): Promise<Json> {
@@ -231,6 +289,45 @@ function parseReply(status: number, text: string): Json {
 }
 
 const missingModelMessage = '还没有选择模型。请在「AI 设置」中选择或填写模型。';
+
+/** `choices[0].message`, after refusal / content-filter checks. */
+function assistantMessageOf(json: Json): Json {
+  const choice = Array.isArray(json.choices) ? json.choices[0] : undefined;
+  const message = isObject(choice) ? choice.message : undefined;
+  if (!isObject(choice) || !isObject(message)) throw new OpenAIError('badResponse', 'API 返回的内容无法识别。\n\n' + preview(json));
+  if (typeof message.refusal === 'string' && message.refusal) {
+    throw new OpenAIError('refused', '模型拒绝了这个请求。\n\n' + message.refusal);
+  }
+  if (choice.finish_reason === 'content_filter') throw new OpenAIError('refused', '模型拒绝了这个请求。');
+  return message;
+}
+
+/** `content` is a string or (some servers) a list of text parts. */
+function messageText(message: Json): string {
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content.map((p) => (isObject(p) && typeof p.text === 'string' ? p.text : '')).join('');
+  }
+  return '';
+}
+
+/** `tool_calls` of a reply (function calls only; a missing id gets a synthetic one). */
+function parseToolCalls(raw: unknown): ToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const calls: ToolCall[] = [];
+  raw.forEach((entry, index) => {
+    if (!isObject(entry) || !isObject(entry.function)) return;
+    const name = entry.function.name;
+    if (typeof name !== 'string' || !name) return;
+    const args = entry.function.arguments;
+    calls.push({
+      id: typeof entry.id === 'string' && entry.id ? entry.id : `call_${index}`,
+      name,
+      arguments: typeof args === 'string' ? args : args === undefined ? '{}' : JSON.stringify(args),
+    });
+  });
+  return calls;
+}
 
 function preview(json: Json): string {
   return JSON.stringify(json).slice(0, 300);

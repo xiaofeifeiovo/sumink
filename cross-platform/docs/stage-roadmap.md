@@ -84,7 +84,7 @@ flowchart LR
    - **局部转换**（框选公式 → LaTeX → 剪贴板）、**全局转换**（分块装页 + 从第一页起复用未改动固定页转写 → Markdown 预览/复制/下载）、**分块识别**（本地计算「识别分块类型」与 AI 辅助「AI 识别分块」联动切换）。
 3. **自动检查调度、画布标记与原生 MathML 详情弹窗**
    - 实现 `AutoChecker` 串行队列调度：仅新落笔推进 `WritingTracker`、开放页翻页转写固定、对话丢失自动重建、`recheckModified` / `checkUnchecked` / `recheckAll` / `checkLatest` / `dismiss` / `layoutDidChange` 与「自动重新检查改过的块」开关，异常时横幅展示错误与重试。
-   - 画布覆盖层绘制红框（`error`）、橙黄框（`warning`）与合并后的灰色虚线修改框（`modifiedBox`），红/黄框右下角提供高优先命中的固定尺寸 **「详情」** 按钮；详情弹窗通过 Rust `renderLatexHtml` 渲染原生 MathML 公式、同步高亮关联块并提供底部 **「忽视」** 按钮。
+   - 画布覆盖层绘制红框（`error`）、橙黄框（`warning`）与合并后的灰色虚线修改框（`modifiedBox`），红/黄框右下角提供高优先命中的固定尺寸 **「详情」** 按钮；详情弹窗通过 Rust `renderLatexHtml` 渲染原生 MathML 公式、同步高亮关联块并提供底部 **「忽略」** 按钮。
 4. **中文文案与 Stage 2 文档**
    - 完善 `cross-platform/web/src/ui/copy.ts` 全部 Stage 2 中文文案，新增使用与技术指南 [ai-and-pdf-guide.md](./ai-and-pdf-guide.md) 并更新全套文档。
 
@@ -92,7 +92,7 @@ flowchart LR
 
 - [x] `cargo test --workspace --exclude sumink-wasm` 通过全部 Stage 0 & Stage 2 单元测试与 `stage2-vectors-golden.json` 回归验证，且 `sumink-wasm` 编译通过。
 - [x] 四大 AI 模块与 `AutoChecker` 调度器在 Web 端可通过可注入 `fetch` 的 OpenAI 兼容客户端独立配置并完整运行（通过自动化 Mock HTTP 回归测试）。
-- [x] 自动检查状态（`autoCheck`）不进撤销栈，在 `.sumink` / `.inkboard` v2 之间双向无损互通；详情弹窗支持原生 MathML 渲染与「忽视」。
+- [x] 自动检查状态（`autoCheck`）不进撤销栈，在 `.sumink` / `.inkboard` v2 之间双向无损互通；详情弹窗支持原生 MathML 渲染与「忽略」。
 - [x] 纯 Rust 导出的矢量 PDF 在任意缩放（400%+）下笔迹保持矢量锐利，JPEG/PNG 嵌入正立保真，A4 分页与 macOS `PDFExport` 一致。
 
 ---

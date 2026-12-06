@@ -3,14 +3,21 @@
  * `useStore`, the canvas through `subscribe` change flags), so it is fully unit-testable in Node.
  *
  * Undo keeps whole `Board` snapshots. `autoCheck` lives beside the board, out of the undo stack —
- * ⌘Z must undo the last stroke, never an AI check result (same rule as macOS Sumink).
+ * ⌘Z must undo the last stroke, never an AI check result (same rule as macOS Sumink). The same
+ * holds for the other document metadata: `asks` (局部提问), `notes` (钉在画布上的便签) and
+ * `context` (参考资料) — an answer arriving or a note pinned never clears the redo stack, and ⌘Z
+ * never takes them back (删除便签 / 忽略 offer an undo toast instead).
  */
 import type {
+  AskRecord,
   AutoCheckStateRecord,
+  BoardContextRecord,
   BoardImageRecord,
+  BoardState,
   InkBlock,
   InkEngineApi,
   InkPage,
+  PinnedNoteRecord,
   Point,
   Rect,
   StrokeColor,
@@ -22,16 +29,19 @@ import {
   boardIds,
   boundsOfIds,
   contentBounds,
+  deriveAskGeometry,
   emptyBoard,
   geometryView,
+  hasExportableContent,
   isBoardEmpty,
+  rectToTuple,
   removeItems,
   type Board,
 } from './board';
 import { UndoHistory } from './history';
 import { newId } from './ids';
 import { loadPreferences, savePreferences, type KeyValueStorage, type Preferences } from './preferences';
-import { insetRect, maxX, maxY } from './rect';
+import { insetRect, maxX, maxY, unionRect } from './rect';
 import type { DocumentStorage } from './storage';
 import { clampEraserRadius, type SelectionMode, type ToolId } from './tools';
 import type { FileHandleLike } from './fileIO';
@@ -49,8 +59,21 @@ export const Change = {
   images: 256,
   /** 自动检查 state or display (marks, menu) changed; never undoable. */
   autoCheck: 512,
+  /** 局部提问 records changed (or the document epoch moved on); never undoable. */
+  asks: 1024,
+  /** Pinned notes changed; never undoable. */
+  notes: 2048,
+  /** Reference context (参考资料) changed; never undoable. */
+  context: 4096,
 } as const;
-export const ALL_CHANGES = 0x3ff;
+export const ALL_CHANGES = 0x1fff;
+
+/** Width of a new pinned note (canvas units) and the gap to the ink it explains. */
+export const NOTE_DEFAULT_WIDTH = 320;
+export const NOTE_MIN_WIDTH = 200;
+export const NOTE_MAX_WIDTH = 960;
+/** Height assumed for a note when growing the canvas (its real height depends on the layout). */
+const NOTE_ESTIMATED_HEIGHT = 240;
 
 export const MIN_CANVAS = { width: 3000, height: 4000 } as const;
 export const CANVAS_MARGIN = 1500;
@@ -77,10 +100,17 @@ export interface LayoutOverlay {
 
 export type SaveStatus = 'saved' | 'saving' | 'unsaved';
 export type ToastTone = 'info' | 'success' | 'error';
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface Toast {
   id: number;
   message: string;
   tone: ToastTone;
+  /** Optional button (e.g. 「撤销」 after 删除便签 / 忽略). */
+  action?: ToastAction;
 }
 
 /** A picture ready to place: encoded bytes plus natural size in canvas units. */
@@ -108,8 +138,16 @@ export interface UiSnapshot {
   isEmpty: boolean;
   engineKind: EngineKind;
   toasts: readonly Toast[];
-  /** 局部转换 capture mode (drag a box around a formula). */
-  capturingFormula: boolean;
+  /** The board has pinned notes. */
+  hasNotes: boolean;
+  /** 局部提问 records (问答记录), dismissed and orphaned ones included. */
+  askCount: number;
+  /** Asks whose latest reply has not been opened yet. */
+  unreadAskCount: number;
+  /** Reference material is attached. */
+  hasContext: boolean;
+  /** Ink, pictures or notes to export (a board holding only notes exports too). */
+  hasExportableContent: boolean;
 }
 
 /** A committed board change: `addedStroke` is set only when a new pen stroke was written. */
@@ -131,6 +169,17 @@ export class AppStore {
 
   board: Board = emptyBoard();
   autoCheck: AutoCheckStateRecord | undefined;
+  /** 局部提问 records (out of the undo stack). */
+  asks: readonly AskRecord[] = [];
+  /** Pinned notes (out of the undo stack). */
+  notes: readonly PinnedNoteRecord[] = [];
+  /** Attached reference material (out of the undo stack). */
+  context: BoardContextRecord | null = null;
+  /**
+   * Bumped whenever the document is replaced or cleared (open, new, restore, 清空画板): AI replies
+   * tagged with an older epoch are dropped.
+   */
+  documentEpoch = 0;
   selection: ReadonlySet<string> = new Set();
   tool: ToolId = 'pen';
   prefs: Preferences;
@@ -145,8 +194,6 @@ export class AppStore {
   saveStatus: SaveStatus = 'saved';
   layout: LayoutOverlay | null = null;
   toasts: Toast[] = [];
-  /** 局部转换: dragging a box converts the formula inside; any tool choice or Esc ends it. */
-  capturingFormula = false;
   /** Every committed change (commit, undo, redo, erase end) — the auto-checker listens here. */
   onCommit: CommitListener | null = null;
   /** The whole document was replaced (open, new, restore). */
@@ -182,7 +229,8 @@ export class AppStore {
   }
 
   emit(changes: number): void {
-    const uiFlags = Change.board | Change.selection | Change.prefs | Change.tool | Change.ui | Change.layout;
+    const uiFlags =
+      Change.board | Change.selection | Change.prefs | Change.tool | Change.ui | Change.layout | Change.asks | Change.notes | Change.context;
     // Panning doesn't touch the UI snapshot (only zoom does), so React stays idle while scrolling.
     if (changes & uiFlags || (changes & Change.viewport && this.snapshotCache?.zoom !== this.viewport.scale)) {
       this.snapshotCache = null;
@@ -212,7 +260,11 @@ export class AppStore {
         isEmpty: isBoardEmpty(this.board),
         engineKind: this.engineKind,
         toasts: this.toasts,
-        capturingFormula: this.capturingFormula,
+        hasNotes: this.notes.length > 0,
+        askCount: this.asks.length,
+        unreadAskCount: this.asks.filter((a) => a.unread === true).length,
+        hasContext: !!this.context && (this.context.items.length > 0 || this.context.roots.length > 0),
+        hasExportableContent: hasExportableContent(this.board, this.notes),
       };
     }
     return this.snapshotCache;
@@ -266,9 +318,30 @@ export class AppStore {
     }
     this.fileDirty = true;
     this.growWorld();
+    const asksMoved = this.refreshAskBounds();
     this.scheduleAutosave();
-    this.emit(Change.board | Change.selection | Change.ui);
+    this.emit(Change.board | Change.selection | Change.ui | (asksMoved ? Change.asks : 0));
     this.onCommit?.(next, addedStroke);
+  }
+
+  /**
+   * Asks whose original ink is all present get their `lastCompleteBounds` refreshed (moves,
+   * inserted / removed space), so a later partial erase freezes the frame where it last was whole.
+   */
+  private refreshAskBounds(): boolean {
+    if (this.asks.length === 0) return false;
+    let changed = false;
+    const next = this.asks.map((ask) => {
+      const geometry = deriveAskGeometry(this.board, ask);
+      if (geometry.state !== 'fresh') return ask;
+      const tuple = rectToTuple(geometry.bounds);
+      const old = ask.lastCompleteBounds;
+      if (old[0] === tuple[0] && old[1] === tuple[1] && old[2] === tuple[2] && old[3] === tuple[3]) return ask;
+      changed = true;
+      return { ...ask, lastCompleteBounds: tuple };
+    });
+    if (changed) this.asks = next;
+    return changed;
   }
 
   addStroke(points: StrokeRecord['points'], width: number, color: StrokeColor): StrokeRecord | null {
@@ -286,9 +359,15 @@ export class AppStore {
     return true;
   }
 
+  /**
+   * 清空画板: one undoable step. Asks and notes stay (asks become orphaned until ⌘Z brings their
+   * ink back); requests in flight are dropped through the epoch.
+   */
   clearBoard(): void {
     if (isBoardEmpty(this.board)) return;
+    this.documentEpoch += 1;
     this.commit(emptyBoard(), 'clear', new Set());
+    this.emit(Change.asks);
   }
 
   setSelection(ids: Iterable<string>): void {
@@ -353,22 +432,10 @@ export class AppStore {
   // MARK: - Tools & preferences
 
   setTool(tool: ToolId): void {
-    // Picking any tool (even the current one) ends formula capture (macOS behaviour).
-    if (this.capturingFormula) {
-      this.capturingFormula = false;
-      this.emit(Change.tool | Change.ui);
-    }
     if (tool === this.tool) return;
     this.tool = tool;
     if (tool !== 'lasso' && this.selection.size > 0) this.selection = new Set();
     this.emit(Change.tool | Change.selection);
-  }
-
-  setCapturingFormula(on: boolean): void {
-    if (on === this.capturingFormula) return;
-    this.capturingFormula = on;
-    if (on && this.selection.size > 0) this.selection = new Set();
-    this.emit(Change.tool | Change.ui | Change.selection);
   }
 
   // MARK: - AI results (labels / groups are undoable board edits; auto-check state is not)
@@ -393,6 +460,118 @@ export class AppStore {
     this.fileDirty = true;
     this.scheduleAutosave();
     this.emit(Change.autoCheck | Change.ui);
+  }
+
+  // MARK: - Document metadata (局部提问 / 便签 / 参考资料: never undoable, autosaved)
+
+  private metadataChanged(flag: number, markDirty = true): void {
+    if (markDirty) this.fileDirty = true;
+    this.scheduleAutosave();
+    this.emit(flag | Change.ui);
+  }
+
+  setAsks(asks: readonly AskRecord[]): void {
+    this.asks = [...asks];
+    this.metadataChanged(Change.asks);
+  }
+
+  ask(id: string): AskRecord | null {
+    return this.asks.find((a) => a.id === id) ?? null;
+  }
+
+  /** Inserts or replaces the ask with `ask.id` (new ones are appended). */
+  upsertAsk(ask: AskRecord): void {
+    const index = this.asks.findIndex((a) => a.id === ask.id);
+    this.asks = index < 0 ? [...this.asks, ask] : this.asks.map((a, i) => (i === index ? ask : a));
+    this.metadataChanged(Change.asks);
+  }
+
+  /** Applies `patch` to an existing ask; null when there is none. */
+  patchAsk(id: string, patch: Partial<Omit<AskRecord, 'id'>>): AskRecord | null {
+    const current = this.ask(id);
+    if (!current) return null;
+    const next = { ...current, ...patch };
+    this.upsertAsk(next);
+    return next;
+  }
+
+  /** Removes an ask record (问答记录 → 删除); returns it for an undo toast. */
+  removeAsk(id: string): AskRecord | null {
+    const removed = this.ask(id);
+    if (!removed) return null;
+    this.asks = this.asks.filter((a) => a.id !== id);
+    this.metadataChanged(Change.asks);
+    return removed;
+  }
+
+  setNotes(notes: readonly PinnedNoteRecord[]): void {
+    this.notes = [...notes];
+    this.growWorldForNotes();
+    this.metadataChanged(Change.notes);
+  }
+
+  note(id: string): PinnedNoteRecord | null {
+    return this.notes.find((n) => n.id === id) ?? null;
+  }
+
+  /** Inserts or replaces the note with `note.id` (new ones are appended, i.e. drawn on top). */
+  upsertNote(note: PinnedNoteRecord): void {
+    const index = this.notes.findIndex((n) => n.id === note.id);
+    this.notes = index < 0 ? [...this.notes, note] : this.notes.map((n, i) => (i === index ? note : n));
+    this.growWorldForNotes();
+    this.metadataChanged(Change.notes);
+  }
+
+  private patchNote(id: string, patch: Partial<PinnedNoteRecord>): PinnedNoteRecord | null {
+    const current = this.note(id);
+    if (!current) return null;
+    const next = { ...current, ...patch, updatedAt: Date.now() };
+    this.upsertNote(next);
+    return next;
+  }
+
+  /** Moves a note's top-left corner to (x, y) in canvas units (kept on the canvas). */
+  moveNote(id: string, x: number, y: number): PinnedNoteRecord | null {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return this.patchNote(id, { x: Math.max(0, x), y: Math.max(0, y) });
+  }
+
+  /** Sets a note's width (its height follows the content). */
+  resizeNote(id: string, width: number): PinnedNoteRecord | null {
+    if (!Number.isFinite(width)) return null;
+    return this.patchNote(id, { width: clamp(width, NOTE_MIN_WIDTH, NOTE_MAX_WIDTH) });
+  }
+
+  toggleNoteCollapsed(id: string, collapsed?: boolean): PinnedNoteRecord | null {
+    const current = this.note(id);
+    if (!current) return null;
+    return this.patchNote(id, { collapsed: collapsed ?? !current.collapsed });
+  }
+
+  /** Deletes a note; returns it so a 「撤销」 toast can put it back with `upsertNote`. */
+  removeNote(id: string): PinnedNoteRecord | null {
+    const removed = this.note(id);
+    if (!removed) return null;
+    this.notes = this.notes.filter((n) => n.id !== id);
+    this.metadataChanged(Change.notes);
+    return removed;
+  }
+
+  /**
+   * The attached reference material (`null` = none). `markDirty: false` for reader-position-only
+   * changes (page turns) that should be saved without flagging the file as edited.
+   */
+  setContext(context: BoardContextRecord | null | undefined, options: { markDirty?: boolean } = {}): void {
+    const next = context ?? null;
+    if (JSON.stringify(next) === JSON.stringify(this.context)) return;
+    this.context = next;
+    this.metadataChanged(Change.context, options.markDirty ?? true);
+  }
+
+  private growWorldForNotes(): void {
+    let r: Rect | null = null;
+    for (const n of this.notes) r = unionRect(r, { x: n.x, y: n.y, width: n.width, height: NOTE_ESTIMATED_HEIGHT });
+    if (r) this.growWorld(unionRect(r, contentBounds(this.board)));
   }
 
   updatePrefs(patch: Partial<Preferences>): void {
@@ -529,10 +708,21 @@ export class AppStore {
 
   // MARK: - Documents
 
-  /** `.sumink` JSON of the board plus the preserved `autoCheck` state. */
+  /** The board plus every piece of document metadata (`autoCheck`, `asks`, `notes`, `context`). */
+  documentState(): BoardState {
+    return {
+      ...this.board,
+      ...(this.autoCheck ? { autoCheck: this.autoCheck } : {}),
+      ...(this.asks.length ? { asks: [...this.asks] } : {}),
+      ...(this.notes.length ? { notes: [...this.notes] } : {}),
+      ...(this.context ? { context: this.context } : {}),
+    };
+  }
+
+  /** `.sumink` JSON of the board plus the preserved `autoCheck`, `asks`, `notes` and `context`. */
   serialize(): string {
-    const view = { ...this.board, ...(this.autoCheck ? { autoCheck: this.autoCheck } : {}) };
-    return this.engine.encodeSuminkJson(view);
+    const view = this.documentState();
+    return this.engine.encodeSuminkJson(view, view.autoCheck, { asks: view.asks, notes: view.notes, context: view.context });
   }
 
   /** Replaces the document with parsed `.sumink` / legacy `.inkboard` JSON. Throws when it can't be read. */
@@ -544,9 +734,14 @@ export class AppStore {
     path: string | null = null,
   ): { hasAutoCheck: boolean } {
     const state = this.engine.decodeSuminkJson(jsonText);
-    const { autoCheck, ...board } = state;
+    const { autoCheck, asks, notes, context, ...board } = state;
     this.board = board;
     this.autoCheck = autoCheck;
+    // A request cannot survive a reload: `pending` comes back as `interrupted` (重试 offered).
+    this.asks = (asks ?? []).map((a) => (a.status === 'pending' ? { ...a, status: 'interrupted' as const } : a));
+    this.notes = notes ?? [];
+    this.context = context ?? null;
+    this.documentEpoch += 1;
     this.selection = new Set();
     this.history.clear();
     this.docName = name;
@@ -555,9 +750,9 @@ export class AppStore {
     this.fileDirty = markDirty;
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.growWorld();
+    if (this.notes.length) this.growWorld(this.notes.reduce<Rect | null>((r, n) => unionRect(r, { x: n.x, y: n.y, width: n.width, height: NOTE_ESTIMATED_HEIGHT }), null));
     this.layout = null;
     this.viewport = this.clampViewport({ ...this.viewport, x: 0, y: 0 });
-    this.capturingFormula = false;
     this.emit(ALL_CHANGES);
     this.onDocumentReplaced?.();
     return { hasAutoCheck: autoCheck !== undefined };
@@ -566,6 +761,10 @@ export class AppStore {
   newBoard(): void {
     this.board = emptyBoard();
     this.autoCheck = undefined;
+    this.asks = [];
+    this.notes = [];
+    this.context = null;
+    this.documentEpoch += 1;
     this.selection = new Set();
     this.history.clear();
     this.docName = null;
@@ -575,7 +774,6 @@ export class AppStore {
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.layout = null;
     this.viewport = this.clampViewport({ ...this.viewport, x: 0, y: 0, scale: 1 });
-    this.capturingFormula = false;
     this.scheduleAutosave();
     this.emit(ALL_CHANGES);
     this.onDocumentReplaced?.();
@@ -691,11 +889,23 @@ export class AppStore {
 
   // MARK: - Toasts
 
-  toast(message: string, tone: ToastTone = 'info', duration = 2600): void {
-    const toast = { id: ++this.toastSeq, message, tone };
+  /** Shows a toast; `action` adds a button (e.g. 「撤销」) that also dismisses it. Returns its id. */
+  toast(message: string, tone: ToastTone = 'info', duration = 2600, action?: ToastAction): number {
+    const id = ++this.toastSeq;
+    const toast: Toast = { id, message, tone };
+    if (action) {
+      toast.action = {
+        label: action.label,
+        onClick: () => {
+          this.dismissToast(id);
+          action.onClick();
+        },
+      };
+    }
     this.toasts = [...this.toasts.slice(-2), toast];
     this.emit(Change.ui);
-    setTimeout(() => this.dismissToast(toast.id), duration);
+    setTimeout(() => this.dismissToast(id), duration);
+    return id;
   }
 
   dismissToast(id: number): void {

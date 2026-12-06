@@ -7,6 +7,8 @@ import type {
   BlockCheckRecord,
   BlockGroupRecord,
   BlockLabelRecord,
+  BoardContextRecord,
+  BoardExtensions,
   BoardImageRecord,
   BoardState,
   CheckIssueRecord,
@@ -34,6 +36,133 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function idList(v: unknown): string[] {
   return Array.isArray(v) ? v.filter(isUuid).map((id) => id.toUpperCase()) : [];
 }
+
+// Project onto the v2 schema before saving. Unknown properties (including runtime
+// reference contents) must never make it into the file.
+type Decoder<T> = (raw: unknown) => T;
+
+function invalid(): never {
+  throw new TypeError('无效的扩展记录');
+}
+
+const stringValue: Decoder<string> = (v) => typeof v === 'string' ? v : invalid();
+const numberValue: Decoder<number> = (v) => typeof v === 'number' && Number.isFinite(v) ? v : invalid();
+const booleanValue: Decoder<boolean> = (v) => typeof v === 'boolean' ? v : invalid();
+
+function identifier(v: unknown): string {
+  const id = stringValue(v);
+  if (!id.trim()) invalid();
+  return isUuid(id) ? id.toUpperCase() : id;
+}
+
+function coordinate(v: unknown): number {
+  const n = numberValue(v);
+  // Rust f64::round rounds half away from zero, including negative ties.
+  return Number.isFinite(n * 100) ? Math.sign(n) * Math.round(Math.abs(n) * 100) / 100 : n;
+}
+
+function bounds(v: unknown): [number, number, number, number] {
+  if (!Array.isArray(v) || v.length !== 4) invalid();
+  return [coordinate(v[0]), coordinate(v[1]), coordinate(v[2]), coordinate(v[3])];
+}
+
+function oneOf<const T extends string>(...values: T[]): Decoder<T> {
+  return (v) => values.find((value) => value === v) ?? invalid();
+}
+
+function optional<T>(decode: Decoder<T>): Decoder<T | undefined> {
+  return (v) => v == null ? undefined : decode(v);
+}
+
+function arrayOf<T>(decode: Decoder<T>): Decoder<T[]> {
+  return (v) => Array.isArray(v) ? v.map(decode) : invalid();
+}
+
+function records<T>(decode: Decoder<T>): Decoder<T[]> {
+  return (v) => {
+    if (!Array.isArray(v)) {
+      if (v != null) console.warn('已跳过无效扩展列表');
+      return [];
+    }
+    const entries: T[] = [];
+    for (const value of v) {
+      try {
+        entries.push(decode(value));
+      } catch {
+        console.warn('已跳过无效扩展记录');
+      }
+    }
+    return entries;
+  };
+}
+
+function optionalRecords<T>(decode: Decoder<T>): Decoder<T[] | undefined> {
+  const decodeList = records(decode);
+  return (v) => {
+    const entries = decodeList(v);
+    return entries.length ? entries : undefined;
+  };
+}
+
+function fields<S extends Record<string, Decoder<unknown>>>(schema: S): Decoder<{ [K in keyof S]: ReturnType<S[K]> }> {
+  return (v) => {
+    if (!isRecord(v)) invalid();
+    const result: Record<string, unknown> = {};
+    for (const [key, decode] of Object.entries(schema)) {
+      const value = decode(v[key]);
+      if (value !== undefined) result[key] = value;
+    }
+    return result as { [K in keyof S]: ReturnType<S[K]> };
+  };
+}
+
+const citation = fields({ refId: identifier, page: optional(numberValue), section: optional(stringValue) });
+const turn = fields({
+  role: oneOf('user', 'assistant'), content: stringValue, createdAt: numberValue, citations: optionalRecords(citation),
+});
+const turnRecords = records(turn);
+const targetIds = arrayOf((v) => isUuid(v) ? v.toUpperCase() : invalid());
+const savedStatus = oneOf('ready', 'error', 'interrupted');
+const ask = fields({
+  id: identifier, strokeIds: targetIds, imageIds: targetIds, lastCompleteBounds: bounds,
+  status: (v) => savedStatus(v === 'pending' ? 'interrupted' : v),
+  dismissed: booleanValue, unread: optional(booleanValue), errorMessage: optional(stringValue),
+  model: optional(stringValue), turns: (v) => Array.isArray(v) ? turnRecords(v) : invalid(),
+  createdAt: numberValue, updatedAt: numberValue,
+});
+const note = fields({
+  id: identifier, askId: optional(identifier), x: coordinate, y: coordinate, width: coordinate,
+  title: stringValue, markdown: stringValue, collapsed: booleanValue, createdAt: numberValue, updatedAt: numberValue,
+});
+const sourceKind = oneOf('file', 'folder');
+const root = fields({ id: identifier, kind: sourceKind, name: stringValue, path: optional(stringValue) });
+const outline = fields({ title: stringValue, page: optional(numberValue), line: optional(numberValue) });
+const reference = fields({
+  id: identifier, name: stringValue, kind: oneOf('pdf', 'markdown', 'text'), sourceKind,
+  path: optional(stringValue), relativePath: optional(stringValue), sha256: optional(stringValue),
+  size: optional(numberValue), pageCount: optional(numberValue), charCount: optional(numberValue),
+  outline: optionalRecords(outline),
+});
+const contextFields = fields({
+  roots: records(root), items: records(reference), activeRefId: optional(identifier), activePage: optional(numberValue),
+  activeAnchor: optional(stringValue), panelOpen: optional(booleanValue), panelSide: optional(oneOf('left', 'right')),
+  panelWidth: optional(numberValue),
+});
+
+function contextRecord(raw: unknown): BoardContextRecord | undefined {
+  if (raw == null) return undefined;
+  try {
+    const context = contextFields(raw);
+    if (context.roots.length || context.items.length || Object.keys(context).length > 2) return context;
+  } catch {
+    console.warn('已跳过无效资料上下文');
+  }
+  return undefined;
+}
+
+const decodeExtensions: Decoder<BoardExtensions> = fields({
+  asks: optionalRecords(ask), notes: optionalRecords(note), context: contextRecord,
+});
 
 export function decodeSuminkJson(jsonText: string): BoardState {
   const file: unknown = JSON.parse(jsonText);
@@ -81,7 +210,7 @@ export function decodeSuminkJson(jsonText: string): BoardState {
   const board: BoardState = { strokes, images, labels: Array.from(labelMap.values()), groups };
   const autoCheck = decodeAutoCheck(file.autoCheck, board);
   if (autoCheck) board.autoCheck = autoCheck;
-  return board;
+  return Object.assign(board, decodeExtensions(file));
 }
 
 function decodeAutoCheck(raw: unknown, board: BoardState): AutoCheckStateRecord | undefined {
@@ -136,7 +265,11 @@ function isEmptyAutoCheck(s: AutoCheckStateRecord): boolean {
   return !s.enabled && s.checks.length === 0 && s.pages.length === 0;
 }
 
-export function encodeSuminkJson(board: BoardState): string {
+export function encodeSuminkJson(
+  board: BoardState,
+  autoCheck = board.autoCheck,
+  extensions: BoardExtensions = board,
+): string {
   const present = new Set(board.strokes.map((s) => s.id));
   const file: Record<string, unknown> = {
     version: SUMINK_VERSION,
@@ -167,8 +300,8 @@ export function encodeSuminkJson(board: BoardState): string {
     .filter((g) => g.strokes.length > 0);
   if (groups.length > 0) file.groups = groups;
 
-  if (board.autoCheck) {
-    const state = prune(board.autoCheck, board);
+  if (autoCheck) {
+    const state = prune(autoCheck, board);
     if (!isEmptyAutoCheck(state)) {
       file.autoCheck = {
         enabled: state.enabled,
@@ -184,5 +317,5 @@ export function encodeSuminkJson(board: BoardState): string {
       };
     }
   }
-  return JSON.stringify(file);
+  return JSON.stringify(Object.assign(file, decodeExtensions(extensions)));
 }

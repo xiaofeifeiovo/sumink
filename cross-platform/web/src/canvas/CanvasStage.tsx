@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { InkEngineApi } from '../wasm/contract';
 import type { StrokePathCache } from '../wasm/path2d';
+import type { Point } from '../wasm/contract';
 import { boardIds } from '../model/board';
-import { isBoardFileName } from '../model/fileIO';
 import { Change, type AppStore } from '../model/store';
 import type { ImageCache } from './imageCache';
-import { isImageFile } from './imageImport';
 import { InputController, type InputCommands } from './input';
 import { createInteractionState } from './interaction';
 import { CanvasRenderer, Layer } from './renderer';
@@ -17,12 +16,26 @@ export interface CanvasServices {
   images: ImageCache;
 }
 
+export interface StageCommands extends InputCommands {
+  /**
+   * Files dropped on the canvas (HTML5 drag-and-drop; the desktop shell uses native drops):
+   * boards open, pictures land at `center`, PDF / MD / TXT become references.
+   */
+  dropFiles(files: File[], center: Point): void;
+}
+
 interface Props {
   store: AppStore;
   engine: InkEngineApi;
   services: CanvasServices;
-  commands: InputCommands & { openDroppedFile(file: File): void };
+  commands: StageCommands;
   ai?: AiController | null;
+  /**
+   * Changes whenever the stage may have moved without resizing (reference panel opened, closed,
+   * dragged wider or swapped sides): the pointer pipeline re-measures its client rect so ink
+   * lands exactly under the pen.
+   */
+  layoutKey?: string;
 }
 
 /** Layers that must repaint for each kind of store change. */
@@ -36,7 +49,7 @@ function layersFor(changes: number): number {
   return layers;
 }
 
-export function CanvasStage({ store, engine, services, commands, ai = null }: Props) {
+export function CanvasStage({ store, engine, services, commands, ai = null, layoutKey = '' }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const staticRef = useRef<HTMLCanvasElement>(null);
   const liveRef = useRef<HTMLCanvasElement>(null);
@@ -44,6 +57,7 @@ export function CanvasStage({ store, engine, services, commands, ai = null }: Pr
   const commandsRef = useRef(commands);
   commandsRef.current = commands;
   const [dropActive, setDropActive] = useState(false);
+  const measureRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const stage = stageRef.current!;
@@ -64,8 +78,11 @@ export function CanvasStage({ store, engine, services, commands, ai = null }: Pr
       insertImageFiles: (files, center) => commandsRef.current.insertImageFiles(files, center),
       showShortcuts: () => commandsRef.current.showShortcuts(),
       exportPdf: () => commandsRef.current.exportPdf?.(),
-      toggleFormulaCapture: () => commandsRef.current.toggleFormulaCapture?.(),
-      captureFormula: (rect) => commandsRef.current.captureFormula?.(rect),
+      convertSelectionLatex: () => commandsRef.current.convertSelectionLatex?.(),
+      askSelection: () => commandsRef.current.askSelection?.(),
+      newBoard: commandsRef.current.newBoard ? () => commandsRef.current.newBoard?.() : undefined,
+      newFromReference: commandsRef.current.newFromReference ? () => commandsRef.current.newFromReference?.() : undefined,
+      isOverlayOpen: () => commandsRef.current.isOverlayOpen?.() ?? false,
       checkLatest: () => commandsRef.current.checkLatest?.(),
       openSettings: () => commandsRef.current.openSettings?.(),
       autoCheckButtonAt: (point) => {
@@ -102,11 +119,13 @@ export function CanvasStage({ store, engine, services, commands, ai = null }: Pr
     const observer = new ResizeObserver(measure);
     observer.observe(stage);
     window.addEventListener('resize', measure);
+    measureRef.current = measure;
     measure();
     // First paint after the restored document lands in the store.
     renderer.invalidate(Layer.all);
 
     return () => {
+      measureRef.current = null;
       observer.disconnect();
       window.removeEventListener('resize', measure);
       unsubscribe();
@@ -115,6 +134,18 @@ export function CanvasStage({ store, engine, services, commands, ai = null }: Pr
       if (pruneTimer) clearTimeout(pruneTimer);
     };
   }, [store, engine, services, ai]);
+
+  // The split view moved the stage (possibly without resizing it, e.g. panel side swapped): measure
+  // now and once more after the layout settles (CSS transitions, the drawer sliding in).
+  useEffect(() => {
+    measureRef.current?.();
+    const raf = requestAnimationFrame(() => measureRef.current?.());
+    const timer = setTimeout(() => measureRef.current?.(), 260);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [layoutKey]);
 
   const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
 
@@ -140,16 +171,10 @@ export function CanvasStage({ store, engine, services, commands, ai = null }: Pr
         e.preventDefault();
         setDropActive(false);
         const files = Array.from(e.dataTransfer.files);
-        const board = files.find((f) => isBoardFileName(f.name));
-        if (board) {
-          commandsRef.current.openDroppedFile(board);
-          return;
-        }
-        const images = files.filter(isImageFile);
-        if (images.length === 0) return;
+        if (files.length === 0) return;
         const rect = e.currentTarget.getBoundingClientRect();
         const center = store.screenToCanvas({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-        commandsRef.current.insertImageFiles(images, center);
+        commandsRef.current.dropFiles(files, center);
       }}
     >
       <canvas ref={staticRef} className="layer layer--static" aria-hidden="true" />

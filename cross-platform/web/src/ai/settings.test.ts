@@ -234,3 +234,58 @@ describe('AI settings: Stage 3 (ACP services, Bridge, migration)', () => {
     expect(checkSignature(moved)).not.toBe(base);
   });
 });
+
+describe('AI settings: 局部提问 route and L2 reference tools', () => {
+  it('defaults: an ask route like the others, tools on for 局部提问 and off for 自动检查', () => {
+    const s = defaultSettings(prompts);
+    expect(s.routes.ask).toEqual({ providerId: DEFAULT_PROVIDER_ID, model: '', thoughtLevel: '' });
+    expect(s.referenceToolsForAsk).toBe(true);
+    expect(s.referenceToolsForCheck).toBe(false);
+    expect(modulesUsing(s, DEFAULT_PROVIDER_ID)).toContain('ask');
+  });
+
+  it('an older config without an ask route inherits the 自动检查 route; missing switches get their defaults', () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      CONFIG_KEY,
+      JSON.stringify({
+        version: 2,
+        providers: [
+          { id: 'openai-default', name: 'OpenAI', baseUrl: 'https://api.test/v1', corsProxy: '' },
+          { id: 'acp.antigravity', kind: 'acp', name: 'Agy', baseUrl: '', corsProxy: '', command: 'agy', arguments: 'acp' },
+        ],
+        routes: {
+          formula: { providerId: 'openai-default', model: 'gpt-x', thoughtLevel: '' },
+          check: { providerId: 'acp.antigravity', model: 'gemini', thoughtLevel: 'high' },
+        },
+      }),
+    );
+    const loaded = loadSettings(storage, prompts);
+    expect(loaded.routes.ask).toEqual({ providerId: 'acp.antigravity', model: 'gemini', thoughtLevel: 'high' });
+    expect(loaded.referenceToolsForAsk).toBe(true);
+    expect(loaded.referenceToolsForCheck).toBe(false);
+  });
+
+  it('a stored ask route and both switches persist', () => {
+    const storage = new MemoryStorage();
+    const store = new AISettingsStore(storage, prompts);
+    store.updateRoute('ask', { model: 'ask-model', thoughtLevel: 'low' });
+    store.updateRoute('check', { model: 'check-model' });
+    store.update((s) => ({ ...s, referenceToolsForAsk: false, referenceToolsForCheck: true }));
+    const saved = JSON.parse(storage.getItem(CONFIG_KEY)!);
+    expect(saved.referenceToolsForAsk).toBe(false);
+    expect(saved.referenceToolsForCheck).toBe(true);
+    const reloaded = loadSettings(storage, prompts);
+    expect(reloaded.routes.ask).toEqual({ providerId: DEFAULT_PROVIDER_ID, model: 'ask-model', thoughtLevel: 'low' });
+    expect(reloaded.routes.check.model).toBe('check-model');
+    expect(reloaded.referenceToolsForAsk).toBe(false);
+    expect(reloaded.referenceToolsForCheck).toBe(true);
+    expect(isRouteConfigured(reloaded, 'ask')).toBe(true);
+  });
+
+  it('the ask route of a removed service is repaired like the others', () => {
+    const storage = new MemoryStorage();
+    storage.setItem(CONFIG_KEY, JSON.stringify({ providers: [{ id: 'x', name: 'X', baseUrl: 'https://x.test/v1', corsProxy: '' }], routes: { ask: { providerId: 'gone', model: 'm' } } }));
+    expect(loadSettings(storage, prompts).routes.ask.providerId).toBe('x');
+  });
+});

@@ -75,7 +75,17 @@ export interface AISettings {
   bridge: BridgeConfig;
   /** Built-in ACP presets the user removed (not added back). */
   dismissedPresets: string[];
+  /**
+   * L2 「按需深查」 for 局部提问: the API tool loop (OpenAI-compatible) and the per-document read-only
+   * ACP sandbox (desktop). Default on.
+   */
+  referenceToolsForAsk: boolean;
+  /** L2 for 自动检查 (frequent, automatic requests): default off. 全局转换 never uses tools. */
+  referenceToolsForCheck: boolean;
 }
+
+export const DEFAULT_REFERENCE_TOOLS_FOR_ASK = true;
+export const DEFAULT_REFERENCE_TOOLS_FOR_CHECK = false;
 
 export interface PromptDefaults {
   formulaPrompt: string;
@@ -165,7 +175,7 @@ export function defaultSettings(prompts: PromptDefaults, env: SettingsEnvironmen
   const route = (): ModuleRoute => ({ providerId: DEFAULT_PROVIDER_ID, model: '', thoughtLevel: '' });
   return {
     providers: [defaultProvider(), ...(env.acpPresets ? ACP_PRESETS.map(presetProvider) : [])],
-    routes: { formula: route(), document: route(), segmentation: route(), check: route() },
+    routes: { ask: route(), formula: route(), document: route(), segmentation: route(), check: route() },
     formulaPrompt: prompts.formulaPrompt,
     documentPrompt: prompts.documentPrompt,
     maxImagePixels: MAX_IMAGE_PIXELS.default,
@@ -173,6 +183,8 @@ export function defaultSettings(prompts: PromptDefaults, env: SettingsEnvironmen
     autoRecheck: false,
     bridge: defaultBridgeConfig(),
     dismissedPresets: [],
+    referenceToolsForAsk: DEFAULT_REFERENCE_TOOLS_FOR_ASK,
+    referenceToolsForCheck: DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
   };
 }
 
@@ -255,7 +267,12 @@ export function connectionKey(provider: AIProvider): string {
 
 /** Changes when the 自动检查 route changes in a way that invalidates its conversation. */
 export function checkSignature(settings: AISettings): string {
-  const route = settings.routes.check;
+  return routeSignature(settings, 'check');
+}
+
+/** A module's route identity (service connection, model, thinking level). */
+export function routeSignature(settings: AISettings, module: AIModule): string {
+  const route = settings.routes[module];
   const provider = providerById(settings, route.providerId);
   return JSON.stringify([route.providerId, provider ? connectionKey(provider) : '', route.model, route.thoughtLevel]);
 }
@@ -340,6 +357,8 @@ interface StoredConfig {
   autoRecheck: boolean;
   bridge?: Partial<BridgeConfig>;
   dismissedPresets?: string[];
+  referenceToolsForAsk?: boolean;
+  referenceToolsForCheck?: boolean;
 }
 
 type StoredCatalogs = Record<
@@ -417,6 +436,8 @@ export function loadSettings(storage: KeyValueStorage | null, prompts: PromptDef
     autoRecheck: raw.autoRecheck === true,
     bridge: loadBridge(raw.bridge),
     dismissedPresets: Array.isArray(raw.dismissedPresets) ? raw.dismissedPresets.filter((x): x is string => typeof x === 'string') : [],
+    referenceToolsForAsk: typeof raw.referenceToolsForAsk === 'boolean' ? raw.referenceToolsForAsk : DEFAULT_REFERENCE_TOOLS_FOR_ASK,
+    referenceToolsForCheck: typeof raw.referenceToolsForCheck === 'boolean' ? raw.referenceToolsForCheck : DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
   };
   for (const module of AI_MODULES) {
     const route = raw.routes?.[module];
@@ -428,6 +449,9 @@ export function loadSettings(storage: KeyValueStorage | null, prompts: PromptDef
       };
     }
   }
+  // Configs from before 局部提问: it starts on the 自动检查 route (service, model, thinking level).
+  const storedAsk = raw.routes?.ask;
+  if (!storedAsk || typeof storedAsk !== 'object') settings.routes.ask = { ...settings.routes.check };
   if (env.acpPresets) settings = mergeAcpPresets(settings);
   return withCatalogs(repairRoutes(settings), catalogs);
 }
@@ -481,6 +505,8 @@ export function saveSettings(storage: KeyValueStorage | null, settings: AISettin
     autoRecheck: settings.autoRecheck,
     bridge: settings.bridge,
     dismissedPresets: settings.dismissedPresets,
+    referenceToolsForAsk: settings.referenceToolsForAsk,
+    referenceToolsForCheck: settings.referenceToolsForCheck,
   };
   const catalogs: StoredCatalogs = {};
   for (const p of settings.providers) {

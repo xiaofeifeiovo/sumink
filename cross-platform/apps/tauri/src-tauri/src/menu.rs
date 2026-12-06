@@ -8,15 +8,17 @@
 
 use serde::Serialize;
 use tauri::{
-    menu::{Menu, MenuItem, MenuItemBuilder, SubmenuBuilder},
+    menu::{Menu, MenuItem, MenuItemBuilder, MenuItemKind, SubmenuBuilder},
     AppHandle, Emitter, Runtime,
 };
 
 pub const MENU_ACTION_EVENT: &str = "sumink://menu-action";
 
 /// Every contract `MenuAction`, in menu order.
-pub const MENU_ACTIONS: [&str; 14] = [
+pub const MENU_ACTIONS: [&str; 19] = [
     "new",
+    "new-in-folder",
+    "new-from-reference",
     "open",
     "save",
     "save-as",
@@ -24,7 +26,10 @@ pub const MENU_ACTIONS: [&str; 14] = [
     "export-pdf",
     "toggle-grid",
     "toggle-blocks",
+    "toggle-reference-panel",
     "formula",
+    "ask-selection",
+    "ask-history",
     "document",
     "segment",
     "toggle-autocheck",
@@ -57,6 +62,13 @@ fn item<R: Runtime>(
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let file = SubmenuBuilder::new(app, "文件")
         .item(&item(app, "new", "新建", Some("CmdOrCtrl+N"))?)
+        .item(&item(app, "new-in-folder", "在文件夹中新建空白笔记…", None)?)
+        .item(&item(
+            app,
+            "new-from-reference",
+            "基于参考资料新建…",
+            Some("CmdOrCtrl+Shift+N"),
+        )?)
         .item(&item(app, "open", "打开…", Some("CmdOrCtrl+O"))?)
         .separator()
         .item(&item(app, "save", "保存", Some("CmdOrCtrl+S"))?)
@@ -87,12 +99,17 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let view = SubmenuBuilder::new(app, "显示")
         .item(&item(app, "toggle-grid", "显示点格", None)?)
         .item(&item(app, "toggle-blocks", "显示分块", None)?)
+        .separator()
+        .item(&item(app, "toggle-reference-panel", "参考资料面板", None)?)
         .build()?;
     let convert = SubmenuBuilder::new(app, "转换")
+        .item(&item(app, "ask-selection", "对选区提问…", Some("CmdOrCtrl+K"))?)
+        .item(&item(app, "ask-history", "问答记录", None)?)
+        .separator()
         .item(&item(
             app,
             "formula",
-            "局部转换（公式 → LaTeX）",
+            "选区转 LaTeX",
             Some("CmdOrCtrl+Shift+L"),
         )?)
         .item(&item(app, "document", "全局转换（画板 → Markdown）", None)?)
@@ -148,4 +165,22 @@ pub fn handle_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             },
         );
     }
+}
+
+/// Enables / disables the custom item `id` wherever it sits in the menu bar.
+pub fn set_enabled<R: Runtime>(app: &AppHandle<R>, id: &str, enabled: bool) -> tauri::Result<()> {
+    if !MENU_ACTIONS.contains(&id) {
+        return Ok(());
+    }
+    let Some(menu) = app.menu() else {
+        return Ok(());
+    };
+    for top in menu.items()? {
+        if let MenuItemKind::Submenu(sub) = top {
+            if let Some(MenuItemKind::MenuItem(found)) = sub.get(id) {
+                return found.set_enabled(enabled);
+            }
+        }
+    }
+    Ok(())
 }

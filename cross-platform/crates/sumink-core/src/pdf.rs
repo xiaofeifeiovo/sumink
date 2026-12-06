@@ -1,4 +1,7 @@
-use crate::{path_commands, pdf_layout, Board, PathCommand, PdfLayoutOptions, StrokeColor};
+use crate::{
+    pages::pdf_layout_with_options, path_commands, Board, BoardImage, Ids, PathCommand,
+    PdfLayoutOptions, StrokeColor,
+};
 use flate2::{write::ZlibEncoder, Compression};
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
@@ -185,8 +188,41 @@ fn rgb(s: &mut String, c: StrokeColor) {
     )
     .unwrap()
 }
+fn draw_images(
+    layer: &[BoardImage],
+    offset: usize,
+    page_ids: &Ids,
+    objects: &mut Objects,
+    images: &mut BTreeMap<usize, Option<usize>>,
+    content: &mut String,
+    xobjects: &mut String,
+) {
+    for (index, img) in layer
+        .iter()
+        .enumerate()
+        .filter(|(_, img)| page_ids.contains(&img.id))
+    {
+        let i = offset + index;
+        if let Some(obj) = *images
+            .entry(i)
+            .or_insert_with(|| embed_image(objects, &img.data))
+        {
+            let frame = img.frame;
+            writeln!(
+                content,
+                "q {} 0 0 {} {} {} cm /Im{i} Do Q",
+                frame.width,
+                -frame.height,
+                frame.x,
+                frame.max_y()
+            )
+            .unwrap();
+            write!(xobjects, " /Im{i} {obj} 0 R").unwrap()
+        }
+    }
+}
 pub fn export_pdf(board: &Board, options: PdfLayoutOptions) -> Option<Vec<u8>> {
-    let pages = pdf_layout(board, options.clone());
+    let pages = pdf_layout_with_options(board, &options);
     if pages.is_empty() {
         return None;
     }
@@ -209,28 +245,21 @@ pub fn export_pdf(board: &Board, options: PdfLayoutOptions) -> Option<Vec<u8>> {
         let mut content=format!("q\n1 0 0 1 {margin} {} cm\n{scale} 0 0 {} 0 0 cm\n1 0 0 1 {} {} cm\n{} {} {} {} re W n\n",options.page_size.height-margin,-scale,-r.x,-r.y,r.x,r.y,r.width,r.height);
         let mut xobjects = String::new();
         let mut graphics = BTreeMap::new();
-        for (i, img) in board
-            .images
+        draw_images(
+            &board.images,
+            0,
+            &page.ids,
+            &mut objects,
+            &mut images,
+            &mut content,
+            &mut xobjects,
+        );
+        let has_overlay = options
+            .overlay_images
             .iter()
-            .enumerate()
-            .filter(|(_, img)| page.ids.contains(&img.id))
-        {
-            if let Some(obj) = *images
-                .entry(i)
-                .or_insert_with(|| embed_image(&mut objects, &img.data))
-            {
-                let frame = img.frame;
-                writeln!(
-                    content,
-                    "q {} 0 0 {} {} {} cm /Im{i} Do Q",
-                    frame.width,
-                    -frame.height,
-                    frame.x,
-                    frame.max_y()
-                )
-                .unwrap();
-                write!(xobjects, " /Im{i} {obj} 0 R").unwrap()
-            }
+            .any(|im| page.ids.contains(&im.id));
+        if has_overlay {
+            content.push_str("q\n");
         }
         let mut prev: Option<StrokeColor> = None;
         for stroke in board.strokes.iter().filter(|s| page.ids.contains(&s.id)) {
@@ -275,6 +304,19 @@ pub fn export_pdf(board: &Board, options: PdfLayoutOptions) -> Option<Vec<u8>> {
         if prev.is_some() {
             content.push_str("f\n")
         }
+        if has_overlay {
+            // Restore the original opacity before painting notes over translucent ink.
+            content.push_str("Q\n");
+            draw_images(
+                &options.overlay_images,
+                board.images.len(),
+                &page.ids,
+                &mut objects,
+                &mut images,
+                &mut content,
+                &mut xobjects,
+            );
+        }
         content.push_str("Q\n");
         let stream = objects.stream("/Filter /FlateDecode", &deflate(content.as_bytes()));
         let mut gs = String::new();
@@ -291,4 +333,81 @@ pub fn export_pdf(board: &Board, options: PdfLayoutOptions) -> Option<Vec<u8>> {
     )
     .into_bytes();
     Some(objects.finish(root, info))
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use crate::{decode_json, Id, Rect};
+    use std::io::Read;
+
+    fn ink() -> Board {
+        decode_json(r#"{"version":2,"strokes":[{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","width":2,"points":[4,5,1]}]}"#).unwrap()
+    }
+
+    fn picture(y: f64) -> BoardImage {
+        let mut data = Vec::new();
+        let mut writer = png::Encoder::new(&mut data, 1, 1).write_header().unwrap();
+        writer.write_image_data(&[127]).unwrap();
+        writer.finish().unwrap();
+        BoardImage {
+            id: Id::fresh(),
+            frame: Rect::new(0., y, 24., 30.),
+            data,
+        }
+    }
+
+    fn page_streams(pdf: &[u8]) -> Vec<String> {
+        // Color samples are also compressed. Only page streams start with the saved CTM.
+        pdf.windows(8)
+            .enumerate()
+            .filter(|(_, w)| *w == b"\nstream\n")
+            .filter_map(|(at, _)| {
+                let mut s = String::new();
+                flate2::read::ZlibDecoder::new(&pdf[at + 8..])
+                    .read_to_string(&mut s)
+                    .ok()?;
+                s.starts_with("q\n").then_some(s)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notes_alone_paginate() {
+        let options = PdfLayoutOptions {
+            overlay_images: vec![picture(0.), picture(5000.)],
+            ..Default::default()
+        };
+        let pages = page_streams(&export_pdf(&Board::default(), options).unwrap());
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("/Im0 Do"));
+        assert!(pages[1].contains("/Im1 Do"));
+    }
+
+    #[test]
+    fn notes_paint_after_ink_with_original_opacity() {
+        let mut board = ink();
+        board.strokes[0].color.alpha = 127;
+        board.images.push(picture(0.));
+        let options = PdfLayoutOptions {
+            overlay_images: vec![picture(0.)],
+            ..Default::default()
+        };
+        let pages = page_streams(&export_pdf(&board, options).unwrap());
+        let page = &pages[0];
+        let fill = page.find("\nf\nQ\n").unwrap();
+        assert!(page.find("/Im0 Do").unwrap() < fill);
+        assert!(fill < page.find("/Im1 Do").unwrap());
+    }
+
+    #[test]
+    fn empty_overlay_matches_legacy_pdf_bytes() {
+        let bytes = export_pdf(&ink(), PdfLayoutOptions::default()).unwrap();
+        // FNV-1a of this document from the original exporter (locked flate2).
+        assert_eq!(bytes.len(), 725);
+        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+        assert_eq!(hash, 0xde237fe3860c572f);
+    }
 }

@@ -8,9 +8,10 @@
  * The scheduler and transcriber depend only on the `AiImageRenderer` interface; Node tests pass a
  * deterministic fake, the app passes `createCanvasAiRenderer` (OffscreenCanvas / <canvas>).
  */
-import type { CheckUnit, InkEngineApi, InkPage, LabelingUnit, Rect } from '../wasm/contract';
+import type { BoardState, CheckUnit, InkBlock, InkEngineApi, InkPage, LabelingUnit, LayoutResult, Rect } from '../wasm/contract';
+import { assemblePages } from '../wasm/fallback/layout';
 import { StrokePathCache } from '../wasm/path2d';
-import { subsetBoard, type Board } from '../model/board';
+import { contentBounds, subsetBoard, type Board } from '../model/board';
 import { insetRect, integralRect, intersection, rectsIntersect, unionRect } from '../model/rect';
 import { bytesToBase64 } from '../canvas/base64';
 import { drawImages, fillStrokes } from '../canvas/draw';
@@ -31,7 +32,20 @@ export interface TaggedBox {
   bounds: Rect;
 }
 
-export interface AiImageRenderer {
+export interface AskRenderedImages {
+  contextImage: RenderedImage;
+  detailImage: RenderedImage | null;
+  selectionBounds: Rect;
+  isSparse: boolean;
+}
+
+interface SelectionImageRenderer {
+  /** Both selection renderers take a total pixel area budget. */
+  renderSelectionFormula(board: BoardState, selectionIds: ReadonlySet<string>, maxPixels: number): Promise<RenderedImage | null>;
+  renderAskImages(board: BoardState, layout: LayoutResult | null, selectionIds: ReadonlySet<string>, maxPixels: number): Promise<AskRenderedImages | null>;
+}
+
+export interface AiImageRenderer extends Partial<SelectionImageRenderer> {
   formulaCrop(board: Board, rect: Rect, maxPixels?: number): Promise<RenderedImage | null>;
   documentPage(board: Board, page: InkPage, maxPixels: number): Promise<RenderedImage | null>;
   labelingPages(board: Board, units: readonly LabelingUnit[], pages: readonly InkPage[], maxPixels: number): Promise<RenderedImage[]>;
@@ -168,6 +182,128 @@ async function renderInk(
 
 // MARK: - Requests
 
+export function roundedRectPerimeter(width: number, height: number, radius: number): number {
+  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+  return 2 * (width + height - 4 * r) + 2 * Math.PI * r;
+}
+
+function selectionGeometry(selected: Board) {
+  const selectionBounds = contentBounds(selected);
+  if (!selectionBounds) return null;
+  const widths = selected.strokes.map((stroke) => stroke.width).sort((a, b) => a - b);
+  const mid = Math.floor(widths.length / 2);
+  let medianStrokeWidth = widths[mid] ?? 0;
+  if (widths.length > 0 && widths.length % 2 === 0) {
+    medianStrokeWidth = (widths[mid - 1] + widths[mid]) / 2;
+  }
+  const padding = widths.length ? Math.min(24, Math.max(8, 3 * medianStrokeWidth)) : 16;
+  return { selectionBounds, medianStrokeWidth, padding };
+}
+
+/** Split at empty horizontal or vertical gutters when layout membership is unavailable. */
+function splitAtGutters(rects: Rect[], axis: 'x' | 'y', gap: number): Rect[][] {
+  const extent = axis === 'x' ? 'width' : 'height';
+  const groups: Rect[][] = [];
+  let end = -Infinity;
+  for (const rect of rects.sort((a, b) => a[axis] - b[axis])) {
+    if (rect[axis] > end + gap) groups.push([]);
+    groups[groups.length - 1].push(rect);
+    end = Math.max(end, rect[axis] + rect[extent]);
+  }
+  return groups;
+}
+
+function selectionClusters(selected: Board, layout: LayoutResult | null | undefined, gap: number): Rect[] {
+  const remaining = new Map<string, Rect>();
+  for (const stroke of selected.strokes) remaining.set(stroke.id, stroke.bounds);
+  for (const image of selected.images) remaining.set(image.id, image.frame);
+  const clusters: Rect[] = [];
+  function visit(block: InkBlock) {
+    // Figure parents can repeat their children's IDs. Assign each member once, at the finest level.
+    for (const child of block.children) visit(child);
+    let bounds: Rect | null = null;
+    for (const id of [...block.strokeIds, ...block.imageIds]) {
+      const rect = remaining.get(id);
+      if (rect) {
+        bounds = unionRect(bounds, rect);
+        remaining.delete(id);
+      }
+    }
+    if (bounds) clusters.push(bounds);
+  }
+  layout?.blocks.forEach(visit);
+  for (const row of splitAtGutters(Array.from(remaining.values()), 'y', gap)) {
+    for (const group of splitAtGutters(row, 'x', gap)) {
+      clusters.push(group.reduce((a, b) => unionRect(a, b)!));
+    }
+  }
+  return clusters;
+}
+
+/** Leave room for nearby handwriting, and clip oversized neighboring blocks to a local window. */
+function askContextBounds(bounds: Rect, ids: ReadonlySet<string>, layout: LayoutResult | null | undefined, sparse: boolean): Rect {
+  const line = Math.max(16, Math.min(48, layout?.textHeight ?? 24));
+  const reach = line * (sparse ? 2 : 1);
+  let context = insetRect(bounds, -3 * reach, -2 * reach);
+  if (!layout) return context;
+  const window = insetRect(bounds, -10 * reach, -6 * reach);
+  for (const page of assemblePages(layout.blocks)) {
+    if (!page.ids.some((id) => ids.has(id))) continue;
+    for (const block of page.blocks) {
+      const near = intersection(insetRect(block.bounds, -line / 2), window);
+      if (near) context = unionRect(context, near)!;
+    }
+  }
+  return context;
+}
+
+function pixelScale(rect: Rect, budget: number): number {
+  const side = Math.max(rect.width, rect.height);
+  return Math.min(2, BLOCK_MAX_PIXELS / side, Math.sqrt(budget / (rect.width * rect.height)));
+}
+
+function askMetrics(selected: Board, layout: LayoutResult | null | undefined, budget: number) {
+  const geometry = selectionGeometry(selected);
+  if (!geometry) return null;
+  const { selectionBounds, medianStrokeWidth, padding } = geometry;
+  const clusters = selectionClusters(selected, layout, 2 * padding);
+  const area = selectionBounds.width * selectionBounds.height;
+  const covered = clusters.reduce((sum, rect) => sum + rect.width * rect.height, 0);
+  const coverageRatio = area > 0 ? Math.min(1, covered / area) : 1;
+  const scale = pixelScale(insetRect(selectionBounds, -padding), budget);
+  const isSparse = (clusters.length > 1 && coverageRatio < 0.25) || (medianStrokeWidth > 0 && scale * medianStrokeWidth < 1.5);
+  const selectedStrokeIds = selected.strokes.map((stroke) => stroke.id);
+  const selectedImageIds = selected.images.map((image) => image.id);
+  const ids = new Set([...selectedStrokeIds, ...selectedImageIds]);
+  return {
+    ...geometry, coverageRatio, scale, isSparse,
+    contextBounds: askContextBounds(selectionBounds, ids, layout, isSparse),
+    selectedStrokeIds, selectedImageIds,
+  };
+}
+
+export function computeAskCropMetrics(board: BoardState, selectionIds: ReadonlySet<string>, layout?: LayoutResult | null, maxPixels = BLOCK_MAX_PIXELS ** 2) {
+  return askMetrics(subsetBoard(board, selectionIds), layout, maxPixels);
+}
+
+/** Account for renderArea's one-pixel minimum on the short axis of a very thin crop. */
+function rasterScale(rect: Rect, budget: number): number {
+  if (!(budget >= 1)) return 0;
+  return Math.min(pixelScale(rect, budget), Math.floor(budget) / Math.max(rect.width, rect.height));
+}
+
+function selectionFrame(ctx: Ctx2D, scale: number, bounds: Rect, padding: number, sparse: boolean): void {
+  const box = insetRect(bounds, -padding / 2);
+  ctx.beginPath();
+  ctx.roundRect(box.x, box.y, box.width, box.height, Math.min(padding, box.width / 2, box.height / 2));
+  ctx.fillStyle = 'rgba(139, 92, 246, 0.06)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgb(139 92 246)';
+  ctx.lineWidth = (sparse ? 3 : 2) / scale;
+  ctx.setLineDash([6 / scale, 4 / scale]);
+  ctx.stroke();
+}
+
 /**
  * 局部转换: the ink touching the capture box, cropped to that ink (plus a little padding) inside
  * the box. Strokes only — pictures under a formula are not sent (macOS behaviour).
@@ -295,8 +431,29 @@ export function renderAutoCheckPageImage(
 }
 
 /** The browser renderer used by the app. */
-export function createCanvasAiRenderer(engine: Pick<InkEngineApi, 'strokeOutlineCommands'>, images: ImageCache): AiImageRenderer {
+export function createCanvasAiRenderer(engine: Pick<InkEngineApi, 'strokeOutlineCommands'>, images: ImageCache): AiImageRenderer & SelectionImageRenderer {
   return {
+    async renderSelectionFormula(board, ids, maxPixels) {
+      const selected = subsetBoard(board, ids);
+      const geometry = selectionGeometry(selected);
+      if (!geometry) return null;
+      const crop = insetRect(geometry.selectionBounds, -geometry.padding);
+      return renderArea(selected, crop, rasterScale(crop, maxPixels), engine, images);
+    },
+    async renderAskImages(board, layout, ids, maxPixels) {
+      const budget = Math.floor(maxPixels);
+      if (!(budget >= 1)) return null;
+      const selected = subsetBoard(board, ids);
+      const metrics = askMetrics(selected, layout, budget);
+      if (!metrics) return null;
+      const { selectionBounds, contextBounds, padding, isSparse } = metrics;
+      const crop = insetRect(selectionBounds, -padding);
+      const detailImage = await renderArea(selected, crop, rasterScale(crop, Math.floor(budget / 2)), engine, images);
+      const remaining = budget - (detailImage ? detailImage.width * detailImage.height : 0);
+      const contextImage = await renderArea(board, contextBounds, rasterScale(contextBounds, remaining), engine, images,
+        (ctx, scale) => selectionFrame(ctx, scale, selectionBounds, padding, isSparse));
+      return contextImage && { contextImage, detailImage, selectionBounds, isSparse };
+    },
     formulaCrop: (board, rect, maxPixels) => renderFormulaCrop(board, rect, engine, images, maxPixels),
     documentPage: (board, page, maxPixels) => renderDocumentPage(board, page, engine, images, maxPixels),
     labelingPages: (board, units, pages, maxPixels) => renderLabelingPages(board, units, pages, engine, images, maxPixels),

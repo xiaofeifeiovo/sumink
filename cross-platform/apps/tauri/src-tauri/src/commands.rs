@@ -312,3 +312,158 @@ pub async fn export_pdf_native(
 pub fn take_pending_open_files(state: State<'_, AppState>) -> Vec<String> {
     state.take_pending_open_files()
 }
+
+// MARK: - Reference material (参考资料)
+
+use crate::references::{
+    self, ReferenceFolderDto, ReferenceScanDto, SandboxDto, SandboxEntry,
+};
+
+/// Multi-select panel for `.pdf/.md/.markdown/.txt/.tex`; each file with kind, size and SHA-256.
+#[tauri::command]
+pub async fn pick_reference_files<R: Runtime>(app: AppHandle<R>) -> CmdResult<ReferenceScanDto> {
+    files::pick_reference_files(&app).await
+}
+
+/// Folder panel; `null` when cancelled. Desktop only.
+#[tauri::command]
+pub async fn pick_reference_folder<R: Runtime>(
+    app: AppHandle<R>,
+) -> CmdResult<Option<ReferenceFolderDto>> {
+    #[cfg(desktop)]
+    return files::pick_reference_folder(&app).await;
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(crate::FOLDER_UNSUPPORTED.into())
+    }
+}
+
+/// Safe recursive scan of picked files / folders (symlinks skipped, depth ≤ 3, ≤ 40 files, ≤ 50 MB each).
+#[tauri::command]
+pub async fn scan_reference_sources(roots: Vec<String>) -> CmdResult<ReferenceScanDto> {
+    blocking(move || {
+        let roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+        Ok(references::scan_reference_sources(&roots))
+    })
+    .await
+}
+
+/// Raw bytes of one reference file, delivered to JS as an `ArrayBuffer` (no JSON number array).
+#[tauri::command]
+pub async fn read_reference_bytes(
+    path: String,
+    max_bytes: Option<u64>,
+) -> CmdResult<tauri::ipc::Response> {
+    let bytes =
+        blocking(move || references::read_reference_bytes(&PathBuf::from(path), max_bytes)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Bytes of one natively dropped picture (symlinks / other types / > 25 MB rejected).
+#[tauri::command]
+pub async fn read_image_bytes(
+    path: String,
+    max_bytes: Option<u64>,
+) -> CmdResult<tauri::ipc::Response> {
+    let bytes =
+        blocking(move || references::read_image_bytes(&PathBuf::from(path), max_bytes)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Save panel pre-filled with `suggested_dir` and a collision-free `<stem>.sumink`; writes
+/// `content` to the chosen file at once. `null` when cancelled.
+#[tauri::command]
+pub async fn create_board_file<R: Runtime>(
+    app: AppHandle<R>,
+    suggested_dir: Option<String>,
+    suggested_name: String,
+    content: String,
+) -> CmdResult<Option<SavedFile>> {
+    files::create_board_file(&app, suggested_dir, &suggested_name, content).await
+}
+
+/// `<stem>.sumink` (or `<stem> (n).sumink`) free in `dir`.
+#[tauri::command]
+pub async fn suggest_board_name(
+    dir: String,
+    ref_stem: String,
+    ref_ext: Option<String>,
+) -> CmdResult<String> {
+    blocking(move || {
+        Ok(references::suggest_board_name(
+            &PathBuf::from(dir),
+            &ref_stem,
+            ref_ext.as_deref(),
+        ))
+    })
+    .await
+}
+
+/// Atomically (re)builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` (≤ 150 MB, `manifest.json`).
+#[tauri::command]
+pub async fn prepare_acp_sandbox(
+    doc_hash: String,
+    entries: Vec<SandboxEntry>,
+) -> CmdResult<SandboxDto> {
+    #[cfg(desktop)]
+    return blocking(move || references::prepare_acp_sandbox(&doc_hash, &entries)).await;
+    #[cfg(mobile)]
+    {
+        let _ = (doc_hash, entries);
+        Err(crate::ACP_UNSUPPORTED.into())
+    }
+}
+
+/// Deletes the document's sandbox folder; idempotent.
+#[tauri::command]
+pub async fn cleanup_acp_sandbox(doc_hash: String) -> CmdResult<()> {
+    blocking(move || references::cleanup_acp_sandbox(&doc_hash)).await
+}
+
+#[tauri::command]
+pub fn compute_relative_path(board_path: String, target_path: String) -> Option<String> {
+    references::compute_relative_path(&PathBuf::from(board_path), &PathBuf::from(target_path))
+}
+
+#[tauri::command]
+pub async fn resolve_reference_path(
+    board_path: Option<String>,
+    rel_path: Option<String>,
+    abs_path: Option<String>,
+) -> CmdResult<Option<String>> {
+    blocking(move || {
+        Ok(references::resolve_reference_path(
+            board_path.as_deref().map(std::path::Path::new),
+            rel_path.as_deref(),
+            abs_path.as_deref(),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reveal_in_folder(path: String) -> CmdResult<()> {
+    #[cfg(desktop)]
+    return blocking(move || references::reveal_in_folder(&PathBuf::from(path))).await;
+    #[cfg(mobile)]
+    {
+        let _ = path;
+        Err(crate::FOLDER_UNSUPPORTED.into())
+    }
+}
+
+// MARK: - Menu state
+
+/// Enables / disables a native menu item by its menu-action id (e.g. 「选区转 LaTeX」 follows the
+/// selection). Unknown ids and mobile shells are a no-op.
+#[tauri::command]
+pub fn menu_set_enabled<R: Runtime>(app: AppHandle<R>, action: String, enabled: bool) -> CmdResult<()> {
+    #[cfg(desktop)]
+    return crate::menu::set_enabled(&app, &action, enabled).map_err(|e| e.to_string());
+    #[cfg(mobile)]
+    {
+        let _ = (app, action, enabled);
+        Ok(())
+    }
+}

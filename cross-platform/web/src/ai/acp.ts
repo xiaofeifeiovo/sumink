@@ -13,7 +13,7 @@ import type {
   PlatformAdapter,
   PromptPart as WirePromptPart,
 } from '../platform/types';
-import { CancelledError, type ModelBackend, type ModelCatalog, type ModelConversation, type PromptPart } from './types';
+import { CancelledError, type ModelBackend, type ModelCatalog, type ModelConversation, type ModelRequestOptions, type PromptPart } from './types';
 
 /** `npx`-launched agents may download a package on start: never start them implicitly. */
 export function isNpx(command: string): boolean {
@@ -143,12 +143,13 @@ export class AcpBackend implements ModelBackend {
   }
 
   /** One independent request (the agent opens a session, answers, and closes it). */
-  async send(parts: readonly PromptPart[], options: { model: string; thoughtLevel?: string; signal?: AbortSignal }): Promise<string> {
+  async send(parts: readonly PromptPart[], options: ModelRequestOptions): Promise<string> {
     const request: AcpSendRequest = {
       ...this.targetRequest(),
       model: options.model,
       thoughtLevel: options.thoughtLevel ?? '',
       parts: toWireParts(parts),
+      ...this.sandbox(options.sandboxDir),
     };
     const reply = await this.transport.send(request, options.signal);
     if (!reply.trim()) throw new AcpError(emptyReplyMessage);
@@ -156,12 +157,29 @@ export class AcpBackend implements ModelBackend {
   }
 
   /** A session kept open on the agent; every `send` is one more `session/prompt`. */
-  async openConversation(options: { model: string; thoughtLevel?: string; signal?: AbortSignal }): Promise<ModelConversation> {
-    const id = await this.transport.open(
-      { ...this.targetRequest(), model: options.model, thoughtLevel: options.thoughtLevel ?? '' },
-      options.signal,
-    );
-    return new AcpConversation(this.transport, id);
+  async openConversation(options: ModelRequestOptions): Promise<ModelConversation> {
+    const request: AcpConversationOpenRequest = {
+      ...this.targetRequest(),
+      model: options.model,
+      thoughtLevel: options.thoughtLevel ?? '',
+      ...this.sandbox(options.sandboxDir),
+    };
+    const id = await this.transport.open(request, options.signal);
+    return new AcpConversation(this.transport, id, request.sandboxDir ?? null);
+  }
+
+  /** Whether `sandboxDir` reaches the agent: only the desktop's own native client gets one. */
+  get acceptsSandbox(): boolean {
+    return this.transport.via === 'native';
+  }
+
+  /**
+   * `{ sandboxDir }` for the native desktop client; nothing through the Bridge (remote ACP falls
+   * back to L0 / L1 evidence sent inline; a local path is never handed to another device).
+   */
+  private sandbox(dir: string | null | undefined): { sandboxDir?: string } {
+    const trimmed = typeof dir === 'string' ? dir.trim() : '';
+    return this.acceptsSandbox && trimmed ? { sandboxDir: trimmed } : {};
   }
 
   private targetRequest(): AcpTargetRequest {
@@ -176,6 +194,8 @@ export class AcpConversation implements ModelConversation {
   constructor(
     private readonly transport: AcpTransport,
     readonly conversationId: string,
+    /** The sandbox this session may read (null = no file access); closing it revokes that. */
+    readonly sandboxDir: string | null = null,
   ) {}
 
   get isUsable(): boolean {

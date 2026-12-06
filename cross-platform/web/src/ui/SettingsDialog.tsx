@@ -409,6 +409,28 @@ function ModuleCard({
           ))}
         </select>
 
+        {(module === 'ask' || module === 'check') && (
+          <>
+            <span aria-hidden="true" />
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={module === 'ask' ? settings.referenceToolsForAsk : settings.referenceToolsForCheck}
+                onChange={(e) => ai.toggleReferenceTools(module, e.target.checked)}
+              />
+              <span>
+                {copy.reference.popover.toolsHeading}
+                <small>{copy.reference.popover.toolsHint}</small>
+              </span>
+            </label>
+          </>
+        )}
+        {module === 'document' && (
+          <>
+            <span aria-hidden="true" />
+            <p className="field-hint">{copy.reference.popover.toolsDocumentHint}</p>
+          </>
+        )}
         {module === 'document' && <ImagePixelsField ai={ai} settings={settings} />}
         {module === 'segmentation' && <SegmentationModeField ai={ai} settings={settings} />}
         {module === 'check' && (

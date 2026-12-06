@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { AutoCheckStateRecord, StrokeRecord } from '../wasm/contract';
 import type { Board } from '../model/board';
-import { AutoChecker } from './autoChecker';
+import { AutoChecker, type CheckReferenceContext } from './autoChecker';
+import type { FrozenReferenceSnapshot } from './referenceStore';
 import { ERROR_ISSUE, ScriptedCheckService, WARNING_ISSUE, board, fakeRenderer, stroke, testEngine } from './testHarness';
+import { pngPart, textPart, type CheckToolAccess, type ModelConversation, type PromptPart } from './types';
 import { unitIds } from './sets';
 
 const engine = testEngine();
@@ -299,7 +301,7 @@ describe('AutoChecker: menu actions', () => {
     expect(t.checker.uncheckedUnits).toHaveLength(0);
   });
 
-  it('全部重新检查 re-judges everything and keeps 忽视 when the issues are unchanged', async () => {
+  it('全部重新检查 re-judges everything and keeps 忽略 when the issues are unchanged', async () => {
     const t = setup();
     t.service.issues.set('B1', [ERROR_ISSUE]);
     t.checker.setEnabled(true);
@@ -388,5 +390,184 @@ describe('AutoChecker: segmentation changes', () => {
     await t.checker.waitUntilIdle();
     expect(t.service.requests.length).toBe(before);
     expect(t.checker.modifiedUnits.map((u) => [...unitIds(u)].sort())).toEqual([['a1', 'b1']]);
+  });
+});
+
+// MARK: - References (L0 + fixed L1, L2 switch and revocation)
+
+class RecordingCheckService extends ScriptedCheckService {
+  readonly accesses: Array<CheckToolAccess | undefined> = [];
+  readonly requestAccesses: Array<CheckToolAccess | undefined> = [];
+  readonly conversations: ModelConversation[] = [];
+  override async openCheckConversation(_signal?: AbortSignal, access?: CheckToolAccess): Promise<ModelConversation> {
+    this.accesses.push(access);
+    const conversation = await super.openCheckConversation();
+    this.conversations.push(conversation);
+    return conversation;
+  }
+  override sendCheckRequest(parts: PromptPart[], _signal?: AbortSignal, access?: CheckToolAccess): Promise<string> {
+    this.requestAccesses.push(access);
+    return super.sendCheckRequest(parts);
+  }
+}
+
+/** References whose reader page moves on every L1 call (the student browsing the panel). */
+function browsingReferences() {
+  let page = 0;
+  let l1Calls = 0;
+  const frozen: FrozenReferenceSnapshot = {
+    hasItems: () => true,
+    buildL0Context: async () => ({ refs: [], text: '【参考资料清单】共 1 份。\n- ref_1 · book.pdf（PDF，9 页）' }),
+    buildL1Evidence: async () => {
+      l1Calls += 1;
+      page += 1;
+      return { parts: [textPart(`【参考资料 ref_1 第 ${page} 页】`), pngPart(`REFPAGE${page}`)], sources: [{ refId: 'ref_1', name: 'book.pdf', kind: 'page-image', page }] };
+    },
+    sandboxEntries: () => [{ refId: 'ref_1', sourcePath: '/b/book.pdf', relativePath: 'book.pdf' }],
+    listRefs: () => [{ refId: 'ref_1', name: 'book.pdf', kind: 'pdf', available: true }],
+    getOutline: async () => [],
+    searchText: async () => [],
+    readTextSlice: async () => ({ refId: 'ref_1', name: 'book.pdf', start: 0, end: 0, total: 0, text: '' }),
+    renderPdfPage: async () => {
+      throw new Error('unused');
+    },
+  };
+  return { frozen, l1Calls: () => l1Calls };
+}
+
+function referenceSetup(context: () => CheckReferenceContext | null) {
+  const service = new RecordingCheckService(engine.aiPrompts);
+  const checker = new AutoChecker({ engine, service, renderer: fakeRenderer(), pageOptions: () => ({ maxSide: 2000 }), referenceContext: context });
+  let current: Board = board([]);
+  checker.load(current, undefined);
+  const write = (s: StrokeRecord) => {
+    current = { ...current, strokes: [...current.strokes, s] };
+    checker.boardDidChange(current, s.id);
+  };
+  return { service, checker, write };
+}
+
+describe('AutoChecker: reference context', () => {
+  it('fixes L0 + one L1 snapshot in the first turn; later turns never add reference pages', async () => {
+    const refs = browsingReferences();
+    const t = referenceSetup(() => ({ frozen: refs.frozen, allowTools: false }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 200)); // A finished → first turn
+    await t.checker.waitUntilIdle();
+    t.write(stroke('c1', 0, 400)); // B finished → second turn, same conversation
+    await t.checker.waitUntilIdle();
+
+    expect(t.service.opened).toBe(1);
+    const [first, second] = t.service.turns;
+    expect(first.texts[0]).toBe(prompts.conversationIntro);
+    expect(first.texts[1]).toContain('<reference_context>');
+    expect(first.texts[1]).toContain('不要调用任何工具');
+    expect(first.images).toEqual(['REFPAGE1', 'BLOCK:a1']);
+    expect(second.texts.some((x) => x.includes('<reference_context>'))).toBe(false);
+    expect(second.images).toEqual(['BLOCK:b1']);
+    expect(refs.l1Calls()).toBe(1);
+    expect(t.service.accesses).toEqual([undefined]);
+  });
+
+  it('page requests (whole-page check) carry the references too', async () => {
+    const refs = browsingReferences();
+    const t = referenceSetup(() => ({ frozen: refs.frozen, allowTools: false }));
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 1200)); // two pages: the first is checked and fixed by a page request
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    const page = t.service.independent.find((r) => r.texts.includes(prompts.pageRequestIntro))!;
+    expect(page.texts[1]).toContain('<reference_context>');
+    expect(page.images[0]).toMatch(/^REFPAGE/);
+  });
+
+  it('with tools on (ACP): the sandbox opens the conversation and 「不要调用任何工具」 is lifted', async () => {
+    const refs = browsingReferences();
+    let prepared = 0;
+    const t = referenceSetup(() => ({
+      frozen: refs.frozen,
+      allowTools: true,
+      isAcp: true,
+      prepareSandbox: async () => {
+        prepared += 1;
+        return { sandboxDir: '/tmp/Sumink-ACP/docs/d/ref', sandboxPaths: ['ref_1：/tmp/Sumink-ACP/docs/d/ref/book.pdf'] };
+      },
+    }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 200));
+    await t.checker.waitUntilIdle();
+    expect(prepared).toBe(1);
+    expect(t.service.accesses).toEqual([{ sandboxDir: '/tmp/Sumink-ACP/docs/d/ref' }]);
+    const first = t.service.turns[0];
+    expect(first.texts.join('\n')).not.toContain('不要调用任何工具');
+    expect(first.texts[1]).toContain('/tmp/Sumink-ACP/docs/d/ref/book.pdf');
+  });
+
+  it('with tools on (API): conversations stay tool-free, page requests get the tool loop source', async () => {
+    const refs = browsingReferences();
+    const t = referenceSetup(() => ({ frozen: refs.frozen, allowTools: true, isAcp: false }));
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 1200));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    expect(t.service.requestAccesses[0]).toEqual({ toolSource: refs.frozen });
+    expect(t.service.accesses.every((a) => a === undefined)).toBe(true);
+  });
+
+  it('revoking tools closes the sandboxed conversation now; the next check starts without tools', async () => {
+    const refs = browsingReferences();
+    let allowTools = true;
+    const t = referenceSetup(() => ({
+      frozen: refs.frozen,
+      allowTools,
+      isAcp: true,
+      prepareSandbox: async () => ({ sandboxDir: '/tmp/Sumink-ACP/docs/d/ref', sandboxPaths: [] }),
+    }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 200));
+    await t.checker.waitUntilIdle();
+    expect(t.service.conversations[0].isUsable).toBe(true);
+
+    allowTools = false;
+    t.checker.revokeReferenceTools();
+    expect(t.service.conversations[0].isUsable).toBe(false);
+
+    t.write(stroke('c1', 0, 400));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.accesses[1]).toBeUndefined();
+    const latest = t.service.turns.at(-1)!;
+    expect(latest.texts[1]).toContain('不要调用任何工具');
+  });
+
+  it('revoking while a sandboxed request is running cancels it and checks again without tools', async () => {
+    const refs = browsingReferences();
+    let allowTools = true;
+    const t = referenceSetup(() => ({
+      frozen: refs.frozen,
+      allowTools,
+      isAcp: true,
+      prepareSandbox: async () => ({ sandboxDir: '/tmp/Sumink-ACP/docs/d/ref', sandboxPaths: [] }),
+    }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.service.hold();
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 200));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.service.turns).toHaveLength(1);
+    allowTools = false;
+    t.checker.revokeReferenceTools();
+    t.service.release();
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.accesses[1]).toBeUndefined();
+    expect(checkOf(t.checker, 'B1')?.strokes).toEqual(['a1']);
   });
 });

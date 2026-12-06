@@ -7,7 +7,8 @@ import { CONFIG_KEY } from './settings';
 import { fakeRenderer, testEngine } from './testHarness';
 import type { FetchFn } from './openai';
 import { createWebAdapter } from '../platform/webAdapter';
-import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo } from '../platform/types';
+import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo, ReferenceFileDto } from '../platform/types';
+import { MemoryAuthorizationRegistry, ReferenceStore, type ReferencePlatform } from './referenceStore';
 
 class MemoryKV {
   map = new Map<string, string>();
@@ -72,7 +73,7 @@ describe('AiController', () => {
     // The saved document carries the state.
     expect(JSON.parse(t.store.serialize()).autoCheck.checks[0].tag).toBe('B1');
 
-    // 详情 highlights the block; 忽视 hides the box.
+    // 详情 highlights the block; 忽略 hides the box.
     t.ai.openDetails('B1', { x: 0, y: 0, width: 10, height: 10 });
     expect(t.ai.highlights.map((h) => h.tag)).toEqual(['B1']);
     t.ai.dismiss('B1');
@@ -203,3 +204,238 @@ describe('AiController', () => {
     expect(t.ai.settings.settings.providers.map((p) => p.id)).toContain('acp.antigravity');
   });
 });
+
+// MARK: - 局部提问 / 参考资料 / 便签导出
+
+const BLACK = { red: 0, green: 0, blue: 0, alpha: 255 };
+const settle = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+/** A desktop file system for the reference store: files exist at the given paths. */
+function referencePlatform(existing: Record<string, string>): ReferencePlatform {
+  const files = new Map(Object.entries(existing).map(([p, t]) => [p, new TextEncoder().encode(t)]));
+  return {
+    pickReferenceFiles: async () => ({ files: [], truncated: false, skippedCount: 0, skipped: [] }),
+    pickReferenceFolder: async () => null,
+    scanReferenceSources: async () => ({ files: [], truncated: false, skippedCount: 0, skipped: [] }),
+    readReferenceBytes: async (source) => {
+      const bytes = source.path ? files.get(source.path) : undefined;
+      if (!bytes) throw new Error('not found');
+      return bytes;
+    },
+    computeRelativePath: async () => null,
+    resolveReferencePath: async (_board, _rel, abs) => (abs && files.has(abs) ? abs : null),
+  };
+}
+
+const fileDto = (path: string, text: string): ReferenceFileDto => ({ path, name: path.split('/').pop()!, kind: 'markdown', size: text.length, sha256: `sha-${path}` });
+
+function askSetup(options: { info?: PlatformInfo; adapter?: Partial<PlatformAdapter>; files?: Record<string, string> } = {}) {
+  const requests: Array<{ texts: string[]; tools: boolean }> = [];
+  const replies: string[] = [];
+  const fetchFn: FetchFn = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    const last = body.messages.at(-1).content;
+    requests.push({ texts: Array.isArray(last) ? last.filter((c: { type: string }) => c.type === 'text').map((c: { text: string }) => c.text) : [String(last)], tools: !!body.tools });
+    return reply(replies.shift() ?? '默认回答');
+  };
+  const engine = testEngine();
+  const store = new AppStore({ engine, initialPreferences: defaultPreferences(false) });
+  store.setViewportSize(1000, 800);
+  const files = options.files ?? {};
+  const referenceStore = new ReferenceStore({ platform: referencePlatform(files), supportsPaths: true, registry: new MemoryAuthorizationRegistry() });
+  const adapter = { ...createWebAdapter({ storage: null }), ...options.adapter } as PlatformAdapter;
+  const ai = new AiController({
+    store,
+    images: new ImageCache(),
+    storage: new MemoryKV(),
+    renderer: fakeRenderer(),
+    fetchFn,
+    writeClipboard: async () => undefined,
+    platform: adapter,
+    platformInfo: options.info,
+    referenceStore,
+  });
+  ai.settings.updateProvider('openai-default', { baseUrl: 'https://api.test/v1' });
+  for (const m of ['ask', 'formula', 'document', 'segmentation', 'check'] as const) ai.settings.updateRoute(m, { model: 'm' });
+  const ink = (y: number) =>
+    store.addStroke(
+      [
+        { x: 10, y, pressure: 0.6 },
+        { x: 120, y: y + 20, pressure: 0.6 },
+      ],
+      2.6,
+      BLACK,
+    )!;
+  return { store, ai, ink, requests, replies, referenceStore };
+}
+
+describe('AiController: 局部提问', () => {
+  it('without a selection: switches to the lasso and asks to select first', () => {
+    const t = askSetup();
+    t.ink(0);
+    expect(t.ai.askSelection()).toBeNull();
+    expect(t.store.tool).toBe('lasso');
+    expect(t.store.toasts.at(-1)?.message).toBe('请先圈选要提问的内容');
+  });
+
+  it('转 LaTeX without a selection asks to select a formula first', async () => {
+    const t = askSetup();
+    expect(await t.ai.convertSelectionLatex()).toBeNull();
+    expect(t.store.toasts.at(-1)?.message).toBe('请先圈选要转换的公式');
+  });
+
+  it('asks about the selection in the background, then pins the answer as a note (undo toast on delete)', async () => {
+    const t = askSetup();
+    const s = t.ink(0);
+    t.store.setTool('lasso');
+    t.store.setSelection([s.id]);
+    t.replies.push('这是 $x^2$ 的导数。');
+    const id = t.ai.askSelection('为什么？')!;
+    expect(t.store.ask(id)?.status).toBe('pending');
+    await settle();
+    expect(t.store.ask(id)).toMatchObject({ status: 'ready', unread: true });
+    expect(t.requests[0].texts[0]).toBe('问题：为什么？');
+
+    const note = t.ai.pinAsk(id)!;
+    expect(t.store.notes).toHaveLength(1);
+    expect(t.store.ask(id)!.dismissed).toBe(true);
+    expect(t.store.snapshot().hasExportableContent).toBe(true);
+
+    t.ai.removeNote(note.id);
+    expect(t.store.notes).toHaveLength(0);
+    t.store.toasts.at(-1)!.action!.onClick();
+    expect(t.store.notes.map((n) => n.id)).toEqual([note.id]);
+    expect(t.store.ask(id)!.dismissed).toBe(true);
+  });
+
+  it('「对此块提问」 asks about a checked block with its verdict as background', async () => {
+    const t = askSetup();
+    const s = t.ink(0);
+    t.ai.checker.state = { enabled: false, nextTag: 2, checks: [{ tag: 'B1', strokes: [s.id], reading: 'x', dismissed: false, issues: [{ severity: 'error', summary: '符号写反', detail: '', related: [] }] }], pages: [] };
+    const id = t.ai.askFromAutoCheck('B1')!;
+    expect(t.store.selection.has(s.id)).toBe(true);
+    await settle();
+    expect(t.requests[0].texts[0]).toContain('背景：这是自动检查标注的块 B1，检查提示为「符号写反」');
+    expect(t.store.ask(id)!.status).toBe('ready');
+  });
+
+  it('a new document aborts asks and drops their late replies', async () => {
+    const t = askSetup();
+    const s = t.ink(0);
+    t.store.setSelection([s.id]);
+    t.ai.askSelection();
+    t.store.newBoard();
+    await settle();
+    expect(t.store.asks).toHaveLength(0);
+  });
+});
+
+describe('AiController: 参考资料', () => {
+  it('attaching references updates the document context (edited) and feeds 局部提问 with L0', async () => {
+    const t = askSetup({ files: { '/docs/notes.md': '# 第一章\n定理 1：a=b' } });
+    const added = await t.ai.attachReferenceFiles({ files: [fileDto('/docs/notes.md', '# 第一章\n定理 1：a=b')], truncated: false, skippedCount: 0, skipped: [] });
+    expect(added.map((i) => i.id)).toEqual(['ref_1']);
+    expect(t.store.context?.items.map((i) => i.id)).toEqual(['ref_1']);
+    expect(t.store.fileDirty).toBe(true);
+    expect(t.store.toasts.at(-1)?.message).toBe('已关联参考资料「notes.md」');
+
+    const s = t.ink(0);
+    t.store.setSelection([s.id]);
+    t.ai.askSelection('定理 1 是什么');
+    await settle(10);
+    const all = t.requests[0].texts.join('\n');
+    expect(all).toContain('<reference_context>');
+    expect(all).toContain('ref_1 · notes.md');
+    expect(t.requests[0].tools).toBe(true); // 局部提问 L2 default on
+  });
+
+  it('opening a board with a missing reference shows a gentle toast and keeps the outline', async () => {
+    const t = askSetup({ files: {} });
+    const source = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    source.setContext({ roots: [{ id: 'root_1', kind: 'file', name: 'gone.pdf', path: '/x/gone.pdf' }], items: [{ id: 'ref_1', name: 'gone.pdf', kind: 'pdf', sourceKind: 'file', path: '/x/gone.pdf', outline: [{ title: '引言', page: 1 }] }] });
+    t.store.loadJson(source.serialize(), 'paper');
+    await settle();
+    expect(t.referenceStore.snapshot().items[0]).toMatchObject({ id: 'ref_1', missing: true });
+    expect(t.store.toasts.some((x) => x.message.includes('gone.pdf'))).toBe(true);
+    expect(t.store.fileDirty).toBe(false);
+  });
+
+  it('switching tools off revokes: 自动检查 conversations are closed and sandboxes cleaned', async () => {
+    const cleaned: string[] = [];
+    const prepared: string[] = [];
+    const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: true, supportsKeychain: false, supportsBridgeServer: false, supportsNativeFiles: true };
+    const t = askSetup({
+      info,
+      files: { '/docs/a.md': 'A' },
+      adapter: {
+        acpPresets: async () => [],
+        prepareAcpSandbox: async (hash) => {
+          prepared.push(hash);
+          return { sandboxDir: `/tmp/Sumink-ACP/docs/${hash}/ref`, files: [{ refId: 'ref_1', relativePath: 'a.md', size: 1, sha256: 's' }], skipped: [], totalBytes: 1 };
+        },
+        cleanupAcpSandbox: async (hash) => {
+          cleaned.push(hash);
+        },
+        acpSend: async () => '答',
+      },
+    });
+    await t.ai.attachReferenceFiles({ files: [fileDto('/docs/a.md', 'A')], truncated: false, skippedCount: 0, skipped: [] });
+    t.ai.settings.update((s) => ({
+      ...s,
+      providers: [...s.providers, { ...s.providers[0], id: 'acp.antigravity', kind: 'acp', name: 'Agy', baseUrl: '', command: 'agy', arguments: 'acp' }],
+      routes: { ...s.routes, ask: { providerId: 'acp.antigravity', model: 'g', thoughtLevel: '' } },
+    }));
+    const s = t.ink(0);
+    t.store.setSelection([s.id]);
+    const id = t.ai.askSelection('?')!;
+    await settle(10);
+    expect(t.store.ask(id)?.status).toBe('ready');
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0]).toMatch(/^doc-[0-9a-f]{16}$/);
+
+    let revoked = 0;
+    const original = t.ai.checker.revokeReferenceTools.bind(t.ai.checker);
+    t.ai.checker.revokeReferenceTools = () => {
+      revoked += 1;
+      original();
+    };
+    t.ai.toggleReferenceTools('check', true);
+    t.ai.toggleReferenceTools('check', false);
+    expect(revoked).toBe(1);
+    expect(cleaned).toEqual([]); // 局部提问 still uses its sandbox
+    t.ai.toggleReferenceTools('ask', false);
+    expect(cleaned).toEqual(prepared);
+
+    // A new document cleans what the old one prepared.
+    t.ai.toggleReferenceTools('ask', true);
+    t.store.setSelection([s.id]);
+    t.ai.askSelection('?');
+    await settle(10);
+    expect(prepared).toHaveLength(2);
+    t.store.newBoard();
+    expect(cleaned).toEqual(prepared);
+  });
+});
+
+describe('AiController: notes export', () => {
+  it('rasterizes notes for the PDF (Canvas 2D fallback announced once)', async () => {
+    const t = askSetup();
+    t.store.upsertNote({ id: 'C0000000-0000-4000-8000-000000000003', x: 10, y: 20, width: 300, title: '便签', markdown: '一行\n\n$$x^2$$', collapsed: false, createdAt: 1, updatedAt: 1 });
+    t.store.upsertNote({ id: 'C0000000-0000-4000-8000-000000000004', x: 400, y: 20, width: 260, title: '折叠', markdown: '摘要\n更多', collapsed: true, createdAt: 1, updatedAt: 1 });
+    const images = await t.ai.preparePinnedNotesForExport({ createCanvas: () => fakeCanvas() });
+    expect(images).toHaveLength(2);
+    expect(images[0].frame).toMatchObject({ x: 10, y: 20, width: 300 });
+    expect(images[1].frame.height).toBeLessThan(images[0].frame.height);
+    expect(images.every((im) => im.dataBase64 === 'UE5H')).toBe(true);
+    expect(t.store.toasts.filter((x) => x.message === '部分公式已按纯文本格式导出到 PDF')).toHaveLength(1);
+    expect(t.store.board.images).toHaveLength(0); // never written into the document
+  });
+});
+
+/** A canvas double for Node: records nothing, returns a fixed PNG. */
+function fakeCanvas() {
+  const ctx = new Proxy({}, { get: (_t, key) => (key === 'canvas' ? undefined : () => undefined), set: () => true });
+  return { width: 0, height: 0, getContext: () => ctx as never, toDataURL: () => 'data:image/png;base64,UE5H' };
+}

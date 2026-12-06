@@ -1,5 +1,5 @@
-use sumink_acp::*;
 use std::time::Duration;
+use sumink_acp::*;
 fn target(env: &[(&str, &str)]) -> AcpTargetRequest {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mock_agent.py");
     let env = env
@@ -30,6 +30,7 @@ fn open(t: &AcpTargetRequest) -> AcpConversationOpenRequest {
         arguments: t.arguments.clone(),
         model: "alpha".into(),
         thought_level: "high".into(),
+        sandbox_dir: None,
     }
 }
 fn request(t: &AcpTargetRequest, text: &str) -> AcpSendRequest {
@@ -39,6 +40,7 @@ fn request(t: &AcpTargetRequest, text: &str) -> AcpSendRequest {
         arguments: o.arguments,
         model: o.model,
         thought_level: o.thought_level,
+        sandbox_dir: o.sandbox_dir,
         parts: parts(text),
     }
 }
@@ -231,4 +233,182 @@ fn command_discovery_and_arguments() {
             .collect::<Vec<_>>(),
         ["acp.antigravity", "acp.claude-code", "acp.codex"]
     );
+}
+
+struct TestSandboxes(std::path::PathBuf);
+impl TestSandboxes {
+    fn new() -> Self {
+        let path = std::env::temp_dir()
+            .join("Sumink-ACP/docs")
+            .join(uuid::Uuid::new_v4().to_string());
+        for child in ["a", "b"] {
+            std::fs::create_dir_all(path.join(child)).unwrap();
+            std::fs::write(path.join(child).join("note.txt"), "sample").unwrap();
+        }
+        Self(path.canonicalize().unwrap())
+    }
+}
+impl Drop for TestSandboxes {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn probe(call: serde_json::Value) -> String {
+    format!("PROBE {}", serde_json::json!({"toolCall":call}))
+}
+
+#[tokio::test]
+async fn sandbox_paths_and_permission_kinds() {
+    use serde_json::json;
+    let fixture = TestSandboxes::new();
+    let root = fixture.0.join("a");
+    let path = root.to_str().unwrap();
+    let t = target(&[]);
+    let pool = AcpPool::new();
+    let read = json!({"kind":"read","locations":[{"path":"note.txt"}]});
+    assert!(pool
+        .send(request(&t, &probe(read.clone())))
+        .await
+        .unwrap()
+        .contains("permission=no"));
+    let mut once = request(&t, &probe(read.clone()));
+    once.sandbox_dir = Some(path.into());
+    assert!(pool.send(once).await.unwrap().contains("permission=yes"));
+    let mut req = open(&t);
+    req.sandbox_dir = Some(path.into());
+    let id = pool.open_conversation(req).await.unwrap();
+    for kind in ["read", "search", "glob", "grep"] {
+        let call =
+            json!({"kind":kind,"locations":[{"path":"note.txt"},{"path":root.join("note.txt")}]});
+        let prompt = format!("PROBE {}", json!({"cwd":path,"toolCall":call}));
+        assert!(pool
+            .send_conversation(&id, parts(&prompt))
+            .await
+            .unwrap()
+            .contains("permission=yes"));
+    }
+    let mut denied = vec![
+        json!({"locations":[{"path":"note.txt"}]}),
+        json!({"kind":"read"}),
+        json!({"kind":"read","locations":[]}),
+        json!({"kind":"read","locations":[{}]}),
+        json!({"kind":"read","locations":[{"path":"note.txt"},{"path":"../b/note.txt"}]}),
+    ];
+    for kind in [
+        "write", "edit", "delete", "execute", "terminal", "fetch", "other",
+    ] {
+        denied.push(json!({"kind":kind,"locations":[{"path":"note.txt"}]}));
+    }
+    for bad in ["", ".", "missing.txt", "../a/note.txt", "../b/note.txt"] {
+        denied.push(json!({"kind":"read","locations":[{"path":bad}]}));
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(fixture.0.join("b"), root.join("other")).unwrap();
+        denied.push(json!({"kind":"read","locations":[{"path":"other/note.txt"}]}));
+    }
+    for call in denied {
+        let reply = pool
+            .send_conversation(&id, parts(&probe(call.clone())))
+            .await
+            .unwrap();
+        assert!(reply.contains("permission=no"), "call={call}: {reply}");
+    }
+    let options = json!([{"kind":"allow_always","optionId":"always"}]);
+    let prompt = format!("PROBE {}", json!({"toolCall":read,"options":options}));
+    assert!(pool
+        .send_conversation(&id, parts(&prompt))
+        .await
+        .unwrap()
+        .contains("permission=cancelled"));
+    let ambiguous =
+        json!([{"kind":"allow_once","optionId":"same"},{"kind":"allow_always","optionId":"same"}]);
+    let prompt = format!("PROBE {}", json!({"toolCall":read,"options":ambiguous}));
+    assert!(pool
+        .send_conversation(&id, parts(&prompt))
+        .await
+        .unwrap()
+        .contains("permission=cancelled"));
+    for bad in [
+        std::env::current_dir().unwrap(),
+        fixture.0.parent().unwrap().to_owned(),
+        root.join("missing"),
+        root.join("note.txt"),
+    ] {
+        let mut req = open(&t);
+        req.sandbox_dir = Some(bad.to_string_lossy().into_owned());
+        assert!(
+            matches!(
+                pool.open_conversation(req).await,
+                Err(AcpError::InvalidSandbox)
+            ),
+            "{bad:?}"
+        );
+    }
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shared_agent_sessions_have_independent_revocable_permissions() {
+    use serde_json::json;
+    let fixture = TestSandboxes::new();
+    let agent = AcpAgent::launch(&target(&[])).await.unwrap();
+    let a = agent
+        .open_session_in("", "", Some(&fixture.0.join("a")))
+        .await
+        .unwrap();
+    let b = agent
+        .open_session_in("", "", Some(&fixture.0.join("b")))
+        .await
+        .unwrap();
+    let call = json!({"kind":"read","locations":[{"path":fixture.0.join("a/note.txt")}]});
+    let prompt = probe(call.clone());
+    let (first, second) = tokio::join!(
+        a.turn(parts(&prompt), CancellationToken::new()),
+        b.turn(parts(&prompt), CancellationToken::new()),
+    );
+    assert!(first.unwrap().contains("permission=yes"));
+    assert!(second.unwrap().contains("permission=no"));
+    a.close();
+    let closed = format!("PROBE {}", json!({"sessionId":"s1","toolCall":call}));
+    assert!(b
+        .turn(parts(&closed), CancellationToken::new())
+        .await
+        .unwrap()
+        .contains("permission=no"));
+    let ephemeral = agent
+        .open_session_in("", "", Some(&fixture.0.join("a")))
+        .await
+        .unwrap();
+    assert!(ephemeral
+        .turn(parts(&prompt), CancellationToken::new())
+        .await
+        .unwrap()
+        .contains("permission=yes"));
+    drop(ephemeral);
+    let dropped = format!("PROBE {}", json!({"sessionId":"s3","toolCall":call}));
+    assert!(b
+        .turn(parts(&dropped), CancellationToken::new())
+        .await
+        .unwrap()
+        .contains("permission=no"));
+    agent.shutdown();
+}
+
+#[tokio::test]
+async fn process_pool_reuses_only_matching_sandboxes() {
+    let fixture = TestSandboxes::new();
+    let pool = AcpPool::new();
+    let t = target(&[]);
+    let mut pids = Vec::new();
+    for scope in [Some("a"), Some("b"), None, Some("a/.")] {
+        let mut req = request(&t, "PID");
+        req.sandbox_dir = scope.map(|child| fixture.0.join(child).to_string_lossy().into_owned());
+        pids.push(pool.send(req).await.unwrap().parse::<u32>().unwrap());
+    }
+    assert_ne!(pids[0], pids[1]);
+    assert_ne!(pids[0], pids[2]);
+    assert_eq!(pids[0], pids[3]);
+    pool.shutdown_all().await;
 }

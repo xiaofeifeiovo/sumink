@@ -18,7 +18,7 @@ Sumink（原 Inkboard）是一款轻量、低延迟的跨平台矢量手写白�
 
 早期仓库根目录的纯 Swift / AppKit macOS 原型已完成其参考使命并从代码库中移除，目前 macOS 与其余五端统一由 `cross-platform/` 构建，并继续保留以下兼容与回归保障：
 
-- **`.sumink` / `.inkboard` v1/v2 格式 100% 互通**：跨平台版严格遵守冻结的 `.sumink` v2 JSON 规范（见 [sumink-format-v2.md](./sumink-format-v2.md)），新建与保存默认使用 `.sumink`，并向下兼容打开历史上保存的 `.inkboard` 文稿（笔迹颜色、贴图、分块标签、AI 分组与自动检查状态 `autoCheck` 均无损读写）。
+- **`.sumink` / `.inkboard` v1/v2 格式 100% 互通**：跨平台版严格遵守冻结的 `.sumink` v2 JSON 规范（见 [sumink-format-v2.md](./sumink-format-v2.md)），新建与保存默认使用 `.sumink`，向下兼容打开 `.inkboard`，并无损读写笔迹颜色、贴图、分块标签、AI 分组、`autoCheck` 以及顶层可选扩展 `asks`（局部提问）、`notes`（画布便签）与 `context`（参考资料上下文）。
 - **Golden 回归基线持续生效**：根目录 `test/` 下的真实手写样本与 `cross-platform/golden/fixtures/` 冻结基线继续作为 Rust 与 WASM 自动化测试的校验依据。
 
 ---
@@ -39,15 +39,16 @@ AI 与 PDF 详见 [ai-and-pdf-guide.md](./ai-and-pdf-guide.md)，桌面端、移
 ## 核心能力一览（Stage 1 – Stage 3）
 
 - **纯 Rust 核心与 Golden 对齐（`sumink-core` & `sumink-wasm`）**：
-  - 向心 Catmull-Rom 增量平滑、逆时针压感轮廓几何与紧凑 `Float64Array` 命令流、全部矢量编辑算子、矢量分块与 `PageAssembler` 装页、`.sumink`/`.inkboard` v1/v2 无损读写；
-  - `auto_check.rs`（自动检查状态机、固定/开放页、解析与冻结提示词）、`latex_mathml.rs`（零依赖 LaTeX → 原生 MathML）与 `pdf.rs`（纯 Rust 矢量 PDF 1.4 生成器，WASM 与原生双端通用）。
-- **四大独立 AI 模块 & 多后端混合路由**：
-  - 局部转换（公式 → LaTeX）、全局转换（画板 → Markdown，桌面端直接写同目录 `.md`）、分块识别（识别分块类型 / AI 识别分块）、自动检查（串行多轮上下文 + 画布标记 + 原生 MathML 详情弹窗），四个模块各自独立选择服务连接、模型与思考强度。
-  - 同时支持 **OpenAI 兼容 API** 与 **本地 ACP Agent（`sumink-acp`：Antigravity `agy acp`、Claude Code ACP、Codex ACP 及自定义 Agent）**，零文件/终端只读沙箱隔离，`npx` 预设防意外下载。
+  - 向心 Catmull-Rom 增量平滑、逆时针压感轮廓几何与紧凑 `Float64Array` 命令流、全部矢量编辑算子、矢量分块与 `PageAssembler` 装页、`.sumink`/`.inkboard` v1/v2 无损读写（含 `asks`/`notes`/`context` 扩展与单条错误隔离）；
+  - `auto_check.rs`（自动检查状态机、固定/开放页、解析与冻结提示词）、`latex_mathml.rs`（零依赖 LaTeX → 原生 MathML）与 `pdf.rs`（纯 Rust 矢量 PDF 1.4 生成器，支持前景 `overlayImages` 便签层，WASM 与原生双端通用）。
+- **五大独立 AI 模块、局部提问与参考资料分屏**：
+  - 局部提问（选区操作胶囊、淡紫匀速流光框、4 快捷芯片与手写 `?` 优先、多轮追问、问答记录与可钉在画布上的便签卡片）、选区转 LaTeX（原生 MathML 预览气泡与三键复制）、全局转换（画板 → Markdown，桌面端直接写同目录 `.md`）、分块识别（识别分块类型 / AI 识别分块）、自动检查（串行多轮上下文 + 画布标记 + 原生 MathML 详情弹窗与「对此块提问」联动），五个模块各自独立选择服务连接、模型与思考强度。
+  - **参考资料上下文与左侧可调宽分屏面板**：支持挂载 `.pdf`/`.md`/`.markdown`/`.txt`/`.tex` 文件或文件夹（基于 `pdfjs-dist` 离线渲染与 `markdown-it` + MathML 安全排版，支持 PDF 框选插图）；通过 L0 目录地图 / L1 聚焦证据 / L2 按需深查（OpenAI 5 只读工具循环或桌面 ACP 每文档只读沙箱）渐进赋能 AI。
+  - 同时支持 **OpenAI 兼容 API** 与 **本地 ACP Agent（`sumink-acp`：Antigravity `agy acp`、Claude Code ACP、Codex ACP 及自定义 Agent）**，每会话只读沙箱白名单隔离，`npx` 预设防意外下载。
 - **Tauri v2 桌面/移动端与 Local Companion Bridge（`sumink-bridge` & `apps/tauri`）**：
-  - 桌面端支持 `.sumink`/`.inkboard` 文件双击关联、系统原生菜单栏、同目录 `.md` 落盘、原生 Rust 矢量 PDF 导出、系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）与免 CORS HTTP 直连。
-  - 内置与独立 CLI 双模式 **Local Companion Bridge**（默认仅监听 `127.0.0.1:18420`，可选 `--lan` 局域网模式 + 64 位十六进制 Bearer Token 恒定时间鉴权），让浏览器与 iPadOS / Android 平板安全调用电脑端 ACP Agent 并免 CORS 转发 OpenAI API。
-  - 移动端支持 PWA 开箱即用（Apple Pencil / S-Pen 压感与防误触 + Web Share 原生分享）及 Tauri v2 Mobile（`#[cfg_attr(mobile, tauri::mobile_entry_point)]`）原生打包。
+  - 桌面端支持 `.sumink`/`.inkboard` 文件双击关联、原生文件与图片拖放（`read_image_bytes`）、参考资料安全扫描与零信任路径授权、系统原生菜单栏、同目录 `.md` 落盘、原生 Rust 矢量 PDF 导出、系统钥匙串（macOS Keychain / Windows Credential Manager / Linux Secret Service）与免 CORS HTTP 直连。
+  - 内置与独立 CLI 双模式 **Local Companion Bridge**（默认仅监听 `127.0.0.1:18420`，可选 `--lan` 局域网模式 + 64 位十六进制 Bearer Token 恒定时间鉴权），让浏览器与 iPadOS / Android 平板安全调用电脑端 ACP Agent（参考资料自动降级为 L0/L1）并免 CORS 转发 OpenAI API。
+  - 移动端支持 PWA 开箱即用（Apple Pencil / S-Pen 压感与防误触、IndexedDB v3 离线文档与参考缓存、Service Worker `sumink-shell-v2`、Web Share 原生分享）及 Tauri v2 Mobile（`#[cfg_attr(mobile, tauri::mobile_entry_point)]`）原生打包。
 
 ---
 
@@ -154,21 +155,21 @@ cross-platform/
 │   │       ├── latex_mathml.rs          # 纯 Rust 零依赖 LaTeX -> 原生 MathML 渲染器
 │   │       └── pdf.rs                   # 纯 Rust 矢量 PDF 1.4 生成器（WASM & 原生共用）
 │   ├── sumink-wasm/                     # wasm-bindgen 桥接层（向 Web 暴露 InkEngineApi）
-│   ├── sumink-acp/                      # 纯 Rust 通用 ACP 客户端（stdio JSON-RPC、预设、进程池、只读沙箱）
+│   ├── sumink-acp/                      # 纯 Rust 通用 ACP 客户端（stdio JSON-RPC、预设、进程池、只读沙箱白名单）
 │   └── sumink-bridge/                   # Local Companion Bridge 受鉴权 REST 服务与独立 CLI
 ├── apps/
 │   └── tauri/                           # Tauri v2 桌面端与移动端统一壳层
 │       ├── tauri.conf.json              # 应用标识、窗口、.sumink/.inkboard 文件关联与打包配置
-│       └── src-tauri/                   # 原生 Rust IPC（钥匙串、原生 PDF、文件/菜单、ACP 与内置 Bridge）
-├── web/                                 # 六端共享前端（React + TypeScript + 三层 Canvas 2D + PWA）
+│       └── src-tauri/                   # 原生 Rust IPC（钥匙串、参考扫描/沙箱/图片、原生 PDF、文件/菜单、ACP 与内置 Bridge）
+├── web/                                 # 六端共享前端（React + TypeScript + 分屏工作区 + 三层 Canvas 2D + PWA）
 │   └── src/
 │       ├── wasm/                        # 冻结契约 contract.ts、WASM 适配器与 pkg/
-│       ├── platform/                    # 平台抽象层（Web/PWA、Tauri IPC 适配、Companion Bridge 客户端）
-│       ├── ai/                          # 四模块设置、OpenAI/ACP 路由、离屏渲染与 AutoChecker 调度器
-│       └── ui/                          # 中文文案契约 copyTypes.ts / copy.ts 与全部交互组件
+│       ├── platform/                    # 平台抽象层（Web/PWA、IndexedDB v3、Tauri IPC 与原生拖放）
+│       ├── ai/                          # 五模块设置、OpenAI/ACP 路由、局部提问、参考资料 L0/L1/L2、toolHarness 与 AutoChecker
+│       └── ui/                          # 中文文案契约 copyTypes.ts / copy.ts、提问/便签层、参考分屏面板与交互组件
 └── docs/                                # 跨平台设计文档（本目录）
     ├── README.md                        # 项目总览与快速开始（本文件）
-    ├── ai-and-pdf-guide.md              # Stage 2 AI 能力配置、四大模块与矢量 PDF 导出指南
+    ├── ai-and-pdf-guide.md              # 五大 AI 模块、局部提问、参考资料与矢量 PDF 导出指南
     ├── desktop-mobile-bridge-guide.md   # Stage 3 桌面端、移动端与 Local Companion Bridge 指南
     ├── architecture.md                  # 方案 A2 六端完整技术架构
     ├── sumink-format-v2.md              # 冻结的 .sumink v2 JSON 文件格式权威规范
@@ -180,7 +181,7 @@ cross-platform/
 ## 文档导航
 
 - [桌面端、移动端与 Local Companion Bridge 使用指南（Stage 3）](./desktop-mobile-bridge-guide.md)
-- [AI 能力与矢量 PDF 导出指南（Stage 2）](./ai-and-pdf-guide.md)
+- [AI 能力、参考资料与矢量 PDF 导出指南](./ai-and-pdf-guide.md)
 - [技术架构详解（方案 A2）](./architecture.md)
 - [`.sumink` v2 文件格式规范](./sumink-format-v2.md)
 - [分阶段路线图（Stage 0 – Stage 3）](./stage-roadmap.md)

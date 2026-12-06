@@ -16,16 +16,20 @@ import {
   type FileHandleLike,
 } from '../model/fileIO';
 import type { KeyValueStorage } from '../model/preferences';
+import { createReferenceCache, type ReferenceByteCache } from './referenceCache';
 import {
   PlatformUnsupportedError,
+  REFERENCE_LIMITS,
   type FetchLike,
   type NativeFile,
   type OpenAiProxyRequest,
   type OpenAiProxyResponse,
   type PlatformAdapter,
   type PlatformInfo,
+  type SaveBoardOptions,
   type SavedFile,
 } from './types';
+import { defaultWebReferencePickers, importWebReferenceFiles, type WebReferencePickers } from './webReferences';
 
 export const SECRET_PREFIX = 'sumink.secret.';
 
@@ -44,6 +48,10 @@ export interface WebAdapterOptions {
   env?: WebEnvironment;
   download?: (blob: Blob, fileName: string) => void;
   fetchFn?: FetchLike;
+  /** IndexedDB copies of imported reference files (default: the `sumink` database). */
+  referenceCache?: ReferenceByteCache;
+  /** File / folder pickers for references (default: browser dialogs). */
+  referencePickers?: WebReferencePickers;
 }
 
 function browserEnvironment(): WebEnvironment {
@@ -81,6 +89,9 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
   const download = options.download ?? downloadBlob;
   const mobile = detectMobileOs(env) !== null;
   const unsupported = (capability: string) => Promise.reject(new PlatformUnsupportedError(capability));
+  let resolvedCache: ReferenceByteCache | undefined = options.referenceCache;
+  const referenceCache = () => (resolvedCache ??= createReferenceCache());
+  const pickers = options.referencePickers ?? defaultWebReferencePickers;
 
   /** Mobile: the share sheet; elsewhere (or when it fails / is cancelled): an anchor download. */
   const deliver = async (blob: Blob, fileName: string): Promise<SavedFile> => {
@@ -98,6 +109,15 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
     }
     download(blob, fileName);
     return { path: '', name: fileName };
+  };
+
+  const saveBoardFile = async (opts: SaveBoardOptions): Promise<SavedFile | null> => {
+    const fileName = normalizeSuminkFileName(opts.suggestedName);
+    if (supportsFileSystemAccess()) {
+      const result = await saveSuminkFile(opts.content, fileName, (opts.handle as FileHandleLike | null) ?? null, opts.saveAs);
+      return result ? { path: '', name: result.name, handle: result.handle ?? undefined } : null;
+    }
+    return deliver(new Blob([opts.content], { type: 'application/json' }), fileName);
   };
 
   const info: PlatformInfo = {
@@ -163,19 +183,46 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
       return file ? { path: '', name: file.name, content: file.text, handle: file.handle ?? undefined } : null;
     },
     readBoardPath: () => unsupported('file paths'),
-    async saveBoardFile(opts) {
-      const fileName = normalizeSuminkFileName(opts.suggestedName);
-      if (supportsFileSystemAccess()) {
-        const result = await saveSuminkFile(opts.content, fileName, (opts.handle as FileHandleLike | null) ?? null, opts.saveAs);
-        return result ? { path: '', name: result.name, handle: result.handle ?? undefined } : null;
-      }
-      return deliver(new Blob([opts.content], { type: 'application/json' }), fileName);
-    },
+    saveBoardFile,
     saveSiblingMarkdown: () => unsupported('sibling Markdown'),
     saveTextFile: (opts) => deliver(new Blob([opts.content], { type: opts.mimeType }), opts.suggestedName),
     saveBinaryFile: (opts) => deliver(new Blob([opts.bytes as BlobPart], { type: opts.mimeType }), opts.suggestedName),
     exportPdfNative: async () => null,
     takePendingOpenFiles: async () => [],
     subscribeEvents: () => () => undefined,
+
+    async pickReferenceFiles() {
+      const files = await pickers.pickFiles();
+      return importWebReferenceFiles(
+        files.map((file) => ({ file })),
+        referenceCache(),
+      );
+    },
+    async pickReferenceFolder() {
+      const folder = await pickers.pickFolder();
+      if (!folder) return null;
+      const scan = await importWebReferenceFiles(folder.files, referenceCache(), { preSkipped: folder.skipped });
+      return { path: '', name: folder.name, scan };
+    },
+    scanReferenceSources: () => unsupported('file paths'),
+    async readReferenceBytes(source, maxBytes) {
+      const key = source.sha256 ?? '';
+      const cached = key ? await referenceCache().get(key) : null;
+      if (!cached) throw new Error('本机没有这份参考资料的副本，请重新添加该文件');
+      const limit = Math.min(maxBytes ?? REFERENCE_LIMITS.maxFileBytes, REFERENCE_LIMITS.maxFileBytes);
+      if (cached.bytes.byteLength > limit) throw new Error(`「${cached.name}」超过大小上限`);
+      return cached.bytes;
+    },
+    readImageBytes: () => unsupported('file paths'),
+    async createBoardFile(opts) {
+      return saveBoardFile({ suggestedName: opts.suggestedName.replace(/\.(pdf|md|markdown|txt|tex)$/i, ''), content: opts.content, saveAs: true });
+    },
+    prepareAcpSandbox: () => unsupported('ACP'),
+    cleanupAcpSandbox: async () => undefined,
+    computeRelativePath: async () => null,
+    resolveReferencePath: async () => null,
+    revealInFolder: () => unsupported('file paths'),
+    subscribeNativeDrop: () => () => undefined,
+    setMenuItemEnabled: async () => undefined,
   };
 }

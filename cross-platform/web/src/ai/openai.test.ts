@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { OpenAICompatibleClient, OpenAIError, applyCorsProxy, type FetchFn } from './openai';
+import { OpenAICompatibleClient, OpenAIError, applyCorsProxy, type ChatToolDefinition, type FetchFn } from './openai';
 import { normalizeBaseUrl } from './settings';
 import { CancelledError, pngPart, textPart } from './types';
 
@@ -181,5 +181,69 @@ describe('ChatConversation', () => {
     conversation.close();
     expect(conversation.isUsable).toBe(false);
     expect(() => client.openConversation({ model: '' })).toThrow(OpenAIError);
+  });
+});
+
+describe('sendChatStep (tool calling)', () => {
+  const tool: ChatToolDefinition = {
+    type: 'function',
+    function: { name: 'list_refs', description: 'List references', parameters: { type: 'object', properties: {} } },
+  };
+  const toolReply = (calls: unknown[], content: unknown = null) => reply(content, { tool_calls: calls });
+
+  it('sends tools only when non-empty and returns tool calls without throwing emptyReply', async () => {
+    const { calls, fetchFn } = mockFetch([
+      toolReply([{ id: 'call_a', type: 'function', function: { name: 'list_refs', arguments: '{}' } }], ''),
+      reply('final'),
+    ]);
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', fetchFn });
+    const step = await client.sendChatStep([{ role: 'system', content: 'sys' }, { role: 'user', content: 'q' }], { model: 'm', thoughtLevel: 'low', tools: [tool] });
+    expect(step.text).toBe('');
+    expect(step.toolCalls).toEqual([{ id: 'call_a', name: 'list_refs', arguments: '{}' }]);
+    expect(step.assistantMessage).toEqual({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_a', type: 'function', function: { name: 'list_refs', arguments: '{}' } }],
+    });
+    expect(calls[0].body).toEqual({
+      model: 'm',
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'q' },
+      ],
+      reasoning_effort: 'low',
+      tools: [tool],
+    });
+
+    const done = await client.sendChatStep(
+      [{ role: 'user', content: 'q' }, step.assistantMessage, { role: 'tool', tool_call_id: 'call_a', content: '[]' }],
+      { model: 'm', tools: [] },
+    );
+    expect(done).toEqual({ text: 'final', toolCalls: [], assistantMessage: { role: 'assistant', content: 'final' } });
+    expect(calls[1].body).not.toHaveProperty('tools');
+    expect((calls[1].body!.messages as unknown[])[2]).toEqual({ role: 'tool', tool_call_id: 'call_a', content: '[]' });
+  });
+
+  it('tolerates object arguments and missing ids; rejects replies with neither text nor calls', async () => {
+    const { fetchFn } = mockFetch([
+      toolReply([{ function: { name: 'search_text', arguments: { query: 'x' } } }, { function: {} }, 'junk']),
+      reply('  ', { tool_calls: [] }),
+      { status: 400, json: { error: { message: 'tools not supported' } } },
+    ]);
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', fetchFn });
+    const step = await client.sendChatStep([{ role: 'user', content: 'q' }], { model: 'm', tools: [tool] });
+    expect(step.toolCalls).toEqual([{ id: 'call_0', name: 'search_text', arguments: '{"query":"x"}' }]);
+    await expect(client.sendChatStep([{ role: 'user', content: 'q' }], { model: 'm' })).rejects.toMatchObject({ kind: 'emptyReply' });
+    await expect(client.sendChatStep([{ role: 'user', content: 'q' }], { model: 'm', tools: [tool] })).rejects.toMatchObject({ kind: 'http', status: 400 });
+  });
+
+  it('needs a model and honours cancellation', async () => {
+    const { calls, fetchFn } = mockFetch([]);
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', fetchFn });
+    await expect(client.sendChatStep([{ role: 'user', content: 'q' }], { model: '' })).rejects.toMatchObject({ kind: 'missingModel' });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(client.sendChatStep([{ role: 'user', content: 'q' }], { model: 'm', signal: controller.signal })).rejects.toBeInstanceOf(CancelledError);
+    expect(calls).toHaveLength(0);
   });
 });

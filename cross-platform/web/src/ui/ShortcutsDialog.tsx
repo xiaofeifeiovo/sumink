@@ -6,8 +6,11 @@ import { CloseIcon } from './icons';
 type Group = AppCopy['shortcutsDialog']['items'][number]['group'];
 const GROUPS: Group[] = ['tools', 'navigation', 'editing', 'files', 'ai'];
 
-/** Native modal `<dialog>` listing the shortcuts, grouped. */
-export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** ⌘N / ⇧⌘N rows (browsers keep these keys for new windows: listed on the desktop only). */
+const isNewBoardShortcut = (keys: string) => /\+\s*N$/i.test(keys.trim());
+
+/** Native modal `<dialog>` listing the shortcuts, grouped (platform-accurate). */
+export function ShortcutsDialog({ open, onClose, desktop = false }: { open: boolean; onClose: () => void; desktop?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -61,7 +64,7 @@ export function ShortcutsDialog({ open, onClose }: { open: boolean; onClose: () 
         </header>
         <div className="shortcuts__grid">
           {GROUPS.map((group) => {
-            const items = dialog.items.filter((item) => item.group === group);
+            const items = dialog.items.filter((item) => item.group === group && (desktop || !isNewBoardShortcut(item.keys)));
             if (items.length === 0) return null;
             return (
               <section key={group} className="shortcuts__group">

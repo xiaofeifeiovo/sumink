@@ -2,7 +2,7 @@
 
 本文档面向用户与开发者，系统介绍 Sumink Stage 3 在 **Tauri v2 桌面端（macOS / Windows / Linux）**、**Local Companion Bridge（跨设备局域网桥接）** 以及 **移动端（iPadOS / Android：PWA 与 Tauri v2 Mobile）** 上的安装构建、本地 ACP Agent 配置、配对安全模型与日常使用方式。
 
-Stage 3 与 Stage 0–2 一样严格保持 `.sumink` / `.inkboard` v2 格式 100% 双向互通，且四大 AI 模块（局部转换、全局转换、分块识别、自动检查）与纯 Rust 矢量 PDF 导出在全部六端保持一致体验。
+Stage 3 与 Stage 0–2 一样严格保持 `.sumink` / `.inkboard` v2 格式（含顶层可选 `asks` / `notes` / `context` 扩展）100% 双向互通，且五大 AI 模块（局部提问、选区转 LaTeX、全局转换、分块识别、自动检查）、参考资料阅读面板与纯 Rust 矢量 PDF 导出在全部六端保持一致体验。
 
 ---
 
@@ -48,10 +48,13 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 | 原生能力 | 实现机制（参见 `STAGE3_CONTRACT.md`） | 用户体验说明 |
 | :--- | :--- | :--- |
 | **`.sumink` / `.inkboard` 文件双击关联** | 启动队列 `take_pending_open_files` + 运行期事件 `sumink://open-file` | 在访达 / 资源管理器 / 文件管理器中双击 `.sumink` 或历史 `.inkboard` 文稿可直接打开，无需手动上传。 |
-| **原生菜单栏** | 系统级菜单触发 `sumink://menu-action` | 统一提供新建、打开、保存、另存为、导出 PNG / PDF、AI 设置、显示点格/分块、局部/全局/分块识别、自动检查与快捷键入口。 |
+| **原生菜单栏与动态启用态** | `sumink://menu-action`（19 项 `MenuAction`）+ `menu_set_enabled` | 统一提供新建、在文件夹中新建、基于参考资料新建、打开、保存、另存为、导出 PNG / PDF、参考资料面板、对选区提问、问答记录、选区转 LaTeX、全局转换、分块识别、自动检查与 AI 设置入口，并根据选区状态同步菜单启用/禁用态。 |
 | **全局转换同目录 `.md` 落盘** | `file_save_sibling_markdown` | 对已保存的 `.sumink` / `.inkboard` 文稿执行全局转换后，直接将生成的 Markdown 保存为同目录下的同名 `.md` 文件，并弹出「已保存至同目录…」提示。 |
-| **原生 Rust 矢量 PDF 导出** | `export_pdf_native` + `file_save_bytes` | 直接在原生 Rust 进程中调用 `sumink-core::pdf` 生成 A4 矢量 PDF（免去 WASM 内存桥接拷贝），再经系统原生保存对话框落盘。 |
-| **系统文件对话框** | `file_open_dialog` / `file_save_text` / `file_read_path` | 支持记住当前文件路径与原生增量保存，不再退化为浏览器「下载副本」。 |
+| **原生 Rust 矢量 PDF 导出** | `export_pdf_native`（支持 `overlayImages` 便签前景层）+ `file_save_bytes` | 直接在原生 Rust 进程中调用 `sumink-core::pdf` 生成 A4 矢量 PDF（免去 WASM 内存桥接拷贝），再经系统原生保存对话框落盘。 |
+| **系统文件对话框与基于参考新建** | `file_open_dialog` / `file_save_text` / `file_read_path` / `create_board_file` / `suggest_board_name` | 支持记住当前文件路径与原生增量保存；基于参考资料新建时自动在同目录建议防重名 `<stem>.sumink`（或 `<stem> (2).sumink`）。 |
+| **参考资料选择、目录扫描与路径解析** | `pick_reference_files` / `pick_reference_folder` / `scan_reference_sources` / `read_reference_bytes` / `compute_relative_path` / `resolve_reference_path` / `reveal_in_folder` | 安全扫描 `.pdf/.md/.markdown/.txt/.tex`（拒绝符号链接、最大深度 `3` 层、最多 `40` 份、单文件 `≤ 50 MB`，跳过隐藏项与 `.git`/`node_modules`/`__pycache__`），优先保存相对 `.sumink` 的路径并支持在访达/资源管理器中显示；`read_reference_bytes` 以原始 `ArrayBuffer` 返回避免 JSON 膨胀。 |
+| **原生拖放与图片读取** | Tauri `tauri://drag-enter\|over\|drop\|leave` + `read_image_bytes` | 直接获取拖入文件的真实路径：`.sumink`/`.inkboard` 打开文稿，`.pdf`/`.md`/`.txt`/`.tex` 或文件夹关联为参考资料并自动授权，图片文件（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.heic`/`.heif`/`.bmp`/`.avif`/`.tif`/`.tiff`，拒绝符号链接、单图 `≤ 25 MB`）经 `read_image_bytes` 零复制读取后插入画布。 |
+| **每文档 ACP 只读沙箱** | `prepare_acp_sandbox` / `cleanup_acp_sandbox` | 原子构建 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` 只读副本（总预算 `≤ 150 MB`，附 `manifest.json`），文档切换、关闭 L2 开关或应用退出时自动清理。 |
 
 ### 1.3 系统钥匙串与原生免 CORS HTTP 直连
 
@@ -87,15 +90,23 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 
 #### 关键运行与安全机制
 
-- **四模块独立混用与进程池化**：局部转换、全局转换、分块识别、自动检查四个模块可同时混用不同的 ACP Agent 与 OpenAI 兼容 API；`sumink-acp` 按 `(command, arguments)` 池化复用子进程，并在设置变更或应用退出时自动裁剪/关闭不再被引用的进程（`acp_prune` / `acp_shutdown`）。
+- **五模块独立混用与进程池化**：局部提问、选区转 LaTeX、全局转换、分块识别、自动检查五个模块可同时混用不同的 ACP Agent 与 OpenAI 兼容 API；`sumink-acp` 按 `(Target, Option<PathBuf>)`（命令参数与沙箱目录）池化复用子进程，并在设置变更或应用退出时自动裁剪/关闭不再被引用的进程（`acp_prune` / `acp_shutdown`）。
 - **桌面启动器 PATH 自动补全**：从 macOS Finder 或桌面快捷方式启动应用时系统 `PATH` 往往较短，ACP 启动器会自动补全 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 及常见 Node / nvm / Volta 路径，确保能正确找到 `agy`、`claude-agent-acp`、`codex-acp` 与 `npx`。
 - **`npx` 防意外下载机制**：当某个 ACP 服务通过 `npx` 启动（`isNpx: true`）时，打开设置窗口或在下拉列表中切换该服务**不会静默拉起子进程**，防止在后台意外触发 npm 包下载；只有当你主动点击 **「刷新模型」** 或实际执行 AI 转换时才会启动。
 - **图像能力显式校验**：如果所连 ACP Agent 在握手阶段的 `promptCapabilities.image` 显式声明为 `false`，发送包含画板 PNG 切片的请求会立即报错提示，避免无效等待。
-- **零文件 / 终端只读沙箱安全模型**：
-  1. `initialize` 握手阶段**不声明任何文件系统读写或终端执行能力**；
-  2. 收到任何 `session/request_permission` 请求时**一律自动拒绝**；
-  3. 会话工作目录（`cwd`）统一隔离在独立临时目录 `$TMPDIR/Sumink-ACP`；
-  4. Agent 只负责分析图片并返回纯文本（LaTeX / Markdown / JSON），所有 `.md` 与 `.sumink` 文件写入均由 Sumink 自身完成。
+- **每会话只读沙箱白名单安全模型**：
+  1. `initialize` 握手阶段始终声明 `fs: { readTextFile: false, writeTextFile: false }` 与 `terminal: false`；
+  2. **默认零权限**：未传入 `sandboxDir` 时，会话工作目录（`cwd`）隔离在 `$TMPDIR/Sumink-ACP`，收到任何 `session/request_permission` 请求一律自动拒绝；
+  3. **桌面 L2 按需只读沙箱**：仅当桌面端开启 L2 参考资料工具且当前文稿挂载了已授权参考文件时，前端调用 `prepare_acp_sandbox` 将白名单文件以只读权限原子复制到 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/`（上限 `150 MB` 并生成 `manifest.json`），将规范路径作为 `sandboxDir` 传给 `sumink-acp`；
+  4. **强路径校验与白名单放行**：`sumink-acp` 先验证 `sandboxDir` 规范化后严格位于 `$TMPDIR/Sumink-ACP/docs/` 之下；在 `session/request_permission` 中，仅当该 `sessionId` 绑定了沙箱、且 `toolCall.kind ∈ {read, search, glob, grep}`、且 `locations[]` 非空并每条路径均不含 `..` 且规范化后严格落在 `sandboxDir` 内部（且不等于沙箱根本身）时才返回 `allow_once`，其余写文件、删文件、终端执行或越界路径**一律拒绝**；
+  5. **即时吊销与退出清理**：切换文档、清空参考资料、关闭 L2 开关或应用退出时立即调用 `cleanup_acp_sandbox` / `cleanup_all_sandboxes_in` 销毁沙箱并关闭活跃检查会话；Agent 绝不接触原参考文件，所有 `.md` 与 `.sumink` 文件写入均由 Sumink 自身完成。
+
+### 1.5 零信任外部路径与本机授权记忆
+
+`.sumink` v2 文件的 `context` 字段允许跨设备分享参考资料结构，但**打开他人分享的文稿绝不会静默读取本机磁盘**：
+
+- **路径解析不等于授权**：桌面端打开文稿时，`resolve_reference_path` 会先尝试解析相对 `.sumink` 所在目录的路径，再回退解析绝对路径（全程拒绝符号链接）；但即使目标路径在本机存在，除非该路径（或其父目录）曾在本机被用户显式授权，否则该条目仍标记为 `needsAuthorization`（未授权），面板与 AI 仅能查看文稿中缓存的目录，无法读取文件内容，也不会被拷入 ACP 沙箱。
+- **显式放行与本机持久化**：当用户通过文件/文件夹选择器、原生拖放添加资料，或在参考胶囊/面板中主动点击 **「允许访问」** 或 **「重新定位…」** 后，该路径即被加入授权列表，并持久化保存在本机 `localStorage` 的 `sumink.references.authorized` 键中（按最近使用排序，最多保留 `400` 条），下次重新打开本人笔记时无需重复确认。
 
 ---
 
@@ -165,6 +176,7 @@ Bridge 遵循最小暴露与纵深防御原则：
 - **高熵随机 Bearer Token + 恒定时间校验**：启动时若未显式传入 Token，由加密安全随机数生成器生成 32 字节（64 位十六进制）Token；所有 `/v1/*` 请求必须在请求头携带 `Authorization: Bearer <token>`，服务端采用**恒定时间（constant-time）比对**校验，防止时序侧信道攻击；未授权请求统一返回 `401` 与 `{ "error": "unauthorized" }`。
 - **标准 CORS 预检支持**：全部响应均包含 `Access-Control-Allow-Origin: *`、`Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Authorization, Content-Type`，并正确处理 `OPTIONS` 预检请求（返回 `204 No Content`）。
 - **状态码信封隔离**：`/v1/openai/proxy` 将上游 API 的状态码和正文封装在 HTTP `200` JSON 信封（`{ status, contentType, body }`）中返回，避免上游 `401`（例如 API Key 错误）被客户端误判为 Bridge 配对 Token 失效。
+- **远程 ACP 沙箱剥离与 L0/L1 自动降级**：桌面本地文件路径对远端浏览器或平板无意义且不可信任。客户端 `AcpBackend` 在经由 Bridge 调用时不会发送 `sandboxDir`，同时 `sumink-bridge` 服务端在 `POST /v1/acp/send` 与 `POST /v1/acp/conversations` 入口会**强制将 `request.sandbox_dir` 置为 `None`**。因此，网页 / 移动端通过 Bridge 调用桌面 ACP 时，参考资料会自动优雅降级为**内联附带 L0 目录地图 + L1 聚焦证据**（不会报错）；若远端需要完整 L2 按需翻页/检索能力，可为对应模块路由至 OpenAI 兼容 API（由前端运行有界工具循环，且可同时勾选通过 Bridge 免 CORS 转发）。
 
 完整的 Bridge REST API 端点（参见 [STAGE3_CONTRACT.md](../contracts/STAGE3_CONTRACT.md)）：
 
@@ -210,6 +222,12 @@ Sumink 在移动端提供 **PWA（开箱即用）** 与 **Tauri v2 Mobile（原�
 - **Apple Pencil / S-Pen 压感与低延迟采样**：基于标准 `PointerEvent`，消费 `getCoalescedEvents()` 捕获 120Hz–240Hz 高刷采样点，并以 `getPredictedEvents()` 驱动实时墨迹层临时预测绘制，压感曲线与 macOS 原版 `StrokeGeometry.radius` 完全一致。
 - **防误触（仅笔写）**：点击顶部菜单开启 **「防误触（仅笔写）」** 后，单指触摸将自动切换为**平移画布**而不会误触落墨或擦除，手掌可直接搭在屏幕上用 Apple Pencil / S-Pen 自由书写；**双指捏合缩放与双指平移**在任何模式下均保持可用。
 - **系统原生分享导出（Web Share API）**：在支持的 iPadOS Safari / Android 浏览器中导出 PNG、矢量 PDF、`.sumink` 或 Markdown 时，会优先调用系统原生分享面板（直接保存到「文件」App、隔空投送 AirDrop 或分享给其他应用）；在不支持文件分享的环境自动回退为标准文件下载。
+- **Web / 移动端离线存储（IndexedDB `sumink` v3 + Service Worker `sumink-shell-v2`）**：
+  - 浏览器与 Tauri 移动端无法持有持久化本机文件路径，因此所有数据统一存放在单个 IndexedDB 数据库 `sumink`（version `3`）的三个对象仓库中：
+    1. `documents`：当前白板自动保存快照（完整 `.sumink` JSON）；
+    2. `references`：导入的参考资料原始字节副本，以内容 `sha256` 为主键，刷新页面或离线重开 PWA 无需重新选文件；
+    3. `pdfRenders`：供 AI L1/L2 证据使用的 PDF 渲染页图缓存（带 `storedAt` 索引，LRU 保留最近 `48` 张，叠加内存 LRU `24` 张）。
+  - Service Worker（`sumink-shell-v2`）在安装阶段读取 `sw-manifest.json` 预缓存全部构建产物与 `pdf.worker`，并对 `pdfjs/` 下的 CMaps、标准字体与解码器 wasm 按需持久化缓存，确保离线环境下 PDF 参考面板照常工作。
 
 ### 3.2 方式二：Tauri v2 Mobile 原生安装包（iOS / iPadOS & Android）
 
@@ -251,10 +269,11 @@ Sumink 在移动端提供 **PWA（开箱即用）** 与 **Tauri v2 Mobile（原�
 | :--- | :---: | :---: | :---: |
 | `isMobile` | `false` | `true` | — |
 | 原生 Rust 矢量 PDF 导出（`sumink-core`） | ✅ 原生 IPC | ✅ 原生 IPC | ✅ WASM 离线生成 |
-| OpenAI 兼容 API（四模块独立路由） | ✅ Rust 原生免 CORS | ✅ Rust 原生免 CORS | ✅ 浏览器 `fetch`（支持 CORS 代理或经 Bridge 转发） |
-| 本地直接派生 ACP 子进程（`supportsAcp`） | ✅ `true` | ❌ `false`（移动沙箱限制） | ❌ `false`（浏览器沙箱限制） |
+| OpenAI 兼容 API（五模块独立路由 + L2 工具循环） | ✅ Rust 原生免 CORS | ✅ Rust 原生免 CORS | ✅ 浏览器 `fetch`（支持 CORS 代理或经 Bridge 转发） |
+| 本地直接派生 ACP 子进程（`supportsAcp`） | ✅ `true`（支持每文档只读沙箱） | ❌ `false`（移动沙箱限制） | ❌ `false`（浏览器沙箱限制） |
 | 托管 Bridge 服务端（`supportsBridgeServer`） | ✅ `true` | ❌ `false` | ❌ `false` |
-| 作为客户端连接 Companion Bridge 调用桌面 ACP | ✅ 支持（可选） | ✅ 推荐方式 | ✅ 推荐方式 |
+| 作为客户端连接 Companion Bridge 调用桌面 ACP | ✅ 支持（可选） | ✅ 推荐方式（参考资料降级 L0/L1） | ✅ 推荐方式（参考资料降级 L0/L1） |
+| 参考资料存储与面板阅读 | ✅ 原生路径 + 零信任授权 + 文件夹刷新 | ✅ IndexedDB `references` / `pdfRenders` 缓存 | ✅ IndexedDB `references` / `pdfRenders` 缓存 |
 | 操作系统钥匙串（`supportsKeychain`） | ✅ `true` | 视平台安全存储配置 | 浏览器本地存储（不经过第三方服务器） |
 
 > [!NOTE]

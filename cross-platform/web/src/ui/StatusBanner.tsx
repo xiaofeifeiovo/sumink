@@ -2,15 +2,15 @@ import { useState } from 'react';
 import type { AiController } from '../ai/controller';
 import type { AppStore, UiSnapshot } from '../model/store';
 import { copy } from './copy';
-import { CloseIcon, FormulaIcon, RefreshIcon, WarningIcon } from './icons';
+import { CloseIcon, RefreshIcon, WarningIcon } from './icons';
 import { keepFocus } from './ToolPopovers';
 import { useAi } from './useAi';
 
 /**
  * Floating banners under the toolbar (never blocking alerts): the running AI job with its
- * progress, the 局部转换 capture hint with 退出框选, and a 自动检查 failure with 重试.
+ * progress and a 自动检查 failure with 重试.
  */
-export function StatusBanner({ ai, store, ui }: { ai: AiController; store: AppStore; ui: UiSnapshot }) {
+export function StatusBanner({ ai }: { ai: AiController; store?: AppStore; ui?: UiSnapshot }) {
   const snapshot = useAi(ai);
   const [hiddenFailure, setHiddenFailure] = useState<string | null>(null);
   const failure = ai.checker.failureMessage;
@@ -31,16 +31,6 @@ export function StatusBanner({ ai, store, ui }: { ai: AiController; store: AppSt
             onClick={() => ai.cancelJob()}
           >
             <CloseIcon size={15} />
-          </button>
-        </div>
-      )}
-
-      {ui.capturingFormula && !job && (
-        <div className="banner glass banner--capture" role="status">
-          <FormulaIcon size={17} />
-          <span className="banner__text">{copy.ai.formulaCaptureActiveHint}</span>
-          <button type="button" className="banner__button" onPointerDown={keepFocus} onClick={() => store.setCapturingFormula(false)}>
-            {copy.ai.formulaCaptureExit}
           </button>
         </div>
       )}

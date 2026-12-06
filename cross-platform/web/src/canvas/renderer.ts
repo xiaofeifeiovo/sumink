@@ -324,22 +324,8 @@ export class CanvasRenderer {
       ctx.setLineDash([]);
     }
 
-    if (gesture?.kind === 'capture') {
-      const r = {
-        x: Math.min(gesture.start.x, gesture.current.x),
-        y: Math.min(gesture.start.y, gesture.current.y),
-        width: Math.abs(gesture.current.x - gesture.start.x),
-        height: Math.abs(gesture.current.y - gesture.start.y),
-      };
-      ctx.fillStyle = ACCENT_TINT;
-      ctx.fillRect(r.x, r.y, r.width, r.height);
-      ctx.strokeStyle = ACCENT;
-      ctx.lineWidth = 1.5 / scale;
-      ctx.strokeRect(r.x, r.y, r.width, r.height);
-    }
-
     const hover = this.interaction.hover;
-    if (!gesture && store.tool === 'insertSpace' && !store.capturingFormula && hover) {
+    if (!gesture && store.tool === 'insertSpace' && hover) {
       horizontalLine(ctx, hover.y, visible, ACCENT, 1 / scale, [6 / scale, 4 / scale]);
     }
 

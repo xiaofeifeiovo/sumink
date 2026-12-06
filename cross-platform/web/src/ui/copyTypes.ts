@@ -166,9 +166,6 @@ export interface AppCopy {
   // MARK: - Stage 2 Copy Sections
   ai: {
     menuTitle: string;
-    formulaCapture: string;
-    formulaCaptureActiveHint: string;
-    formulaCaptureExit: string;
     formulaWorking: string;
     convertDocument: string;
     documentWorking: (current: number, total: number) => string;
@@ -237,6 +234,7 @@ export interface AppCopy {
       providers: string;
     };
     modules: {
+      ask: { title: string; description: string };
       formula: { title: string; description: string };
       document: { title: string; description: string };
       segmentation: { title: string; description: string };
@@ -337,5 +335,167 @@ export interface AppCopy {
       disconnectedBadge: string;
       connectionFailed: (message: string) => string;
     };
+  };
+  // MARK: - Local Ask & Pinned Notes Copy Sections
+  ask: {
+    capsule: {
+      ask: string;
+      toLatex: string;
+      delete: string;
+      askTitle: (shortcut: string) => string;
+      latexTitle: (shortcut: string) => string;
+    };
+    composer: {
+      title: string;
+      placeholder: string;
+      quickChips: readonly ['解释这一步', '检查推导', '继续往下推', '只给提示'];
+      send: string;
+      cancel: string;
+      fromAutoCheckHint: (tag: string) => string;
+    };
+    badge: {
+      pending: string;
+      answer: string;
+      retry: string;
+      stale: string;
+      interrupted: string;
+    };
+    popover: {
+      title: string;
+      questionPrefix: string;
+      defaultQuestionLabel: string;
+      staleNotice: string;
+      interruptedNotice: string;
+      followUpPlaceholder: string;
+      followUpSend: string;
+      followUpThinking: string;
+      pinButton: string;
+      reaskButton: string;
+      copyButton: string;
+      dismissButton: string;
+      cancelButton: string;
+      closeButton: string;
+      modelPrefix: string;
+      citationsPrefix: string;
+    };
+    pinnedNote: {
+      defaultTitle: string;
+      questionPrefix: string;
+      followUpPrefix: string;
+      collapse: string;
+      expand: string;
+      copy: string;
+      remove: string;
+      locateAsk: string;
+      fallbackRasterNotice: string;
+    };
+    history: {
+      menuItem: string;
+      title: string;
+      empty: string;
+      jump: string;
+      restore: string;
+      dismissedTag: string;
+      pinnedTag: string;
+      pendingTag: string;
+      errorTag: string;
+      interruptedTag: string;
+      staleTag: string;
+      delete: string;
+    };
+    latexPreview: {
+      title: string;
+      copyRaw: string;
+      copyInline: string;
+      copyDisplay: string;
+      copied: string;
+      loading: string;
+      close: string;
+    };
+    autoCheckAskButton: string;
+    toasts: {
+      noSelectionAsk: string;
+      noSelectionLatex: string;
+      copiedAnswer: string;
+      dismissed: string;
+      noteDeleted: string;
+      undo: string;
+      pinned: string;
+      askFailed: (msg: string) => string;
+      cancelled: string;
+    };
+  };
+  // MARK: - Reference Context & Reader Panel Copy Sections
+  reference: {
+    newMenu: {
+      newBlank: string;
+      newInFolder: string;
+      newFromReference: string;
+    };
+    newDialog: {
+      title: string;
+      pickFiles: string;
+      pickFolder: string;
+      hint: string;
+    };
+    chip: {
+      addLabel: string;
+      missingTitle: (name: string) => string;
+      activeTitle: (name: string, page?: number) => string;
+      countBadge: (count: number) => string;
+    };
+    popover: {
+      title: string;
+      addFiles: string;
+      addFolder: string;
+      refreshFolder: string;
+      openPanel: string;
+      closePanel: string;
+      relocate: string;
+      allowAccess: string;
+      reveal: string;
+      remove: string;
+      clearAll: string;
+      dropHint: string;
+      empty: string;
+      toolsHeading: string;
+      toolsHint: string;
+      toolsAskLabel: string;
+      toolsCheckLabel: string;
+      toolsDocumentHint: string;
+      missingStatus: string;
+    };
+    panel: {
+      title: string;
+      prevPage: string;
+      nextPage: string;
+      pageLabel: (cur: number, total: number) => string;
+      zoomIn: string;
+      zoomOut: string;
+      fitWidth: string;
+      clipMode: string;
+      clipModeExit: string;
+      clipHint: string;
+      switchSide: string;
+      collapse: string;
+      loading: string;
+      unsupported: string;
+      insertedClip: string;
+      activeAnchorHint: string;
+      outlineHeading: string;
+      searchPlaceholder: string;
+      noOutline: string;
+      truncatedNotice: (limit: number) => string;
+    };
+    toasts: {
+      attached: (name: string) => string;
+      removed: (name: string) => string;
+      missing: (name: string) => string;
+      createdFromRef: (name: string) => string;
+      folderTruncated: (limit: number) => string;
+      refreshed: string;
+      readFailed: (name: string, msg: string) => string;
+    };
+    autoCheckBanner: (names: string) => string;
   };
 }

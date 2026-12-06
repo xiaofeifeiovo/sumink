@@ -192,3 +192,37 @@ describe('AcpBackend through the Companion Bridge (Web / mobile)', () => {
     expect(conversation.isUsable).toBe(false);
   });
 });
+
+describe('AcpBackend sandboxDir (L2 read-only reference copy)', () => {
+  it('passes sandboxDir to acp_send and acp_conversation_open on the desktop', async () => {
+    const { adapter, log } = desktopAdapter();
+    const backend = new AcpBackend({ command: 'agy', arguments: 'acp' }, nativeAcpTransport(adapter));
+    expect(backend.acceptsSandbox).toBe(true);
+    const dir = '/tmp/Sumink-ACP/docs/abc/ref';
+    await backend.send([textPart('q')], { model: 'alpha', sandboxDir: dir });
+    expect((log[0].payload as AcpSendRequest).sandboxDir).toBe(dir);
+    const conversation = await backend.openConversation({ model: 'alpha', sandboxDir: ` ${dir} ` });
+    expect((log[1].payload as AcpConversationOpenRequest).sandboxDir).toBe(dir);
+    expect((conversation as unknown as { sandboxDir: string | null }).sandboxDir).toBe(dir);
+    // No sandbox: the field is omitted (the agent keeps its deny-all policy).
+    await backend.send([textPart('plain')], { model: 'alpha', sandboxDir: null });
+    expect('sandboxDir' in (log[2].payload as object)).toBe(false);
+  });
+
+  it('never forwards a local sandboxDir through the Companion Bridge', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchFn: FetchLike = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (init?.body) bodies.push(JSON.parse(String(init.body)));
+      if (path === '/v1/acp/send') return Response.json({ text: 'ok' });
+      if (path === '/v1/acp/conversations') return Response.json({ conversationId: 'b9' });
+      return Response.json({ ok: true });
+    };
+    const backend = new AcpBackend({ command: 'agy', arguments: 'acp' }, bridgeAcpTransport(new BridgeClient({ url: 'http://127.0.0.1:18420', token: 't', fetchFn })));
+    expect(backend.acceptsSandbox).toBe(false);
+    await backend.send([textPart('q')], { model: 'm', sandboxDir: '/Users/me/.ssh' });
+    await backend.openConversation({ model: 'm', sandboxDir: '/Users/me/.ssh' });
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) expect(body).not.toHaveProperty('sandboxDir');
+  });
+});

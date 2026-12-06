@@ -53,7 +53,7 @@ for line in sys.stdin:
     elif method == "session/new":
         serial += 1
         sid = "s%d" % serial
-        state = sessions[sid] = {"model": "alpha", "level": "low", "turn": 0}
+        state = sessions[sid] = {"model": "alpha", "level": "low", "turn": 0, "cwd": p["cwd"]}
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options(state)}})
     elif method == "session/set_config_option":
         if p["configId"] == "model":
@@ -70,6 +70,10 @@ for line in sys.stdin:
         state["turn"] += 1
         blocks = p["prompt"]
         text = blocks[0]["text"]
+        if text == "PID":
+            chunk(sid, str(os.getpid()))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
         if text == "SLOW":
             waiting[sid] = mid
             continue
@@ -80,10 +84,14 @@ for line in sys.stdin:
         images = sum(1 for b in blocks if b["type"] == "image")
         permission_id += 1
         permissions[permission_id] = (sid, mid, images, state["turn"])
-        send({"jsonrpc": "2.0", "id": permission_id, "method": "session/request_permission",
-              "params": {"sessionId": sid, "toolCall": {"toolCallId": "t1"},
-                         "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
-                                     {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}})
+        query = json.loads(text[6:]) if text.startswith("PROBE ") else {}
+        if "cwd" in query and query["cwd"] != state["cwd"]:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unexpected session cwd"}})
+            continue
+        params = {"sessionId": query.get("sessionId", sid), "toolCall": query.get("toolCall", {"toolCallId": "t1"}),
+                  "options": query.get("options", [{"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                                                   {"optionId": "no", "name": "Reject", "kind": "reject_once"}])}
+        send({"jsonrpc": "2.0", "id": permission_id, "method": "session/request_permission", "params": params})
     elif method == "session/cancel":
         if sid in waiting:
             send({"jsonrpc": "2.0", "id": waiting.pop(sid), "result": {"stopReason": "cancelled"}})

@@ -1,7 +1,7 @@
 use crate::{config::Target, connection::Connection, *};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StateLock},
     time::Duration,
 };
@@ -55,6 +55,19 @@ fn levels(opts: &Value) -> Vec<AcpConfigValue> {
         .unwrap_or_default()
 }
 
+pub(crate) fn canonical_sandbox(path: &Path) -> Result<PathBuf, AcpError> {
+    let temp = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|_| AcpError::InvalidSandbox)?;
+    let docs = temp.join("Sumink-ACP").join("docs");
+    let base = docs.canonicalize().map_err(|_| AcpError::InvalidSandbox)?;
+    let root = path.canonicalize().map_err(|_| AcpError::InvalidSandbox)?;
+    if base != docs || !root.is_dir() || root == base || !root.starts_with(&base) {
+        return Err(AcpError::InvalidSandbox);
+    }
+    Ok(root)
+}
+
 impl AcpAgent {
     pub async fn launch(target: &AcpTargetRequest) -> Result<Arc<Self>, AcpError> {
         Self::start(&Target::try_from(target)?).await
@@ -81,8 +94,11 @@ impl AcpAgent {
     pub(crate) async fn wait_stopped(&self) {
         self.conn.wait_stopped().await;
     }
-    async fn new_session(self: &Arc<Self>) -> Result<(AcpSession, Value), AcpError> {
-        let params = json!({"cwd":self.cwd,"mcpServers":[]});
+    async fn new_session(
+        self: &Arc<Self>,
+        sandbox: Option<PathBuf>,
+    ) -> Result<(AcpSession, Value), AcpError> {
+        let params = json!({"cwd":sandbox.as_deref().unwrap_or(&self.cwd),"mcpServers":[]});
         let result = match self.conn.request("session/new", params.clone()).await {
             Err(AcpError::Rpc { code: -32000, .. }) => {
                 let method = self.init["authMethods"][0]["id"]
@@ -104,6 +120,7 @@ impl AcpAgent {
             code: 0,
             message: "缺少 sessionId".into(),
         })?;
+        self.conn.register_session(id, sandbox)?;
         Ok((
             AcpSession {
                 id: id.into(),
@@ -120,7 +137,16 @@ impl AcpAgent {
         model: &str,
         thought_level: &str,
     ) -> Result<AcpSession, AcpError> {
-        let (session, result) = self.new_session().await?;
+        self.open_session_in(model, thought_level, None).await
+    }
+    pub async fn open_session_in(
+        self: &Arc<Self>,
+        model: &str,
+        thought_level: &str,
+        sandbox_root: Option<&Path>,
+    ) -> Result<AcpSession, AcpError> {
+        let sandbox = sandbox_root.map(canonical_sandbox).transpose()?;
+        let (session, result) = self.new_session(sandbox).await?;
         let mut opts = result["configOptions"].clone();
         if !model.is_empty() {
             if let Some(o) = option(&opts, true) {
@@ -150,7 +176,7 @@ impl AcpAgent {
         Ok(session)
     }
     pub async fn model_catalog(self: &Arc<Self>) -> Result<AcpModelCatalog, AcpError> {
-        let (session, result) = self.new_session().await?;
+        let (session, result) = self.new_session(None).await?;
         let opts = &result["configOptions"];
         let mut cat = AcpModelCatalog::default();
         if let Some(o) = option(opts, true) {
@@ -238,6 +264,7 @@ impl AcpSession {
         if self.closing.is_cancelled() {
             return;
         }
+        self.agent.conn.unregister_session(&self.id);
         self.closing.cancel();
         if *prompting {
             self.agent

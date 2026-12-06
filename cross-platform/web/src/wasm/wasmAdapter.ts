@@ -17,6 +17,7 @@ import type {
   BlockCheckRecord,
   BlockGroupRecord,
   BlockLabelRecord,
+  BoardExtensions,
   BoardImageRecord,
   BoardState,
   CheckUnit,
@@ -99,7 +100,7 @@ export interface SuminkWasmBindings {
   analyzeLayout(board: WasmBoardHandle, options: unknown): unknown;
   assemblePages(blocks: unknown, options: unknown): unknown;
   decodeSuminkJson(json: string): unknown;
-  encodeSuminkJson(board: WasmBoardHandle, autoCheck: unknown): string;
+  encodeSuminkJson(board: WasmBoardHandle, autoCheck: unknown, extensions?: BoardExtensions): string;
 
 
   // Stage 2: vector PDF, LaTeX → MathML, AI parsing, auto-check helpers, prompts.
@@ -373,11 +374,7 @@ export function createWasmEngine(wasm: SuminkWasmBindings): InkEngineApi {
         const same = f.x === im.frame.x && f.y === im.frame.y && f.width === im.frame.width && f.height === im.frame.height;
         return same ? im : { ...im, frame: f };
       });
-      // `translate_board` clears labels / groups (Swift `InkOps.translate`); auto-check state lives
-      // outside the board and is carried over untouched.
-      const moved: BoardState = { strokes, images, labels: [], groups: [] };
-      if (board.autoCheck) moved.autoCheck = board.autoCheck;
-      return moved;
+      return { ...board, strokes, images, labels: [], groups: [] };
     },
 
     resizeRect: (frame: Rect, corner: ResizeCorner, to: Point, minSide: number) =>
@@ -394,7 +391,10 @@ export function createWasmEngine(wasm: SuminkWasmBindings): InkEngineApi {
 
     decodeSuminkJson: (jsonText) => wasm.decodeSuminkJson(jsonText) as BoardState,
 
-    encodeSuminkJson: (board: BoardState) => withBoard(board, (h) => wasm.encodeSuminkJson(h, board.autoCheck), true),
+    encodeSuminkJson(board, autoCheck = board.autoCheck, extensions = board) {
+      const { asks, notes, context } = extensions;
+      return withBoard(board, (h) => wasm.encodeSuminkJson(h, autoCheck, definedKeys({ asks, notes, context })), true);
+    },
 
     // MARK: Stage 2 (all in Rust)
 

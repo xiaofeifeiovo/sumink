@@ -1,8 +1,299 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+// Persisted extension records are constructed by the validating decoder. Their fields
+// stay private so an encode cannot reintroduce pending requests or unrounded coordinates.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BoardExtensions {
+    #[serde(deserialize_with = "records", skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<AskRecord>,
+    #[serde(deserialize_with = "records", skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<PinnedNoteRecord>,
+    #[serde(
+        deserialize_with = "context_record",
+        skip_serializing_if = "empty_context"
+    )]
+    pub context: Option<BoardContextRecord>,
+}
+
+fn empty_context(context: &Option<BoardContextRecord>) -> bool {
+    context
+        .as_ref()
+        .is_none_or(|c| c == &BoardContextRecord::default())
+}
+
+fn records<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(match Value::deserialize(d)? {
+        Value::Array(items) => valid_records(items),
+        _ => {
+            eprintln!("已跳过无效扩展列表");
+            Vec::new()
+        }
+    })
+}
+
+fn valid_records<T: serde::de::DeserializeOwned>(items: Vec<Value>) -> Vec<T> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let record = item
+                .is_object()
+                .then(|| serde_json::from_value(item).ok())
+                .flatten();
+            if record.is_none() {
+                eprintln!("已跳过无效扩展记录");
+            }
+            record
+        })
+        .collect()
+}
+
+fn context_record<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BoardContextRecord>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value::<BoardContextRecord>(v)
+        .map_err(|_| eprintln!("已跳过无效资料上下文"))
+        .ok()
+        .filter(|c| c != &BoardContextRecord::default()))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+struct Identifier(String);
+
+impl<'de> Deserialize<'de> for Identifier {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut s = String::deserialize(d)?;
+        if s.trim().is_empty() {
+            return Err(serde::de::Error::custom("标识不能为空"));
+        }
+        if s.len() == 36 && uuid::Uuid::parse_str(&s).is_ok() {
+            s.make_ascii_uppercase();
+        }
+        Ok(Self(s))
+    }
+}
+
+fn coordinate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = f64::deserialize(d)?;
+    Ok(round_coordinate(v))
+}
+
+fn round_coordinate(v: f64) -> f64 {
+    if (v * 100.).is_finite() {
+        round(v)
+    } else {
+        v
+    }
+}
+
+fn bounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 4], D::Error> {
+    Ok(<[f64; 4]>::deserialize(d)?.map(round_coordinate))
+}
+
+fn turn_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AskTurnRecord>, D::Error> {
+    Ok(valid_records(Vec::<Value>::deserialize(d)?))
+}
+
+fn target_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Id>, D::Error> {
+    Vec::<String>::deserialize(d)?
+        .into_iter()
+        .map(|s| {
+            if s.len() != 36 {
+                return Err(serde::de::Error::custom("无效的目标 UUID"));
+            }
+            uuid::Uuid::parse_str(&s)
+                .map(Id)
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AskStatus {
+    Ready,
+    Error,
+    #[serde(alias = "pending")]
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReferenceKind {
+    Pdf,
+    Markdown,
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReferenceSourceKind {
+    File,
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PanelSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Citation {
+    ref_id: Identifier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    section: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskTurnRecord {
+    role: Role,
+    content: String,
+    created_at: f64,
+    #[serde(
+        default,
+        deserialize_with = "records",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    citations: Vec<Citation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskRecord {
+    id: Identifier,
+    #[serde(deserialize_with = "target_ids")]
+    stroke_ids: Vec<Id>,
+    #[serde(deserialize_with = "target_ids")]
+    image_ids: Vec<Id>,
+    #[serde(deserialize_with = "bounds")]
+    last_complete_bounds: [f64; 4],
+    status: AskStatus,
+    dismissed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unread: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(deserialize_with = "turn_list")]
+    turns: Vec<AskTurnRecord>,
+    created_at: f64,
+    updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedNoteRecord {
+    id: Identifier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask_id: Option<Identifier>,
+    #[serde(deserialize_with = "coordinate")]
+    x: f64,
+    #[serde(deserialize_with = "coordinate")]
+    y: f64,
+    #[serde(deserialize_with = "coordinate")]
+    width: f64,
+    title: String,
+    markdown: String,
+    collapsed: bool,
+    created_at: f64,
+    updated_at: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceOutline {
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceItemRecord {
+    id: Identifier,
+    name: String,
+    kind: ReferenceKind,
+    source_kind: ReferenceSourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relative_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_count: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    char_count: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "records",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    outline: Vec<ReferenceOutline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceRoot {
+    id: Identifier,
+    kind: ReferenceSourceKind,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardContextRecord {
+    #[serde(default, deserialize_with = "records")]
+    roots: Vec<ReferenceRoot>,
+    #[serde(default, deserialize_with = "records")]
+    items: Vec<ReferenceItemRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_ref_id: Option<Identifier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_page: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel_open: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel_side: Option<PanelSide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel_width: Option<f64>,
+}
+
 #[derive(Serialize, Deserialize)]
-struct File {
+struct File<E = BoardExtensions> {
     version: i64,
     strokes: Vec<Record>,
     images: Option<Vec<ImageRecord>>,
@@ -12,6 +303,8 @@ struct File {
     groups: Option<Vec<Label>>,
     #[serde(rename = "autoCheck", skip_serializing_if = "Option::is_none")]
     auto_check: Option<Value>,
+    #[serde(flatten)]
+    extensions: E,
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -44,6 +337,11 @@ pub fn decode_json(json: &str) -> serde_json::Result<Board> {
     Ok(decode_with_auto_check(json)?.0)
 }
 pub fn decode_with_auto_check(json: &str) -> serde_json::Result<(Board, AutoCheckState)> {
+    let (board, state, _) = decode_full(json)?;
+    Ok((board, state))
+}
+
+pub fn decode_full(json: &str) -> serde_json::Result<(Board, AutoCheckState, BoardExtensions)> {
     let file: File = serde_json::from_str(json)?;
     let strokes: Vec<_> = file
         .strokes
@@ -124,7 +422,7 @@ pub fn decode_with_auto_check(json: &str) -> serde_json::Result<(Board, AutoChec
         .filter(|s| s.next_tag > 0 && s.next_tag < i64::MAX)
         .unwrap_or_default();
     let s = pruned(state, &b);
-    Ok((b, s))
+    Ok((b, s, file.extensions))
 }
 // Decode the optional envelope independently. A numeric rectangle with the wrong
 // length invalidates its page only, as in Swift's StoredPage -> FixedPage pass.
@@ -172,6 +470,14 @@ pub fn encode_json(b: &Board) -> serde_json::Result<String> {
     encode_with_auto_check(b, &AutoCheckState::default())
 }
 pub fn encode_with_auto_check(b: &Board, s: &AutoCheckState) -> serde_json::Result<String> {
+    encode_full(b, s, &BoardExtensions::default())
+}
+
+pub fn encode_full(
+    b: &Board,
+    s: &AutoCheckState,
+    extensions: &BoardExtensions,
+) -> serde_json::Result<String> {
     let present: Ids = b.strokes.iter().map(|s| s.id).collect();
     let strokes = b
         .strokes
@@ -233,5 +539,72 @@ pub fn encode_with_auto_check(b: &Board, s: &AutoCheckState) -> serde_json::Resu
         labels: (!labels.is_empty()).then_some(labels),
         groups: (!groups.is_empty()).then_some(groups),
         auto_check,
+        extensions,
     })
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn full_codec_normalizes_and_isolates_extension_records() {
+        let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let ask = json!({
+            "id":id,"strokeIds":[id],"imageIds":[],"lastCompleteBounds":[-1.125,2.126,3,4],
+            "status":"pending","dismissed":false,"model":"test","unread":true,
+            "turns":[false,{"role":"assistant","content":"$x$","createdAt":1,"citations":[{},{"refId":"ref_1"}]}],
+            "createdAt":1,"updatedAt":2
+        });
+        let note = json!({"id":id,"askId":id,"x":-1.125,"y":12.124,"width":33.125,"title":"title",
+            "markdown":"$x$","collapsed":false,"createdAt":1,"updatedAt":2});
+        let ext = json!({"asks":[ask,false],"notes":[null,note],"context":{
+            "panelOpen":false,"activeRefId":"ref_1","items":[{"kind":"bad"},{
+                "id":"ref_1","name":"a.pdf","kind":"pdf","sourceKind":"folder","size":25,"outline":[false,{"title":"Section","page":1}]
+            }],"roots":[{"id":id,"kind":"folder","name":"refs"}]
+        }});
+        let b = Board::default();
+        let state = AutoCheckState::default();
+        let e: BoardExtensions = serde_json::from_value(ext.clone()).unwrap();
+        let encoded = encode_full(&b, &state, &e).unwrap();
+        let mut raw = ext;
+        raw["strokes"] = json!([]);
+        raw["version"] = json!(2);
+        let (board, state, ext) = decode_full(&raw.to_string()).unwrap();
+        assert_eq!(encoded, encode_full(&board, &state, &ext).unwrap());
+        let file: Value = serde_json::from_str(&encoded).unwrap();
+        let ask = &file["asks"][0];
+        assert_eq!(file["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(ask["status"], "interrupted");
+        assert_eq!(ask["strokeIds"], json!([id.to_uppercase()]));
+        assert_eq!(ask["lastCompleteBounds"], json!([-1.13, 2.13, 3.0, 4.0]));
+        assert_eq!(ask["turns"][0]["citations"], json!([{"refId":"ref_1"}]));
+        assert_eq!(file["notes"][0]["askId"], id.to_uppercase());
+        assert_eq!(file["notes"][0]["width"], 33.13);
+        assert_eq!(file["context"]["items"][0]["size"], 25.0);
+        assert_eq!(file["context"]["roots"][0]["id"], id.to_uppercase());
+        assert_eq!(
+            file["context"]["items"][0]["outline"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn empty_or_damaged_extensions_leave_legacy_encoding_unchanged() {
+        for raw in [
+            json!({}),
+            json!({"asks":[],"notes":[],"context":{"roots":[],"items":[]}}),
+            json!({"asks":[false],"notes":{},"context":"invalid"}),
+        ] {
+            let e = serde_json::from_value(raw).unwrap();
+            assert_eq!(
+                encode_full(&Board::default(), &AutoCheckState::default(), &e).unwrap(),
+                r#"{"version":2,"strokes":[],"images":[]}"#
+            );
+        }
+    }
 }

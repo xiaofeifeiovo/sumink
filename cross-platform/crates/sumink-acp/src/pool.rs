@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::OnceCell;
@@ -24,13 +25,13 @@ impl Slot {
 }
 #[derive(Default)]
 struct Registry {
-    agents: HashMap<Target, Arc<Slot>>,
+    agents: HashMap<(Target, Option<PathBuf>), Arc<Slot>>,
     conversations: HashMap<String, (Arc<Slot>, Arc<AcpSession>)>,
 }
 impl Registry {
     fn clean(&mut self, keep: impl Fn(&Target, &Slot) -> bool) -> Vec<Arc<AcpAgent>> {
         let mut retired = Vec::new();
-        self.agents.retain(|target, slot| {
+        self.agents.retain(|(target, _), slot| {
             if keep(target, slot) {
                 true
             } else {
@@ -61,12 +62,20 @@ impl AcpPool {
     pub fn presets(&self) -> Vec<AcpPresetDto> {
         config::default_presets()
     }
-    async fn agent(&self, req: AcpTargetRequest) -> Result<(Arc<Slot>, Arc<AcpAgent>), AcpError> {
+    async fn agent(
+        &self,
+        req: AcpTargetRequest,
+        sandbox: Option<&Path>,
+    ) -> Result<(Arc<Slot>, Arc<AcpAgent>), AcpError> {
         let key = Target::try_from(&req)?;
         let slot = {
             let mut state = self.registry.lock().unwrap();
             state.clean(|_, s| s.agent.get().is_none_or(|a| a.alive()));
-            state.agents.entry(key.clone()).or_default().clone()
+            state
+                .agents
+                .entry((key.clone(), sandbox.map(Path::to_path_buf)))
+                .or_default()
+                .clone()
         };
         let agent = tokio::select! {
             biased;
@@ -80,32 +89,56 @@ impl AcpPool {
         Ok((slot, agent))
     }
     pub async fn catalog(&self, target: AcpTargetRequest) -> Result<AcpModelCatalog, AcpError> {
-        self.agent(target).await?.1.model_catalog().await
+        self.agent(target, None).await?.1.model_catalog().await
+    }
+    async fn session(
+        &self,
+        target: AcpTargetRequest,
+        model: &str,
+        thought_level: &str,
+        sandbox_dir: Option<&str>,
+    ) -> Result<(Arc<Slot>, AcpSession), AcpError> {
+        let sandbox = sandbox_dir
+            .map(Path::new)
+            .map(agent::canonical_sandbox)
+            .transpose()?;
+        let (slot, agent) = self.agent(target, sandbox.as_deref()).await?;
+        let session = agent
+            .open_session_in(model, thought_level, sandbox.as_deref())
+            .await?;
+        Ok((slot, session))
     }
     pub async fn send(&self, req: AcpSendRequest) -> Result<String, AcpError> {
-        let (_, agent) = self
-            .agent(AcpTargetRequest {
-                command: req.command,
-                arguments: req.arguments,
-            })
+        let target = AcpTargetRequest {
+            command: req.command,
+            arguments: req.arguments,
+        };
+        let (_, session) = self
+            .session(
+                target,
+                &req.model,
+                &req.thought_level,
+                req.sandbox_dir.as_deref(),
+            )
             .await?;
-        agent
-            .open_session(&req.model, &req.thought_level)
-            .await?
-            .turn(req.parts, CancellationToken::new())
-            .await
+        session.turn(req.parts, CancellationToken::new()).await
     }
     pub async fn open_conversation(
         &self,
         req: AcpConversationOpenRequest,
     ) -> Result<String, AcpError> {
-        let (slot, agent) = self
-            .agent(AcpTargetRequest {
-                command: req.command,
-                arguments: req.arguments,
-            })
+        let target = AcpTargetRequest {
+            command: req.command,
+            arguments: req.arguments,
+        };
+        let (slot, session) = self
+            .session(
+                target,
+                &req.model,
+                &req.thought_level,
+                req.sandbox_dir.as_deref(),
+            )
             .await?;
-        let session = agent.open_session(&req.model, &req.thought_level).await?;
         let mut registry = self.registry.lock().unwrap();
         if slot.stop.is_cancelled() {
             return Err(AcpError::Cancelled);

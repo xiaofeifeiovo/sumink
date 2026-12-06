@@ -2,9 +2,20 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { AISettingsStore, CONFIG_KEY } from '../ai/settings';
 import { baseName, isBoardFileName, normalizeSuminkFileName } from '../model/fileIO';
 import { createPlatformAdapter, platform, resolvePlatformInfo, setPlatformAdapter, WEB_PLATFORM_INFO } from './index';
-import { createTauriAdapter, internalsIpc, isTauriRuntime, type TauriIpc } from './tauriAdapter';
-import { MENU_ACTION_EVENT, OPEN_FILE_EVENT, type MenuAction, type PlatformInfoDto } from './types';
+import { MemoryReferenceCache, sha256Hex } from './referenceCache';
+import { NATIVE_DRAG_EVENTS, createTauriAdapter, internalsIpc, isTauriRuntime, type TauriIpc } from './tauriAdapter';
+import {
+  MENU_ACTIONS,
+  MENU_ACTION_EVENT,
+  OPEN_FILE_EVENT,
+  REFERENCE_LIMITS,
+  referenceKindOfName,
+  type MenuAction,
+  type NativeDropEvent,
+  type PlatformInfoDto,
+} from './types';
 import { SECRET_PREFIX, createWebAdapter, detectMobileOs, type WebEnvironment } from './webAdapter';
+import { folderFromRelativePaths, importWebReferenceFiles } from './webReferences';
 
 class MemoryKV {
   map = new Map<string, string>();
@@ -374,5 +385,193 @@ describe('web adapter: Web Share fallback', () => {
     expect(reply).toEqual({ status: 429, contentType: 'application/json', body: '{"error":"nope"}' });
     expect(seen[0][0]).toBe('https://api.test/v1/chat/completions');
     expect((seen[0][1]?.headers as Record<string, string>).Authorization).toBe('Bearer k');
+  });
+});
+
+describe('reference material: Tauri IPC payloads', () => {
+  const scan = { files: [{ path: '/r/a.pdf', name: 'a.pdf', kind: 'pdf', size: 3, sha256: 'h' }], truncated: false, skippedCount: 0, skipped: [] };
+
+  it('sends the reference / sandbox / path command names and argument shapes', async () => {
+    const { ipc, calls } = fakeIpc(desktopInfo, {
+      pick_reference_files: () => scan,
+      pick_reference_folder: () => ({ path: '/r', name: 'r' }),
+      scan_reference_sources: () => scan,
+      read_reference_bytes: () => new Uint8Array([7, 8]).buffer,
+      create_board_file: (a) => ({ path: `${a.suggestedDir}/${a.suggestedName}`, name: a.suggestedName }),
+      prepare_acp_sandbox: () => ({ sandboxDir: '/tmp/Sumink-ACP/docs/abc/ref', files: [], skipped: [], totalBytes: 0 }),
+      compute_relative_path: () => 'papers/a.pdf',
+      resolve_reference_path: () => null,
+    });
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    expect(await adapter.pickReferenceFiles()).toEqual(scan);
+    expect(await adapter.pickReferenceFolder()).toEqual({ path: '/r', name: 'r' });
+    await adapter.scanReferenceSources(['/r', '/x.md']);
+    expect(Array.from(await adapter.readReferenceBytes({ path: '/r/a.pdf', sha256: 'h' }, 1024))).toEqual([7, 8]);
+    expect(await adapter.createBoardFile({ suggestedDir: '/r', suggestedName: 'a.pdf', content: '{}' })).toEqual({ path: '/r/a.pdf', name: 'a.pdf' });
+    const entries = [{ refId: 'ref_1', sourcePath: '/r/a.pdf', relativePath: 'a.pdf' }];
+    expect((await adapter.prepareAcpSandbox('abc', entries)).sandboxDir).toBe('/tmp/Sumink-ACP/docs/abc/ref');
+    await adapter.cleanupAcpSandbox('abc');
+    expect(await adapter.computeRelativePath('/r/b.sumink', '/r/papers/a.pdf')).toBe('papers/a.pdf');
+    expect(await adapter.resolveReferencePath('/r/b.sumink', 'papers/a.pdf', null)).toBeNull();
+    await adapter.revealInFolder('/r/a.pdf');
+    await adapter.setMenuItemEnabled('formula', false);
+
+    const byCommand = (name: string) => calls.filter((c) => c.command === name).map((c) => c.args);
+    expect(byCommand('scan_reference_sources')).toEqual([{ roots: ['/r', '/x.md'] }]);
+    expect(byCommand('read_reference_bytes')).toEqual([{ path: '/r/a.pdf', maxBytes: 1024 }]);
+    expect(byCommand('create_board_file')).toEqual([{ suggestedDir: '/r', suggestedName: 'a.pdf', content: '{}' }]);
+    expect(byCommand('prepare_acp_sandbox')).toEqual([{ docHash: 'abc', entries }]);
+    expect(byCommand('cleanup_acp_sandbox')).toEqual([{ docHash: 'abc' }]);
+    expect(byCommand('compute_relative_path')).toEqual([{ boardPath: '/r/b.sumink', targetPath: '/r/papers/a.pdf' }]);
+    expect(byCommand('resolve_reference_path')).toEqual([{ boardPath: '/r/b.sumink', relPath: 'papers/a.pdf', absPath: null }]);
+    expect(byCommand('reveal_in_folder')).toEqual([{ path: '/r/a.pdf' }]);
+    expect(byCommand('menu_set_enabled')).toEqual([{ action: 'formula', enabled: false }]);
+  });
+
+  it('reads natively dropped pictures through read_image_bytes', async () => {
+    const { ipc, calls } = fakeIpc(desktopInfo, {
+      read_image_bytes: (a) => (a.maxBytes === null ? new Uint8Array([0x89, 0x50]).buffer : [1, 2, 3]),
+    });
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    expect(Array.from(await adapter.readImageBytes('/r/a.png'))).toEqual([0x89, 0x50]);
+    expect(Array.from(await adapter.readImageBytes('/r/b.jpg', 2048))).toEqual([1, 2, 3]);
+    expect(calls.filter((c) => c.command === 'read_image_bytes').map((c) => c.args)).toEqual([
+      { path: '/r/a.png', maxBytes: null },
+      { path: '/r/b.jpg', maxBytes: 2048 },
+    ]);
+    // Browsers have no file paths.
+    await expect(createWebAdapter({ storage: null }).readImageBytes('/r/a.png')).rejects.toMatchObject({ name: 'PlatformUnsupportedError' });
+  });
+
+  it('tolerates a JSON byte array from read_reference_bytes and reads path-less refs from the browser cache', async () => {
+    const cache = new MemoryReferenceCache();
+    await cache.put({ sha256: 'cached', name: 'n.md', kind: 'markdown', size: 2, bytes: new Uint8Array([1, 2]), storedAt: 0 });
+    const { ipc, calls } = fakeIpc(desktopInfo, { read_reference_bytes: () => [5, 6, 7] });
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null, referenceCache: cache }) });
+    expect(Array.from(await adapter.readReferenceBytes({ path: '/a.txt' }))).toEqual([5, 6, 7]);
+    expect(Array.from(await adapter.readReferenceBytes({ path: '', sha256: 'cached' }))).toEqual([1, 2]);
+    expect(calls.filter((c) => c.command === 'read_reference_bytes')).toHaveLength(1);
+  });
+
+  it('mobile shells pick and create files through the browser path', async () => {
+    const { ipc, calls } = fakeIpc(mobileInfo);
+    const picked = new File(['# hi'], 'm.md');
+    const downloads: string[] = [];
+    const fallback = createWebAdapter({
+      storage: null,
+      env: { userAgent: 'Windows NT 10.0', maxTouchPoints: 0 },
+      download: (_b, n) => downloads.push(n),
+      referenceCache: new MemoryReferenceCache(),
+      referencePickers: { pickFiles: async () => [picked], pickFolder: async () => null },
+    });
+    const adapter = createTauriAdapter({ ipc, fallback });
+    const result = await adapter.pickReferenceFiles();
+    expect(result.files.map((f) => [f.name, f.kind, f.path])).toEqual([['m.md', 'markdown', '']]);
+    expect(await adapter.pickReferenceFolder()).toBeNull();
+    await adapter.createBoardFile({ suggestedName: 'paper.pdf', content: '{}' });
+    expect(downloads).toEqual(['paper.sumink']);
+    expect(calls.map((c) => c.command)).toEqual(['platform_info']);
+  });
+
+  it('maps native drag-and-drop events to CSS pixels and unsubscribes', async () => {
+    const { ipc, emit, listeners } = fakeIpc();
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }), devicePixelRatio: () => 2 });
+    const events: NativeDropEvent[] = [];
+    const off = adapter.subscribeNativeDrop((e) => events.push(e));
+    await flush();
+    emit(NATIVE_DRAG_EVENTS.enter, { paths: ['/a.pdf', 3], position: { x: 200, y: 100 } });
+    emit(NATIVE_DRAG_EVENTS.over, { position: { x: 'bad', y: 50 } });
+    emit(NATIVE_DRAG_EVENTS.drop, { paths: ['/a.pdf', '/folder'], position: { x: 20, y: 40 } });
+    emit(NATIVE_DRAG_EVENTS.leave, null);
+    expect(events).toEqual([
+      { type: 'enter', paths: ['/a.pdf'], position: { x: 100, y: 50 } },
+      { type: 'over', position: { x: 0, y: 25 } },
+      { type: 'drop', paths: ['/a.pdf', '/folder'], position: { x: 10, y: 20 } },
+      { type: 'leave' },
+    ]);
+    off();
+    expect([...listeners.values()].every((set) => set.size === 0)).toBe(true);
+    emit(NATIVE_DRAG_EVENTS.drop, { paths: ['/late.pdf'], position: { x: 0, y: 0 } });
+    expect(events).toHaveLength(4);
+    // Browsers: a no-op subscription.
+    expect(typeof createWebAdapter({ storage: null }).subscribeNativeDrop(() => undefined)).toBe('function');
+  });
+
+  it('lists the reference menu actions', () => {
+    for (const action of ['new-in-folder', 'new-from-reference', 'toggle-reference-panel', 'ask-selection', 'ask-history'] as MenuAction[]) {
+      expect(MENU_ACTIONS).toContain(action);
+    }
+  });
+});
+
+describe('reference material: browser import', () => {
+  const file = (name: string, text: string, size?: number) => {
+    const f = new File([text], name);
+    if (size !== undefined) Object.defineProperty(f, 'size', { value: size });
+    return f;
+  };
+
+  it('classifies reference extensions', () => {
+    expect(['a.pdf', 'b.MD', 'c.markdown', 'd.txt', 'e.tex', 'f.docx', 'noext'].map(referenceKindOfName)).toEqual(['pdf', 'markdown', 'markdown', 'text', 'text', null, null]);
+  });
+
+  it('hashes, caches and limits picked files (depth, size, count, duplicates, hidden folders)', async () => {
+    const cache = new MemoryReferenceCache();
+    const candidates = [
+      { file: file('a.md', 'A'), relativePath: 'a.md' },
+      { file: file('dup.md', 'A'), relativePath: 'z/dup.md' },
+      { file: file('deep.md', 'D'), relativePath: '1/2/3/4/deep.md' },
+      { file: file('big.pdf', 'x', REFERENCE_LIMITS.maxFileBytes + 1), relativePath: 'big.pdf' },
+      { file: file('secret.md', 'S'), relativePath: '.git/secret.md' },
+      { file: file('skip.docx', 'W'), relativePath: 'skip.docx' },
+      { file: file('ok.txt', 'T'), relativePath: '1/2/3/ok.txt' },
+    ];
+    const result = await importWebReferenceFiles(candidates, cache, { preSkipped: ['too/deep'], now: () => 42 });
+    expect(result.files.map((f) => [f.relativePath, f.kind, f.path, f.rootPath])).toEqual([
+      ['1/2/3/ok.txt', 'text', '', ''],
+      ['a.md', 'markdown', '', ''],
+    ]);
+    expect(result.skipped).toEqual(['too/deep', '1/2/3/4/deep.md', 'big.pdf']);
+    expect(result.skippedCount).toBe(3);
+    expect(result.truncated).toBe(false);
+    const sha = await sha256Hex(new TextEncoder().encode('A'));
+    expect(result.files[1].sha256).toBe(sha);
+    expect((await cache.get(sha))?.storedAt).toBe(42);
+    expect(cache.entries.size).toBe(2);
+  });
+
+  it(`stops at ${REFERENCE_LIMITS.maxFiles} files and reports truncation`, async () => {
+    const many = Array.from({ length: REFERENCE_LIMITS.maxFiles + 2 }, (_, i) => ({ file: file(`f${String(i).padStart(2, '0')}.md`, `n${i}`) }));
+    const result = await importWebReferenceFiles(many, new MemoryReferenceCache());
+    expect(result.files).toHaveLength(REFERENCE_LIMITS.maxFiles);
+    expect(result.truncated).toBe(true);
+    expect(result.skippedCount).toBe(2);
+  });
+
+  it('groups webkitdirectory files under their root and reads bytes back by SHA-256', async () => {
+    const a = file('a.md', '# A');
+    Object.defineProperty(a, 'webkitRelativePath', { value: '课程/笔记/a.md' });
+    expect(folderFromRelativePaths([a])).toEqual({ name: '课程', files: [{ file: a, relativePath: '笔记/a.md' }], skipped: [] });
+
+    const cache = new MemoryReferenceCache();
+    const adapter = createWebAdapter({
+      storage: null,
+      referenceCache: cache,
+      referencePickers: { pickFiles: async () => [], pickFolder: async () => ({ name: '课程', files: [{ file: a, relativePath: '笔记/a.md' }], skipped: [] }) },
+    });
+    const folder = await adapter.pickReferenceFolder();
+    expect(folder?.name).toBe('课程');
+    expect(folder?.path).toBe('');
+    const dto = folder!.scan!.files[0];
+    expect(new TextDecoder().decode(await adapter.readReferenceBytes({ sha256: dto.sha256 }))).toBe('# A');
+    await expect(adapter.readReferenceBytes({ sha256: 'unknown' })).rejects.toThrow('本机没有这份参考资料的副本');
+    await expect(adapter.readReferenceBytes({ sha256: dto.sha256 }, 1)).rejects.toThrow('超过大小上限');
+    expect((await adapter.pickReferenceFiles()).files).toEqual([]);
+    // Browsers have no paths: scanning / sandboxes are unsupported, path helpers answer null.
+    await expect(adapter.scanReferenceSources(['/x'])).rejects.toMatchObject({ name: 'PlatformUnsupportedError' });
+    await expect(adapter.prepareAcpSandbox('abc', [])).rejects.toMatchObject({ name: 'PlatformUnsupportedError' });
+    await adapter.cleanupAcpSandbox('abc');
+    expect(await adapter.computeRelativePath('/a/b.sumink', '/a/c.pdf')).toBeNull();
+    expect(await adapter.resolveReferencePath('/a/b.sumink', 'c.pdf', '/a/c.pdf')).toBeNull();
   });
 });

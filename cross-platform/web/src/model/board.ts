@@ -1,8 +1,12 @@
-/** Board snapshot helpers. The undoable document is `Board` (`BoardState` minus `autoCheck`). */
-import type { BoardImageRecord, BoardState, InkEngineApi, Rect } from '../wasm/contract';
+/**
+ * Board snapshot helpers. The undoable document is `Board`: `BoardState` minus the out-of-band
+ * metadata (`autoCheck`, `asks`, `notes`, `context`), which lives beside it in `AppStore` and is
+ * never undone by ⌘Z.
+ */
+import type { AskRecord, BoardImageRecord, BoardState, InkEngineApi, PinnedNoteRecord, Rect } from '../wasm/contract';
 import { unionRect } from './rect';
 
-export type Board = Omit<BoardState, 'autoCheck'>;
+export type Board = Omit<BoardState, 'autoCheck' | 'asks' | 'notes' | 'context'>;
 
 export function emptyBoard(): Board {
   return { strokes: [], images: [], labels: [], groups: [] };
@@ -10,6 +14,73 @@ export function emptyBoard(): Board {
 
 export function isBoardEmpty(board: Board): boolean {
   return board.strokes.length === 0 && board.images.length === 0;
+}
+
+/**
+ * Something to export (PDF / PNG): ink, pictures or pinned notes — a board holding only notes
+ * exports too. `notes` defaults to `board.notes` when the board carries them.
+ */
+export function hasExportableContent(
+  board: Pick<BoardState, 'strokes' | 'images'> & { notes?: readonly PinnedNoteRecord[] },
+  notes: readonly PinnedNoteRecord[] | undefined = board.notes,
+): boolean {
+  return board.strokes.length > 0 || board.images.length > 0 || (notes?.length ?? 0) > 0;
+}
+
+// MARK: - Rect tuples (`.sumink` `[x, y, width, height]`)
+
+export function rectFromTuple(tuple: readonly [number, number, number, number]): Rect {
+  return { x: tuple[0], y: tuple[1], width: tuple[2], height: tuple[3] };
+}
+
+export function rectToTuple(rect: Rect): [number, number, number, number] {
+  return [rect.x, rect.y, rect.width, rect.height];
+}
+
+// MARK: - Ask geometry
+
+/**
+ * Where an ask's lavender frame goes, derived from the current board (never stored per frame):
+ * - `fresh`: every original stroke / picture is present — the live union of their bounds (follows
+ *   moves and inserted / removed space);
+ * - `stale`: some are gone but not all — frozen at `lastCompleteBounds` (never shrinks to the
+ *   surviving half); undoing the erase brings every id back, and the ask is `fresh` again;
+ * - `orphaned`: none is left — hidden on the canvas, kept in 问答记录.
+ */
+export type AskGeometry =
+  | { state: 'fresh'; bounds: Rect }
+  | { state: 'stale'; bounds: Rect }
+  | { state: 'orphaned'; bounds: null };
+
+const itemIndexes = new WeakMap<Board, Map<string, Rect>>();
+
+/** Bounds of every stroke and picture by id (cached per board snapshot). */
+export function itemBoundsIndex(board: Board): Map<string, Rect> {
+  let index = itemIndexes.get(board);
+  if (!index) {
+    index = new Map();
+    for (const s of board.strokes) index.set(s.id, s.bounds);
+    for (const im of board.images) index.set(im.id, im.frame);
+    itemIndexes.set(board, index);
+  }
+  return index;
+}
+
+export function deriveAskGeometry(board: Board, ask: Pick<AskRecord, 'strokeIds' | 'imageIds' | 'lastCompleteBounds'>): AskGeometry {
+  const index = itemBoundsIndex(board);
+  let live: Rect | null = null;
+  let present = 0;
+  let total = 0;
+  for (const id of [...ask.strokeIds, ...ask.imageIds]) {
+    total += 1;
+    const rect = index.get(id);
+    if (!rect) continue;
+    present += 1;
+    live = unionRect(live, rect);
+  }
+  if (present === 0 || !live) return { state: 'orphaned', bounds: null };
+  if (present < total) return { state: 'stale', bounds: rectFromTuple(ask.lastCompleteBounds) };
+  return { state: 'fresh', bounds: live };
 }
 
 /** Union of all ink and pictures, or null. */

@@ -1,3 +1,5 @@
+import { DOCUMENTS_STORE, openSuminkDb } from '../platform/idb';
+
 /**
  * IndexedDB autosave: the current board is kept as `.sumink` JSON (the same bytes a file save
  * writes, `autoCheck` included), so a refresh or a crashed tab restores it exactly.
@@ -14,9 +16,7 @@ export interface StoredDocument {
   path?: string;
 }
 
-const DB_NAME = 'sumink';
-const DB_VERSION = 1;
-const STORE = 'documents';
+const STORE = DOCUMENTS_STORE;
 const CURRENT_KEY = 'current';
 
 export interface DocumentStorage {
@@ -33,24 +33,9 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
 }
 
 class IndexedDbStorage implements DocumentStorage {
-  private db: Promise<IDBDatabase> | null = null;
-
+  /** The shared `sumink` database (`platform/idb.ts` owns the version and every store). */
   private open(): Promise<IDBDatabase> {
-    if (!this.db) {
-      this.db = new Promise((resolve, reject) => {
-        const req = indexedDB.open(DB_NAME, DB_VERSION);
-        req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-        req.onblocked = () => reject(new Error('IndexedDB blocked'));
-      });
-      this.db.catch(() => {
-        this.db = null;
-      });
-    }
-    return this.db;
+    return openSuminkDb();
   }
 
   async load(): Promise<StoredDocument | null> {

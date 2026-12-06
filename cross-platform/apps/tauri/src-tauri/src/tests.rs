@@ -245,6 +245,7 @@ async fn acp_pool_against_mock_agent_and_clean_shutdown() {
             model: "alpha".into(),
             thought_level: "high".into(),
             parts: vec![sumink_acp::PromptPart::Text { text: "hi".into() }],
+            sandbox_dir: None,
         })
         .await
         .unwrap();
@@ -485,4 +486,525 @@ fn ipc_bridge_and_acp_commands() {
         invoke(&window, "acp_prune", json!({ "active": [target] })).unwrap();
     }
     invoke(&window, "acp_shutdown", json!({})).unwrap();
+}
+
+// MARK: - Reference material (参考资料)
+
+mod reference_tests {
+    use super::*;
+    use crate::references::{self, SandboxEntry};
+    use std::fs;
+
+    fn write(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn suggest_board_name_falls_back_with_counters() {
+        let dir = scratch("names");
+        assert_eq!(references::suggest_board_name(&dir, "paper", None), "paper.sumink");
+        assert_eq!(
+            references::suggest_board_name(&dir, "paper.pdf", Some("pdf")),
+            "paper.sumink"
+        );
+        assert_eq!(
+            references::suggest_board_name(&dir, "Paper.PDF", Some(".pdf")),
+            "Paper.sumink"
+        );
+        write(&dir.join("paper.sumink"), b"{}");
+        assert_eq!(
+            references::suggest_board_name(&dir, "paper", None),
+            "paper (2).sumink"
+        );
+        write(&dir.join("paper (2).sumink"), b"{}");
+        write(&dir.join("paper (3).sumink"), b"{}");
+        assert_eq!(
+            references::suggest_board_name(&dir, "paper", Some("pdf")),
+            "paper (4).sumink"
+        );
+        // Chinese names, unsafe characters and blank stems.
+        assert_eq!(
+            references::suggest_board_name(&dir, "线性代数 讲义", None),
+            "线性代数 讲义.sumink"
+        );
+        assert_eq!(references::suggest_board_name(&dir, "a/b:c", None), "a_b_c.sumink");
+        assert_eq!(references::suggest_board_name(&dir, "  ", None), "未命名.sumink");
+        assert_eq!(references::board_file_name("x?y"), "x_y.sumink");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reference_kinds_and_hashes() {
+        assert_eq!(references::reference_kind(Path::new("a.PDF")), Some("pdf"));
+        assert_eq!(references::reference_kind(Path::new("a.md")), Some("markdown"));
+        assert_eq!(references::reference_kind(Path::new("a.markdown")), Some("markdown"));
+        assert_eq!(references::reference_kind(Path::new("a.txt")), Some("text"));
+        assert_eq!(references::reference_kind(Path::new("a.tex")), Some("text"));
+        assert_eq!(references::reference_kind(Path::new("a.docx")), None);
+        assert_eq!(references::reference_kind(Path::new("id_rsa")), None);
+        assert_eq!(
+            references::sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dir = scratch("hash");
+        write(&dir.join("a.txt"), b"abc");
+        let dto = references::describe_reference_file(&dir.join("a.txt")).unwrap();
+        assert_eq!(dto.sha256, references::sha256_bytes(b"abc"));
+        assert_eq!((dto.kind.as_str(), dto.size, dto.name.as_str()), ("text", 3, "a.txt"));
+        assert!(references::describe_reference_file(&dir.join("missing.pdf")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_respects_depth_cap_hidden_and_extensions() {
+        let dir = scratch("scan");
+        let root = dir.join("课程");
+        write(&root.join("a.pdf"), b"%PDF");
+        write(&root.join("b.md"), b"# B");
+        write(&root.join("notes.docx"), b"x");
+        write(&root.join(".hidden.md"), b"x");
+        write(&root.join(".git/c.md"), b"x");
+        write(&root.join("node_modules/d.md"), b"x");
+        write(&root.join("l1/l2/l3/deep.txt"), b"ok");
+        write(&root.join("l1/l2/l3/l4/too-deep.txt"), b"no");
+        let single = dir.join("单独.tex");
+        write(&single, b"\\frac");
+
+        let scan = references::scan_reference_sources(&[root.clone(), single.clone(), dir.join("missing")]);
+        let rels: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| f.relative_path.clone().unwrap_or_else(|| f.name.clone()))
+            .collect();
+        assert_eq!(rels, ["a.pdf", "b.md", "l1/l2/l3/deep.txt", "单独.tex"]);
+        assert!(!scan.truncated);
+        // The too-deep folder and the missing root are reported.
+        assert_eq!(scan.skipped_count, 2, "{:?}", scan.skipped);
+        assert!(scan.skipped.iter().any(|s| s.ends_with("l4")));
+        let a = &scan.files[0];
+        assert_eq!(a.kind, "pdf");
+        assert_eq!(a.root_path.as_deref(), Some(root.to_string_lossy().as_ref()));
+        assert_eq!(scan.files[3].root_path, None);
+
+        // The same file reached twice is listed once.
+        let twice = references::scan_reference_sources(&[root.join("a.pdf"), root.clone()]);
+        assert_eq!(twice.files.len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_caps_file_count_and_size() {
+        let dir = scratch("cap");
+        for i in 0..45 {
+            write(&dir.join(format!("f{i:02}.txt")), b"x");
+        }
+        let scan = references::scan_reference_sources(&[dir.clone()]);
+        assert_eq!(scan.files.len(), references::MAX_SCAN_FILES);
+        assert!(scan.truncated);
+        assert!(scan.skipped_count >= 1);
+        assert_eq!(scan.files[0].name, "f00.txt");
+
+        // > 50 MB is skipped (sparse file: no real disk use).
+        let big_dir = scratch("big");
+        let big = big_dir.join("huge.pdf");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(references::MAX_REFERENCE_BYTES + 1).unwrap();
+        write(&big_dir.join("ok.pdf"), b"%PDF");
+        let scan = references::scan_reference_sources(&[big_dir.clone()]);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.skipped_count, 1);
+        assert!(references::read_reference_bytes(&big, None).is_err());
+        assert_eq!(references::read_reference_bytes(&big_dir.join("ok.pdf"), None).unwrap(), b"%PDF");
+        assert!(references::read_reference_bytes(&big_dir.join("ok.pdf"), Some(2)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(big_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_and_reads_never_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("links");
+        let outside = scratch("links-outside");
+        write(&outside.join("secret.md"), b"secret");
+        write(&outside.join("deep/inner.md"), b"inner");
+        let root = dir.join("root");
+        write(&root.join("real.md"), b"real");
+        symlink(outside.join("secret.md"), root.join("link.md")).unwrap();
+        symlink(outside.join("deep"), root.join("linked-dir")).unwrap();
+        symlink(&root, dir.join("root-link")).unwrap();
+
+        let scan = references::scan_reference_sources(&[root.clone(), dir.join("root-link")]);
+        let names: Vec<_> = scan.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["real.md"]);
+        assert_eq!(scan.skipped_count, 3, "{:?}", scan.skipped);
+        assert!(references::read_reference_bytes(&root.join("link.md"), None)
+            .unwrap_err()
+            .contains("符号链接"));
+        // Not a reference type → refused even when it exists.
+        write(&dir.join("id_rsa"), b"key");
+        assert!(references::read_reference_bytes(&dir.join("id_rsa"), None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn read_image_bytes_checks_type_and_size() {
+        let dir = scratch("images");
+        write(&dir.join("a.png"), b"\x89PNG");
+        write(&dir.join("Photo.JPEG"), b"\xff\xd8");
+        write(&dir.join("notes.txt"), b"text");
+        write(&dir.join("noext"), b"x");
+        assert_eq!(references::read_image_bytes(&dir.join("a.png"), None).unwrap(), b"\x89PNG");
+        assert_eq!(references::read_image_bytes(&dir.join("Photo.JPEG"), None).unwrap(), b"\xff\xd8");
+        for ext in ["gif", "webp", "heic", "heif", "bmp", "avif", "tif", "TIFF", "jpg"] {
+            assert!(references::is_image_path(Path::new(&format!("x.{ext}"))), "{ext}");
+        }
+        // Not a picture → refused even when it exists.
+        assert!(references::read_image_bytes(&dir.join("notes.txt"), None)
+            .unwrap_err()
+            .contains("不是支持的图片类型"));
+        assert!(references::read_image_bytes(&dir.join("noext"), None).is_err());
+        assert!(references::read_image_bytes(&dir.join("missing.png"), None).is_err());
+        // A folder named like a picture is not a regular file.
+        fs::create_dir_all(dir.join("folder.png")).unwrap();
+        assert!(references::read_image_bytes(&dir.join("folder.png"), None).is_err());
+        // Caller limit, and the 25 MB hard cap even when the caller asks for more (sparse file).
+        assert!(references::read_image_bytes(&dir.join("a.png"), Some(2)).is_err());
+        let big = dir.join("huge.png");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(references::MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        assert!(references::read_image_bytes(&big, None).unwrap_err().contains("25 MB"));
+        assert!(references::read_image_bytes(&big, Some(u64::MAX)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_image_bytes_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("image-links");
+        write(&dir.join("real.png"), b"png");
+        symlink(dir.join("real.png"), dir.join("link.png")).unwrap();
+        assert_eq!(references::read_image_bytes(&dir.join("real.png"), None).unwrap(), b"png");
+        assert!(references::read_image_bytes(&dir.join("link.png"), None)
+            .unwrap_err()
+            .contains("符号链接"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_paths_round_trip() {
+        let (board, target) = if cfg!(windows) {
+            (r"C:\notes\course\week1.sumink", r"C:\notes\papers\a.pdf")
+        } else {
+            ("/notes/course/week1.sumink", "/notes/papers/a.pdf")
+        };
+        assert_eq!(
+            references::compute_relative_path(Path::new(board), Path::new(target)).as_deref(),
+            Some("../papers/a.pdf")
+        );
+        let same = if cfg!(windows) { r"C:\notes\course\refs\b.md" } else { "/notes/course/refs/b.md" };
+        assert_eq!(
+            references::compute_relative_path(Path::new(board), Path::new(same)).as_deref(),
+            Some("refs/b.md")
+        );
+        assert_eq!(references::compute_relative_path(Path::new("rel.sumink"), Path::new(target)), None);
+        #[cfg(windows)]
+        assert_eq!(
+            references::compute_relative_path(Path::new(board), Path::new(r"D:\x.pdf")),
+            None
+        );
+
+        let dir = scratch("resolve");
+        let board = dir.join("course").join("week1.sumink");
+        write(&board, b"{}");
+        write(&dir.join("papers").join("a.pdf"), b"%PDF");
+        let abs = dir.join("papers").join("a.pdf");
+        let rel = references::compute_relative_path(&board, &abs).unwrap();
+        assert_eq!(rel, "../papers/a.pdf");
+        assert_eq!(
+            references::resolve_reference_path(Some(&board), Some(&rel), None).map(PathBuf::from),
+            Some(abs.clone())
+        );
+        // Relative path stale → absolute fallback; both missing → None.
+        assert_eq!(
+            references::resolve_reference_path(Some(&board), Some("gone.pdf"), Some(&abs.to_string_lossy()))
+                .map(PathBuf::from),
+            Some(abs.clone())
+        );
+        assert_eq!(
+            references::resolve_reference_path(Some(&board), Some("gone.pdf"), Some("/definitely/missing.pdf")),
+            None
+        );
+        assert_eq!(references::resolve_reference_path(None, None, Some("relative.pdf")), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sandbox_paths_are_sanitized_and_traversal_rejected() {
+        assert_eq!(references::sanitize_doc_hash("abc-DEF_123").as_deref(), Some("abc-DEF_123"));
+        assert_eq!(references::sanitize_doc_hash("../../etc").as_deref(), Some("etc"));
+        assert_eq!(references::sanitize_doc_hash("../.."), None);
+        assert_eq!(references::sanitize_doc_hash(""), None);
+        assert_eq!(references::sanitize_doc_hash(&"a".repeat(100)).unwrap().len(), 64);
+
+        assert!(references::safe_relative_path("refs/a.pdf").is_some());
+        assert!(references::safe_relative_path("a\\b.md").is_some());
+        for bad in [
+            "../a.pdf", "a/../../b.pdf", "/abs/a.pdf", "./a.pdf", ".hidden/a.pdf", "C:/a.pdf",
+            "", "a//b.pdf", "a.exe", "manifest.json",
+        ] {
+            assert!(references::safe_relative_path(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sandbox_build_copy_manifest_budget_and_cleanup() {
+        let base = scratch("sandbox-root");
+        let src = scratch("sandbox-src");
+        write(&src.join("a.pdf"), b"%PDF-a");
+        write(&src.join("b.md"), b"# b");
+        let entry = |id: &str, source: PathBuf, rel: &str| SandboxEntry {
+            ref_id: id.into(),
+            source_path: source.to_string_lossy().into_owned(),
+            relative_path: rel.into(),
+        };
+        let entries = vec![
+            entry("ref_1", src.join("a.pdf"), "a.pdf"),
+            entry("ref_2", src.join("b.md"), "notes/b.md"),
+            entry("ref_3", src.join("b.md"), "../escape.md"),
+            entry("ref_4", src.join("missing.pdf"), "missing.pdf"),
+            entry("ref_5", src.join("b.md"), "a.pdf"),
+            entry("ref_6", PathBuf::from("relative.md"), "rel.md"),
+        ];
+        let dto = references::prepare_acp_sandbox_in(&base, "doc/../hash", &entries).unwrap();
+        let sandbox = PathBuf::from(&dto.sandbox_dir);
+        assert!(sandbox.ends_with(Path::new("dochash").join("ref")), "{}", dto.sandbox_dir);
+        assert!(sandbox.starts_with(fs::canonicalize(&base).unwrap()));
+        assert_eq!(dto.files.len(), 2);
+        assert_eq!(dto.total_bytes, 6 + 3);
+        assert_eq!(dto.skipped.len(), 4, "{:?}", dto.skipped);
+        assert_eq!(fs::read(sandbox.join("notes/b.md")).unwrap(), b"# b");
+        assert!(!base.join("escape.md").exists() && !base.join("dochash").join("escape.md").exists());
+        let manifest: Value = serde_json::from_slice(&fs::read(sandbox.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["docHash"], "dochash");
+        assert_eq!(manifest["files"][1]["refId"], "ref_2");
+        assert_eq!(manifest["files"][1]["relativePath"], "notes/b.md");
+        assert_eq!(manifest["files"][0]["sha256"], references::sha256_bytes(b"%PDF-a"));
+        // Copies are read-only.
+        assert!(fs::metadata(sandbox.join("a.pdf")).unwrap().permissions().readonly());
+
+        // Rebuilding swaps the whole folder atomically (old files gone, no staging left).
+        let dto2 = references::prepare_acp_sandbox_in(&base, "dochash", &entries[1..2]).unwrap();
+        assert_eq!(dto2.files.len(), 1);
+        assert!(!sandbox.join("a.pdf").exists());
+        let leftovers: Vec<_> = fs::read_dir(base.join("dochash"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, ["ref"]);
+
+        // Total budget: sparse 50 MB files, the fourth no longer fits in 150 MB.
+        let big = scratch("sandbox-big");
+        let mut budget = Vec::new();
+        for i in 0..4 {
+            let p = big.join(format!("p{i}.pdf"));
+            fs::File::create(&p).unwrap().set_len(references::MAX_REFERENCE_BYTES).unwrap();
+            budget.push(entry(&format!("ref_{i}"), p, &format!("p{i}.pdf")));
+        }
+        let dto3 = references::prepare_acp_sandbox_in(&base, "budget", &budget).unwrap();
+        assert_eq!(dto3.files.len(), 3);
+        assert_eq!(dto3.total_bytes, 3 * references::MAX_REFERENCE_BYTES);
+        assert_eq!(dto3.skipped, ["p3.pdf (ref_3)"]);
+        assert!(dto3.total_bytes <= references::MAX_SANDBOX_BYTES);
+
+        assert!(references::prepare_acp_sandbox_in(&base, "..", &entries).is_err());
+        references::cleanup_acp_sandbox_in(&base, "dochash").unwrap();
+        assert!(!base.join("dochash").exists());
+        references::cleanup_acp_sandbox_in(&base, "dochash").unwrap();
+        references::cleanup_all_sandboxes_in(&base);
+        assert!(!base.exists());
+        fs::remove_dir_all(src).unwrap();
+        fs::remove_dir_all(big).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_refuses_symlinked_sources() {
+        use std::os::unix::fs::symlink;
+        let base = scratch("sandbox-links");
+        let src = scratch("sandbox-links-src");
+        write(&src.join("real.md"), b"x");
+        symlink(src.join("real.md"), src.join("link.md")).unwrap();
+        let dto = references::prepare_acp_sandbox_in(
+            &base,
+            "links",
+            &[SandboxEntry {
+                ref_id: "ref_1".into(),
+                source_path: src.join("link.md").to_string_lossy().into_owned(),
+                relative_path: "link.md".into(),
+            }],
+        )
+        .unwrap();
+        assert!(dto.files.is_empty());
+        assert_eq!(dto.skipped.len(), 1);
+        references::cleanup_all_sandboxes_in(&base);
+        fs::remove_dir_all(src).unwrap();
+    }
+
+    // MARK: IPC (exact adapter command + argument names)
+
+    #[test]
+    fn ipc_reference_commands() {
+        let (_app, window) = mock_app();
+        let dir = scratch("ipc-refs");
+        write(&dir.join("课程/a.pdf"), b"%PDF-1.4");
+        write(&dir.join("课程/b.md"), b"# B");
+        let scan = invoke(
+            &window,
+            "scan_reference_sources",
+            json!({ "roots": [dir.join("课程")] }),
+        )
+        .unwrap();
+        assert_eq!(scan["files"].as_array().unwrap().len(), 2);
+        assert_eq!(scan["files"][0]["kind"], "pdf");
+        assert_eq!(scan["files"][0]["relativePath"], "a.pdf");
+        assert_eq!(scan["files"][0]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(scan["truncated"], false);
+        assert_eq!(scan["skippedCount"], 0);
+
+        // Raw bytes come back as a binary response.
+        let raw = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: "read_reference_bytes".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost/"
+                } else {
+                    "tauri://localhost/"
+                }
+                .parse()
+                .unwrap(),
+                body: InvokeBody::Json(json!({ "path": dir.join("课程/a.pdf"), "maxBytes": null })),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap();
+        match raw {
+            tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, b"%PDF-1.4"),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert!(invoke(
+            &window,
+            "read_reference_bytes",
+            json!({ "path": dir.join("课程/a.pdf"), "maxBytes": 3 })
+        )
+        .is_err());
+
+        // Dropped pictures: binary bytes back; other types refused.
+        write(&dir.join("pic.PNG"), b"\x89PNG");
+        let raw = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: "read_image_bytes".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(any(windows, target_os = "android")) {
+                    "http://tauri.localhost/"
+                } else {
+                    "tauri://localhost/"
+                }
+                .parse()
+                .unwrap(),
+                body: InvokeBody::Json(json!({ "path": dir.join("pic.PNG"), "maxBytes": null })),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .unwrap();
+        match raw {
+            tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, b"\x89PNG"),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert!(invoke(
+            &window,
+            "read_image_bytes",
+            json!({ "path": dir.join("课程/a.pdf"), "maxBytes": null })
+        )
+        .is_err());
+
+        let name = invoke(
+            &window,
+            "suggest_board_name",
+            json!({ "dir": dir.join("课程"), "refStem": "a.pdf", "refExt": "pdf" }),
+        )
+        .unwrap();
+        assert_eq!(name, "a.sumink");
+
+        let board = dir.join("notes").join("a.sumink");
+        let rel = invoke(
+            &window,
+            "compute_relative_path",
+            json!({ "boardPath": board, "targetPath": dir.join("课程/a.pdf") }),
+        )
+        .unwrap();
+        assert_eq!(rel, "../课程/a.pdf");
+        write(&board, b"{}");
+        let resolved = invoke(
+            &window,
+            "resolve_reference_path",
+            json!({ "boardPath": board, "relPath": rel, "absPath": null }),
+        )
+        .unwrap();
+        assert_eq!(PathBuf::from(resolved.as_str().unwrap()), dir.join("课程/a.pdf"));
+
+        let doc = format!("ipc-{}", std::process::id());
+        let sandbox = invoke(
+            &window,
+            "prepare_acp_sandbox",
+            json!({ "docHash": doc, "entries": [{ "refId": "ref_1", "sourcePath": dir.join("课程/b.md"), "relativePath": "b.md" }] }),
+        )
+        .unwrap();
+        assert_eq!(sandbox["files"][0]["refId"], "ref_1");
+        let sandbox_dir = PathBuf::from(sandbox["sandboxDir"].as_str().unwrap());
+        assert!(sandbox_dir.join("manifest.json").is_file());
+        invoke(&window, "cleanup_acp_sandbox", json!({ "docHash": doc })).unwrap();
+        assert!(!sandbox_dir.exists());
+
+        invoke(
+            &window,
+            "menu_set_enabled",
+            json!({ "action": "formula", "enabled": false }),
+        )
+        .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn menu_actions_match_the_web_contract() {
+        let actions = crate::menu::MENU_ACTIONS;
+        for id in [
+            "new",
+            "new-in-folder",
+            "new-from-reference",
+            "toggle-reference-panel",
+            "formula",
+            "ask-selection",
+            "ask-history",
+        ] {
+            assert!(actions.contains(&id), "{id}");
+        }
+        let unique: std::collections::HashSet<_> = actions.iter().collect();
+        assert_eq!(unique.len(), actions.len());
+    }
 }

@@ -11,22 +11,22 @@
 ```mermaid
 flowchart TD
     subgraph UI["UI 与画布表现层 (共享 cross-platform/web)"]
-        WebUI["Web / PWA (桌面与平板浏览器 + 三层 Canvas 2D)"]
+        WebUI["Web / PWA (分屏参考面板 + 三层 Canvas 2D + DOM 提问/便签层)"]
         TauriDesktopUI["Tauri v2 桌面端 (macOS / Windows / Linux)"]
         MobileUI["iPadOS / Android (PWA 或 Tauri v2 Mobile)"]
     end
 
     subgraph PlatformLayer["前端平台抽象与传输层 (web/src/platform)"]
-        WebAdapter["Web 适配 (IndexedDB / File I/O / Web Share / fetch)"]
-        TauriAdapter["Tauri IPC 适配 (tauriAdapter.ts + 原生菜单/文件事件)"]
+        WebAdapter["Web 适配 (IndexedDB v3 / File I/O / Web Share / fetch)"]
+        TauriAdapter["Tauri IPC 适配 (tauriAdapter.ts + 原生菜单/文件/拖放事件)"]
         BridgeClient["Companion Bridge 客户端 (Bearer Token REST)"]
     end
 
     subgraph RustBridges["Rust 桥接与服务层"]
         WasmBridge["sumink-wasm (wasm-bindgen + Float64Array 命令流)"]
-        TauriNative["apps/tauri/src-tauri (原生 IPC / 系统钥匙串 / 文件关联 / 原生菜单)"]
+        TauriNative["apps/tauri/src-tauri (原生 IPC / 钥匙串 / 参考扫描与沙箱 / 文件与菜单)"]
         BridgeServer["sumink-bridge (127.0.0.1 / --lan REST 服务 + 恒定时间鉴权)"]
-        AcpEngine["sumink-acp (stdio JSON-RPC 进程池 + 只读沙箱)"]
+        AcpEngine["sumink-acp (stdio JSON-RPC 进程池 + 每会话只读沙箱白名单)"]
     end
 
     subgraph Core["纯 Rust 核心引擎 (sumink-core，零 UI / OS 依赖)"]
@@ -34,10 +34,10 @@ flowchart TD
         Geometry["StrokeGeometry (压力曲线 + CCW 轮廓命令流)"]
         Ops["InkOps (擦除切分 / 套索与矩形框选 / 平移 / 缩放 / 插入空间)"]
         Layout["InkLayout & PageAssembler (矢量分块 / AI 分组 / 贪心装页)"]
-        Store["BoardStore (.sumink/.inkboard v1/v2 无损编解码)"]
+        Store["BoardStore (.sumink/.inkboard v1/v2 + asks/notes/context 编解码)"]
         AutoCheckCore["auto_check (CheckUnit / WritingTracker / 固定页 / 解析与提示词)"]
         MathML["latex_mathml (零依赖 LaTeX -> 原生 MathML 转换)"]
-        PdfCore["pdf (纯 Rust 矢量 PDF 1.4 生成器)"]
+        PdfCore["pdf (纯 Rust 矢量 PDF 1.4 + 前景 overlayImages 便签层)"]
     end
 
     WebUI --> WebAdapter
@@ -64,7 +64,7 @@ flowchart TD
 
 - **画布坐标系**：全部模块统一使用 `f64` 画布单位，原点在左上角，**y 轴向下**（与 Swift `InkboardCore` 和 HTML Canvas 2D 完全一致）。
 - **图片存储解耦**：`sumink-core` 中的 `BoardImage` 仅保存 `{ id, frame, data }`（PNG/JPEG 原始字节或 JSON 中的 Base64），在交互编辑与排版阶段不解码像素；画布渲染由宿主平台解码缓存（`createImageBitmap` / `CGImage`），仅在纯 Rust `pdf.rs` 导出 PNG 贴图时按需用纯 Rust `png` 解码 RGB/Alpha，JPEG 字节则直接 `/DCTDecode` 零重压缩直通。
-- **撤销与状态隔离**：`Board` 为不可变值快照（`strokes`、`images`、`labels`、`groups`），图片字节通过引用共享避免复制；异步的 `autoCheck` 状态独立于 `Board` 之外，**绝不进入撤销栈**，避免 `⌘/Ctrl+Z` 误撤销自动检查结果或「忽视」标记。
+- **撤销与状态隔离**：`Board` 为不可变值快照（`strokes`、`images`、`labels`、`groups`），图片字节通过引用共享避免复制；异步与文档级元数据 `autoCheck`、`asks`（局部提问）、`notes`（画布便签）与 `context`（参考资料上下文）独立于 `Board` 之外，**绝不进入撤销栈**，避免 `⌘/Ctrl+Z` 误撤销自动检查结果、「忽略」标记或问答记录。
 
 ---
 
@@ -123,8 +123,11 @@ flowchart LR
 2. **实时墨迹层（Live Layer，`desynchronized: true`）**：
    - 专用于绘制当前正在书写的单笔实时墨迹（已定形段增量累加 + 未定形 `tail` + 可选 `getPredictedEvents` 预测点），最大化降低手写笔延迟。
 3. **交互覆盖层（Overlay Layer）**：
-   - 绘制选区强调色与包围盒、单图四角缩放手柄、橡皮擦实时圆环、自由套索/矩形选框、局部转换公式框选、拖动选区/缩放/插入空间预览线、「显示分块」与 `PageAssembler` 装页调试框，以及**自动检查画布标记**（红/黄实线框、合并后的灰色虚线修改框、右下角屏幕固定尺寸「详情」按钮、详情打开时的本块与关联块高亮，以及菜单跳转时的 2 秒强调色淡出闪烁）。
+   - 绘制选区强调色与包围盒、单图四角缩放手柄、橡皮擦实时圆环、自由套索/矩形选框、拖动选区/缩放/插入空间预览线、「显示分块」与 `PageAssembler` 装页调试框，以及**自动检查画布标记**（红/黄实线框、合并后的灰色虚线修改框、右下角屏幕固定尺寸「详情」按钮、详情打开时的本块与关联块高亮，以及菜单跳转时的 2 秒强调色淡出闪烁）。
    - 拖动选区、缩放图片或插入空间时仅在覆盖层做变换预览，抬笔后再一次性提交到 `Board` 并注册单次撤销。
+4. **画布上方轻量 DOM 叠加层与分屏工作区（`AskLayer` / `NotesLayer` / `ReferencePanel`）**：
+   - 局部提问的淡紫匀速流光框（`AskLayer`）、选区操作胶囊与钉在画布上的便签卡片（`NotesLayer`）以独立 DOM 层覆盖在三层 Canvas 之上，通过 CSS 视口变量（`viewportVars.ts`）跟随平移与缩放，平移期间不重绘 Canvas、不触发 React 重渲染；
+   - 主工作区支持可调宽分屏架构：左侧（可一键切换右侧，窗口 `< 820px` 自动退化为抽屉）挂载内置只读参考阅读面板（`ReferencePanel`，基于 `pdfjs-dist` 与 `markdown-it` + Rust/WASM MathML），画布主区最小保留 `360px` 书写空间，浮窗定位严格约束于画布工作区边界内。
 
 ---
 
@@ -158,22 +161,29 @@ flowchart TD
         PdfCore["pdf.rs (A4 分块装页 + 矢量路径 + JPEG/PNG 嵌入)"]
     end
 
-    subgraph WebAI["跨平台 AI 管线 (web/src/ai)"]
-        Settings["AI 设置 (4 模块独立路由 + 多服务连接 + Bridge 配置)"]
-        Offscreen["离屏白底渲染器 (单块 PNG / 带 L,G 红框页 / 带 Bn 红框页)"]
+    subgraph WebAI["跨平台 AI 与参考资料管线 (web/src/ai)"]
+        Settings["AI 设置 (5 模块独立路由 + 多服务连接 + Bridge 配置 + L2 开关)"]
+        Offscreen["离屏白底渲染器 (选区双图 / 单块 / L,G 与 Bn 红框页)"]
+        RefStore["ReferenceStore & pdfLoader (L0/L1/L2 + pdfjs-dist + toolHarness)"]
         Router["后端路由 (OpenAI HTTP / Tauri IPC / ACP / Companion Bridge)"]
+        AskSched["AskManager 并发调度 (最多 3 并发 / 同问串行 / 便签光栅化)"]
         Scheduler["AutoChecker 串行调度器 (开放页滚动 / 固定页转写 / 重建上下文 / 自动重查)"]
-        DetailsUI["AutoCheck 详情弹窗 (原生 MathML 渲染 + 高亮关联块 + 忽视)"]
+        DetailsUI["交互浮窗 (AskPopover / NotesLayer / LatexPreview / AutoCheck 详情 + 忽略)"]
     end
 
     Settings --> Router
     Offscreen --> Router
+    RefStore --> Router
     ACCore --> Scheduler
+    AskSched --> Offscreen
+    AskSched --> RefStore
+    AskSched --> Router
+    AskSched --> DetailsUI
     Scheduler --> Offscreen
     Scheduler --> Router
     Scheduler --> DetailsUI
     MathCore --> DetailsUI
-    PdfCore --> PdfOut["矢量 PDF 导出 (桌面原生落盘 / 移动端分享 / Web 下载)"]
+    PdfCore --> PdfOut["矢量 PDF 导出 (含前景便签层 + WebKit 双级兜底)"]
 ```
 
 ### 4.1 纯 Rust Stage 2 核心模块（`sumink-core`）
@@ -187,14 +197,15 @@ flowchart TD
    - `render_latex_html(text)` 将混合中文/英文与 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 的文本转义并转换为安全 HTML + 原生 `<math>`（MathML）元素。
    - `latex_to_mathml(latex, display)` 完整支持分数、根号、上下标、大型运算符、希腊字母、字体样式、定界符、矩阵与 `cases`/`aligned` 环境。
 3. **`pdf.rs`**（纯 Rust 矢量 PDF 1.4 生成器，零 OS 依赖，WASM 与 Tauri 原生共享）：
-   - 复用 `InkLayout` + `PageAssembler` 的 `pdf_layout(board, options)`（A4 纵向默认 `595.28 × 841.89 pt`、`margin = 36`、`minWidth = 720`、`padding = 8`），所有常规页共享比例且左对齐，超大单块独立成页自适应缩放。
-   - 每页先在 y 轴向下变换中正立绘制该页贴图（JPEG 原始字节直通 `/DCTDecode` 零重压缩；PNG 用纯 Rust `png` + `flate2` 输出 `/FlateDecode` RGB 与可选 `/SMask` Alpha），再按连续同色合批将 `StrokeGeometry` 逆时针命令流写成原生矢量路径 `m`/`l`/`c`/`h`/`f`（非零填充），并在 `alpha < 255` 时输出 `/ExtGState`。
+   - 复用 `InkLayout` + `PageAssembler` 的 `pdf_layout_with_options(board, options)`（A4 纵向默认 `595.28 × 841.89 pt`、`margin = 36`、`minWidth = 720`、`padding = 8`，可选 `overlay_images` 前景便签层），所有常规页共享比例且左对齐，超大单块独立成页自适应缩放。
+   - 每页先在 y 轴向下变换中正立绘制该页底层贴图（JPEG 原始字节直通 `/DCTDecode` 零重压缩；PNG 用纯 Rust `png` + `flate2` 输出 `/FlateDecode` RGB 与可选 `/SMask` Alpha），再按连续同色合批将 `StrokeGeometry` 逆时针命令流写成原生矢量路径 `m`/`l`/`c`/`h`/`f`（非零填充，在 `alpha < 255` 时输出 `/ExtGState`），最后先 `Q` 恢复原始不透明度再绘制 `overlay_images` 前景便签层（由前端 `noteRasterizer.ts` 按 SVG `<foreignObject>` 主路径 + Canvas 2D 双级兜底临时光栅化）。
 
-### 4.2 离屏 AI 渲染、多后端路由与 `AutoChecker` 调度器
+### 4.2 离屏 AI 渲染、多后端路由、局部提问与参考资料管线
 
-- **离屏纯白底渲染**：局部转换、全局转换、分块识别与自动检查均在离屏 Canvas 上按纯白底（绝不含屏幕点格）渲染切片 PNG，且仅渲染当前页或当前块所含的 `ids` 子集（分块识别叠画 `L1/L2…` 与 `G1/G2…` 红框；自动检查叠画 `Bn` 红框；像素上限遵循「单图最长边」`800–4000 px`，默认 `2000 px`）。
-- **四模块独立混合路由**：四个模块（`formula`、`document`、`segmentation`、`check`）可同时混用任意多个 OpenAI 兼容 API 与本地 ACP Agent（经 Tauri 原生 IPC 或 Companion Bridge）；所有后端共用统一的单次发送与多轮对话抽象（`PromptPart[]` = `{ type: "text" } | { type: "png", dataBase64 }`）。
-- **`AutoChecker` 串行队列调度**：同一时刻只发一个请求，支持开放页翻页转写固定、对话丢失自动重建、多路径重查（`checkLatest` / `recheckModified` / `checkUnchecked` / `recheckAll` / `layoutDidChange`）、可选 `autoRecheck`、原生 MathML 详情弹窗与「忽视」。
+- **离屏纯白底渲染**：选区转 LaTeX、局部提问（精准真彩选区图 + 淡紫虚线框周边语境双图）、全局转换、分块识别与自动检查均在离屏 Canvas 上按纯白底（绝不含屏幕点格）渲染切片 PNG。
+- **五模块独立混合路由**：五个模块（`ask`、`formula`、`document`、`segmentation`、`check`）可同时混用任意多个 OpenAI 兼容 API 与本地 ACP Agent（经 Tauri 原生 IPC 或 Companion Bridge）；所有后端共用统一的单次发送与多轮对话抽象（`PromptPart[]` = `{ type: "text" } | { type: "png", dataBase64 }`）。
+- **`AskManager` 与 `ReferenceStore` / `toolHarness`**：`AskManager` 与单任务 `job` 解耦，支持最多 3 个局部提问并发、同一提问内追问严格串行及 `documentEpoch` 隔离；`ReferenceStore` 实现 L0（确定性目录地图）、L1（活跃视图/关键词聚焦证据）与 L2（OpenAI 5 只读工具循环 / 桌面 ACP 沙箱）渐进暴露，并维护本机零信任授权注册表（`sumink.references.authorized`）与 IndexedDB `sumink` v3（`documents` / `references` / `pdfRenders`）缓存。
+- **`AutoChecker` 串行队列调度**：同一时刻只发一个请求，支持开放页翻页转写固定、对话丢失自动重建、多路径重查（`checkLatest` / `recheckModified` / `checkUnchecked` / `recheckAll` / `layoutDidChange`）、可选 `autoRecheck`、原生 MathML 详情弹窗（「忽略」与「对此块提问」联动）及参考资料防误报对照。
 
 ---
 
@@ -239,7 +250,7 @@ flowchart LR
 
 - **协议与生命周期**：基于 `stdin`/`stdout` 逐行 JSON-RPC 2.0，完整实现 `initialize`、`authenticate`（遇到 `-32000` 自动尝试首个认证方式并重试）、`session/new`、`session/set_config_option`（兼容 `model` 与多厂商思考档位字段 `thought_level` / `reasoning_effort` / `effort` / `thinking_level`）、`session/prompt` 与多轮会话管理。
 - **内置预设与 PATH 补全**：提供 `acp.antigravity`（`agy acp`）、`acp.claude-code`（优先 `claude-agent-acp`/`claude-code-acp`，回退 `npx -y @agentclientprotocol/claude-agent-acp`）、`acp.codex`（优先 `codex-acp`，回退 `npx -y @agentclientprotocol/codex-acp`），并标记 `isNpx` 供前端避免静默拉起下载；自动补齐桌面 GUI 启动时缺失的 `~/.local/bin`、`/opt/homebrew/bin` 等搜索路径。
-- **进程池与只读沙箱**：按 `(command, arguments)` 池化复用子进程（支持 `acp_prune` 与 `acp_shutdown`）；`initialize` 不声明文件或终端能力，`session/request_permission` 一律拒绝，会话 `cwd` 固定隔离在 `$TMPDIR/Sumink-ACP`，并在 `promptCapabilities.image == false` 时显式拒绝图片请求。
+- **进程池与每会话只读沙箱白名单**：按 `(Target, Option<PathBuf>)` 池化复用子进程（支持 `acp_prune` 与 `acp_shutdown`）；`initialize` 始终声明无文件读写/终端能力。默认无 `sandboxDir` 时会话 `cwd` 位于 `$TMPDIR/Sumink-ACP` 且 `session/request_permission` 一律拒绝；桌面端显式传入经规范化校验位于 `$TMPDIR/Sumink-ACP/docs/` 下的只读副本目录时，仅对 `read`/`search`/`glob`/`grep` 且目标路径严格位于该沙箱内的权限请求返回 `allow_once`；`promptCapabilities.image == false` 时显式拒绝图片请求。
 
 ### 5.2 Local Companion Bridge（`cross-platform/crates/sumink-bridge`）
 
@@ -248,27 +259,30 @@ flowchart LR
   - 默认绑定 `127.0.0.1:18420`，仅显式启用 `--lan` 时监听 `0.0.0.0:<port>`；
   - 默认生成 32 字节（64 位十六进制）高熵 Bearer Token，除 `GET /health` 外全部 `/v1/*` 接口强制执行**恒定时间（constant-time）Token 比对**，未授权返回 `401 { "error": "unauthorized" }`；
   - 统一返回 CORS 响应头并支持 `OPTIONS` 204 预检；
+  - `POST /v1/acp/send` 与 `POST /v1/acp/conversations` 服务端强制剥离 `sandboxDir`，远程 ACP 自动降级为内联 L0/L1 证据；
   - `POST /v1/openai/proxy` 采用 HTTP `200` 状态信封（`{ status, contentType, body }`）回传上游响应，避免上游 `401` 与 Bridge 鉴权失败混淆。
 
 ### 5.3 Tauri v2 桌面端与移动端统一壳层（`cross-platform/apps/tauri`）
 
 - **桌面/移动双入口**：`src-tauri` 使用 `#[cfg_attr(mobile, tauri::mobile_entry_point)]` 统一桌面与移动端构建，并通过 `platform_info` 返回 `{ platform, isMobile, supportsAcp, supportsKeychain, supportsBridgeServer }`，让前端按平台能力动态适配。
 - **原生链接与桌面集成**：
-  - 原生直接链接 `sumink-core::pdf`（`export_pdf_native`）生成 A4 矢量 PDF 并通过系统文件对话框（`file_save_bytes`）保存；
-  - 原生文件系统与 `.sumink` / `.inkboard` 文件关联（`take_pending_open_files`、`sumink://open-file`、`file_open_dialog`、`file_save_text`、`file_read_path`），以及全局转换同目录 `.md` 直写（`file_save_sibling_markdown`）；
-  - 系统原生菜单栏通过 `sumink://menu-action` 事件驱动前端动作；
+  - 原生直接链接 `sumink-core::pdf`（`export_pdf_native`，支持 `overlayImages` 前景便签层）生成 A4 矢量 PDF 并通过系统文件对话框（`file_save_bytes`）保存；
+  - 原生文件系统、`.sumink` / `.inkboard` 文件关联、基于参考新建（`create_board_file` / `suggest_board_name`）及全局转换同目录 `.md` 直写（`file_save_sibling_markdown`）；
+  - 参考资料安全扫描、原始字节读取、相对路径解析、ACP 只读沙箱构建/清理（`references.rs`）以及原生拖放图片读取（`read_image_bytes`）；
+  - 系统原生菜单栏通过 `sumink://menu-action`（19 项 `MenuAction`）与 `menu_set_enabled` 双向同步前端状态；
   - 系统钥匙串（`keychain_get` / `keychain_set` / `keychain_delete`）安全管理 API Key，搭配原生 `openai_http_request` 彻底免除 CORS。
-- **移动端适配流程**：iPadOS / Android 既可通过 PWA 零安装使用（支持 Apple Pencil / S-Pen 压感、防误触与 Web Share API 原生分享），也可通过 `cargo tauri ios` / `cargo tauri android` 打包为原生 App，并统一经 **Local Companion Bridge** 复用桌面端 ACP Agent。
+- **移动端适配流程**：iPadOS / Android 既可通过 PWA 零安装使用（支持 Apple Pencil / S-Pen 压感、防误触、IndexedDB v3 离线文档与参考缓存、Web Share API 原生分享），也可通过 `cargo tauri ios` / `cargo tauri android` 打包为原生 App，并统一经 **Local Companion Bridge** 复用桌面端 ACP Agent。
 
 ### 5.4 六端能力矩阵（Stage 3 已全部落地）
 
 | 能力维度 | Web / PWA | Tauri v2 桌面端（macOS / Win / Linux） | iPadOS / Android（PWA / Tauri Mobile） |
 | :--- | :--- | :--- | :--- |
-| **矢量手写与 `.sumink` / `.inkboard` v2** | ✅ `sumink-wasm` + 三层 Canvas 2D | ✅ 同款引擎 + 原生 `.sumink`/`.inkboard` 双击关联 | ✅ 压感 + 防误触 + 云盘/系统文件互通 |
-| **OpenAI 兼容 API（四模块）** | ✅ 直连 / 可选 CORS 代理 / 经 Bridge 免 CORS | ✅ Rust 原生 `openai_http_request` 免 CORS | ✅ 直连 / Tauri 原生 / 经 Bridge 免 CORS |
-| **本地 ACP Agent**（Antigravity / Claude / Codex / 自定义） | ✅ 经 **Local Companion Bridge** 安全调用桌面端 | ✅ `sumink-acp` 原生子进程池 + 只读沙箱 | ✅ 经 **Local Companion Bridge** 局域网调用桌面端 |
+| **矢量手写与 `.sumink` / `.inkboard` v2** | ✅ `sumink-wasm` + 三层 Canvas 2D + `asks`/`notes`/`context` | ✅ 同款引擎 + 原生文件双击关联与原生拖放 | ✅ 压感 + 防误触 + 云盘/系统文件互通 |
+| **OpenAI 兼容 API（五模块 + L2 工具循环）** | ✅ 直连 / 可选 CORS 代理 / 经 Bridge 免 CORS | ✅ Rust 原生 `openai_http_request` 免 CORS | ✅ 直连 / Tauri 原生 / 经 Bridge 免 CORS |
+| **本地 ACP Agent**（Antigravity / Claude / Codex / 自定义） | ✅ 经 **Local Companion Bridge** 调用（参考资料降级 L0/L1） | ✅ `sumink-acp` 原生子进程池 + 每会话只读沙箱白名单 | ✅ 经 **Local Companion Bridge** 局域网调用（L0/L1） |
+| **参考资料面板与缓存** | ✅ 左侧分屏（`pdfjs-dist` + `markdown-it`）+ IndexedDB v3 缓存 | ✅ 左侧分屏 + 原生路径/零信任授权/目录刷新 | ✅ 窄屏抽屉阅读 + IndexedDB v3 缓存 |
 | **API Key 安全存储** | 当前浏览器本地存储（界面明示边界） | ✅ 系统钥匙串（Keychain / Credential Manager / Secret Service） | 浏览器本地存储 / 平台安全存储 |
-| **文档与导出（PNG / 矢量 PDF / `.md`）** | ✅ WASM 离线 PDF + 浏览器下载 | ✅ 原生 Rust `export_pdf_native` + 同目录 `.md` 落盘 + 原生菜单 | ✅ 离线矢量 PDF + Web Share API 系统原生分享 |
+| **文档与导出（PNG / 矢量 PDF / `.md`）** | ✅ WASM 离线 PDF（含便签前景层）+ 浏览器下载 | ✅ 原生 Rust `export_pdf_native` + 同目录 `.md` 落盘 + 原生菜单 | ✅ 离线矢量 PDF（含 WebKit 便签兜底）+ Web Share 原生分享 |
 
 ---
 

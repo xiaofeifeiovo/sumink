@@ -12,6 +12,13 @@
 import { normalizeSuminkFileName } from '../model/fileIO';
 import type { PdfExportOptions } from '../wasm/contract';
 import {
+  type AcpSandboxEntry,
+  type AcpSandboxResult,
+  type CreateBoardFileOptions,
+  type NativeDropEvent,
+  type ReferenceByteSource,
+  type ReferenceFolderDto,
+  type ReferenceScanResult,
   MENU_ACTION_EVENT,
   MENU_ACTIONS,
   OPEN_FILE_EVENT,
@@ -86,6 +93,36 @@ export function internalsIpc(): TauriIpc {
 
 const SUMINK_FILTER = { filterName: 'Sumink', extensions: ['sumink'] };
 
+/** Tauri v2 webview drag-and-drop events (`@tauri-apps/api` `TauriEvent.DRAG_*`). */
+export const NATIVE_DRAG_EVENTS = {
+  enter: 'tauri://drag-enter',
+  over: 'tauri://drag-over',
+  drop: 'tauri://drag-drop',
+  leave: 'tauri://drag-leave',
+} as const;
+
+type DragPayload = { paths?: unknown; position?: { x?: unknown; y?: unknown } } | null | undefined;
+
+/** Physical-pixel drag position → CSS pixels of the webview. */
+function cssPosition(payload: DragPayload, scale: number): { x: number; y: number } {
+  const x = Number(payload?.position?.x);
+  const y = Number(payload?.position?.y);
+  const s = scale > 0 ? scale : 1;
+  return { x: Number.isFinite(x) ? x / s : 0, y: Number.isFinite(y) ? y / s : 0 };
+}
+
+const stringPaths = (payload: DragPayload): string[] =>
+  Array.isArray(payload?.paths) ? payload.paths.filter((p): p is string => typeof p === 'string') : [];
+
+/** `read_reference_bytes` answers with an `ArrayBuffer` (raw IPC body); tolerate a JSON byte array. */
+function bytesOf(value: ArrayBuffer | ArrayBufferView | number[] | null | undefined): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  return new Uint8Array();
+}
+
 function isMenuAction(value: unknown): value is MenuAction {
   return typeof value === 'string' && (MENU_ACTIONS as readonly string[]).includes(value);
 }
@@ -94,6 +131,8 @@ export interface TauriAdapterOptions {
   ipc?: TauriIpc;
   /** Used for what a mobile shell has no native command for (dialogs, keychain). */
   fallback: PlatformAdapter;
+  /** CSS-to-physical pixel ratio for native drop positions (default: `window.devicePixelRatio`). */
+  devicePixelRatio?: () => number;
 }
 
 export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapter {
@@ -122,6 +161,7 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
   };
   const keychain = async () => (await info()).supportsKeychain;
   const nativeFiles = async () => (await info()).supportsNativeFiles;
+  const pixelRatio = options.devicePixelRatio ?? (() => (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
   const toBytes = (value: number[] | Uint8Array | null): Uint8Array | null =>
     value === null || value === undefined ? null : value instanceof Uint8Array ? value : Uint8Array.from(value);
 
@@ -213,6 +253,65 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
         const onMenu = handlers.menuAction;
         add(ipc.listen<{ action?: unknown }>(MENU_ACTION_EVENT, (payload) => isMenuAction(payload?.action) && onMenu(payload.action)));
       }
+      return () => {
+        disposed = true;
+        unlisteners.splice(0).forEach((off) => off());
+      };
+    },
+
+    // MARK: Reference material
+
+    async pickReferenceFiles() {
+      if (!(await nativeFiles())) return web.pickReferenceFiles();
+      return ipc.invoke<ReferenceScanResult>('pick_reference_files');
+    },
+    async pickReferenceFolder() {
+      if (!(await nativeFiles())) return web.pickReferenceFolder();
+      return ipc.invoke<ReferenceFolderDto | null>('pick_reference_folder');
+    },
+    scanReferenceSources: (roots: string[]) => ipc.invoke<ReferenceScanResult>('scan_reference_sources', { roots }),
+    async readReferenceBytes(source: ReferenceByteSource, maxBytes?: number) {
+      // Mobile shells import through the browser path (no file paths): bytes live in IndexedDB.
+      if (!source.path) return web.readReferenceBytes(source, maxBytes);
+      return bytesOf(await ipc.invoke<ArrayBuffer | number[]>('read_reference_bytes', { path: source.path, maxBytes: maxBytes ?? null }));
+    },
+    async readImageBytes(path: string, maxBytes?: number) {
+      return bytesOf(await ipc.invoke<ArrayBuffer | number[]>('read_image_bytes', { path, maxBytes: maxBytes ?? null }));
+    },
+    async createBoardFile(opts: CreateBoardFileOptions) {
+      if (!(await nativeFiles())) return web.createBoardFile(opts);
+      return ipc.invoke<SavedFile | null>('create_board_file', {
+        suggestedDir: opts.suggestedDir ?? null,
+        suggestedName: opts.suggestedName,
+        content: opts.content,
+      });
+    },
+    prepareAcpSandbox: (docHash: string, entries: AcpSandboxEntry[]) => ipc.invoke<AcpSandboxResult>('prepare_acp_sandbox', { docHash, entries }),
+    cleanupAcpSandbox: (docHash: string) => ipc.invoke<void>('cleanup_acp_sandbox', { docHash }),
+    computeRelativePath: async (boardPath: string, targetPath: string) =>
+      (await ipc.invoke<string | null>('compute_relative_path', { boardPath, targetPath })) ?? null,
+    resolveReferencePath: async (boardPath: string | null, relPath: string | null, absPath: string | null) =>
+      (await ipc.invoke<string | null>('resolve_reference_path', { boardPath, relPath, absPath })) ?? null,
+    revealInFolder: (path: string) => ipc.invoke<void>('reveal_in_folder', { path }),
+    setMenuItemEnabled: (action: MenuAction, enabled: boolean) => ipc.invoke<void>('menu_set_enabled', { action, enabled }),
+
+    subscribeNativeDrop(handler: (event: NativeDropEvent) => void) {
+      let disposed = false;
+      const unlisteners: Array<() => void> = [];
+      const add = <T>(event: string, map: (payload: T) => NativeDropEvent | null) =>
+        ipc
+          .listen<T>(event, (payload) => {
+            const mapped = map(payload);
+            if (mapped && !disposed) handler(mapped);
+          })
+          .then(
+            (off) => (disposed ? off() : unlisteners.push(off)),
+            (error) => console.warn('[sumink] tauri drag-drop listen failed', error),
+          );
+      add<DragPayload>(NATIVE_DRAG_EVENTS.enter, (p) => ({ type: 'enter', paths: stringPaths(p), position: cssPosition(p, pixelRatio()) }));
+      add<DragPayload>(NATIVE_DRAG_EVENTS.over, (p) => ({ type: 'over', position: cssPosition(p, pixelRatio()) }));
+      add<DragPayload>(NATIVE_DRAG_EVENTS.drop, (p) => ({ type: 'drop', paths: stringPaths(p), position: cssPosition(p, pixelRatio()) }));
+      add<DragPayload>(NATIVE_DRAG_EVENTS.leave, () => ({ type: 'leave' }));
       return () => {
         disposed = true;
         unlisteners.splice(0).forEach((off) => off());

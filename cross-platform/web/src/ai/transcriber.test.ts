@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { BoardState } from '../wasm/contract';
 import type { FetchFn } from './openai';
 import { defaultSettings, DEFAULT_PROVIDER_ID, type AISettings } from './settings';
-import { AINotConfiguredError, AITranscriber, AcpUnavailableError } from './transcriber';
+import { AINotConfiguredError, AITranscriber, AcpUnavailableError, AskEmptySelectionError } from './transcriber';
+import type { AiImageRenderer } from './render';
+import type { FrozenReferenceSnapshot } from './referenceStore';
 import { pngPart, textPart, type AIModule } from './types';
 import { createWebAdapter } from '../platform/webAdapter';
 import type { PlatformAdapter, PlatformInfo } from '../platform/types';
@@ -309,5 +311,233 @@ describe('AITranscriber: mixed ACP + OpenAI routing (Stage 3)', () => {
     expect(transcriber.openAiBypassesCors).toBe(true);
     expect(await transcriber.sendCheckRequest([textPart('x')])).toBe('proxied');
     expect(bridgeCalls.at(-1)).toMatchObject({ path: '/v1/openai/proxy', body: { baseUrl: 'https://api.test/v1', path: 'chat/completions', method: 'POST', apiKey: 'k' } });
+  });
+});
+
+// MARK: - 选区转 LaTeX / 全局转换 L0 / 局部提问
+
+/** A frozen reference view with scripted L0 / L1 / L2 answers. */
+function fakeFrozen(options: { l1?: boolean; sandbox?: boolean } = {}): FrozenReferenceSnapshot & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    hasItems: () => true,
+    buildL0Context: async () => {
+      calls.push('l0');
+      return { refs: [{ refId: 'ref_1', name: 'paper.pdf', kind: 'pdf', pageCount: 3, missing: false, outline: [] }], text: '【参考资料清单】共 1 份。\n- ref_1 · paper.pdf（PDF，3 页）' };
+    },
+    buildL1Evidence: async (opts) => {
+      calls.push(`l1:${opts.queryHint ?? ''}`);
+      return options.l1 === false
+        ? { parts: [], sources: [] }
+        : { parts: [textPart('【参考资料 ref_1 · paper.pdf 第 2 页（用户正在参考面板中阅读）】'), pngPart('REFPAGE2')], sources: [{ refId: 'ref_1', name: 'paper.pdf', kind: 'page-image', page: 2 }] };
+    },
+    sandboxEntries: () => (options.sandbox === false ? [] : [{ refId: 'ref_1', sourcePath: '/docs/paper.pdf', relativePath: 'paper.pdf' }]),
+    listRefs: () => [{ refId: 'ref_1', name: 'paper.pdf', kind: 'pdf', pageCount: 3, available: true }],
+    getOutline: async () => [],
+    searchText: async (query) => {
+      calls.push(`search:${query}`);
+      return [{ refId: 'ref_1', name: 'paper.pdf', page: 2, offset: 0, snippet: '定理 3.1', score: 10 }];
+    },
+    readTextSlice: async () => ({ refId: 'ref_1', name: 'paper.pdf', start: 0, end: 0, total: 0, text: '' }),
+    renderPdfPage: async () => {
+      throw new Error('not used');
+    },
+  };
+}
+
+/** The renderer with the two selection entry points (records the pixel budgets). */
+function selectionRenderer(log: string[]): AiImageRenderer {
+  return {
+    ...fakeRenderer(log),
+    renderSelectionFormula: async (b, ids, maxPixels) => {
+      const picked = b.strokes.filter((s) => ids.has(s.id)).map((s) => s.id);
+      log.push(`selection:${picked.join(',')}@${maxPixels}`);
+      return picked.length ? { base64: `SEL:${picked.join(',')}`, width: 10, height: 10, rect: { x: 0, y: 0, width: 1, height: 1 } } : null;
+    },
+    renderAskImages: async (b, _layout, ids, maxPixels) => {
+      const picked = b.strokes.filter((s) => ids.has(s.id)).map((s) => s.id);
+      log.push(`ask:${picked.join(',')}@${maxPixels}`);
+      if (!picked.length) return null;
+      const image = (base64: string) => ({ base64, width: 10, height: 10, rect: { x: 0, y: 0, width: 1, height: 1 } });
+      return { detailImage: image(`DETAIL:${picked.join(',')}`), contextImage: image(`CONTEXT:${picked.join(',')}`), selectionBounds: { x: 0, y: 0, width: 1, height: 1 }, isSparse: false };
+    },
+  };
+}
+
+interface ChatBody {
+  model: string;
+  messages: Array<{ role: string; content: unknown; tool_calls?: unknown }>;
+  tools?: unknown[];
+}
+
+function chatSetup(replies: Array<Record<string, unknown>>) {
+  const bodies: ChatBody[] = [];
+  const fetchFn: FetchFn = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    const message = replies.shift() ?? { content: '' };
+    return new Response(JSON.stringify({ choices: [{ message }] }));
+  };
+  let settings = setup([]).settings;
+  settings = { ...settings, routes: { ...settings.routes, ask: { providerId: DEFAULT_PROVIDER_ID, model: 'ask-model', thoughtLevel: 'high' } } };
+  const log: string[] = [];
+  const transcriber = new AITranscriber({ engine, settings: () => settings, renderer: selectionRenderer(log), fetchFn });
+  return { transcriber, bodies, log, settings };
+}
+
+const textOf = (content: unknown): string[] =>
+  Array.isArray(content) ? content.filter((c: { type: string }) => c.type === 'text').map((c: { text: string }) => c.text) : typeof content === 'string' ? [content] : [];
+const imagesOf = (content: unknown): string[] =>
+  Array.isArray(content) ? content.filter((c: { type: string }) => c.type === 'image_url').map((c: { image_url: { url: string } }) => c.image_url.url.replace('data:image/png;base64,', '')) : [];
+
+describe('AITranscriber: 选区转 LaTeX', () => {
+  it('renders only the selection with a total-pixel budget and cleans the LaTeX', async () => {
+    const t = chatSetup([{ content: '```latex\n$x^2$\n```' }]);
+    const b = board([stroke('s1', 0, 0), stroke('s2', 60, 0), stroke('other', 0, 300)]);
+    const latex = await t.transcriber.convertSelectionFormula(b, ['s1', 's2']);
+    expect(latex).toBe('x^2');
+    // maxPixels is an area: min(maxImagePixels 2000, 1600)².
+    expect(t.log).toEqual([`selection:s1,s2@${1600 * 1600}`]);
+    expect(t.bodies[0].model).toBe('formula-model');
+    expect(imagesOf(t.bodies[0].messages[0].content)).toEqual(['SEL:s1,s2']);
+  });
+
+  it('returns null for a selection without ink', async () => {
+    const t = chatSetup([]);
+    expect(await t.transcriber.convertSelectionFormula(board([stroke('s1', 0, 0)]), ['missing'])).toBeNull();
+    expect(t.bodies).toHaveLength(0);
+  });
+});
+
+describe('AITranscriber: 全局转换 with references (3A)', () => {
+  it('adds the L0 map to the first prompt, without tools', async () => {
+    const t = setup(['# 笔记']);
+    const frozen = fakeFrozen();
+    await t.transcriber.transcribeDocument(board([stroke('a1', 0, 0)]), {}, { reference: frozen });
+    const texts = t.sent[0].texts;
+    expect(texts[0]).toBe(prompts.defaultDocument);
+    expect(texts[1]).toContain('<reference_context>');
+    expect(texts[1]).toContain('ref_1 · paper.pdf');
+    expect(texts[1]).toContain('不要调用任何工具');
+    expect(frozen.calls).toEqual(['l0']); // no L1, no tools
+    expect(t.sent[0].images).toEqual(['DOC:a1']);
+  });
+});
+
+describe('AITranscriber: 局部提问', () => {
+  const b = board([stroke('s1', 0, 0), stroke('s2', 60, 0)]);
+
+  it('OpenAI-compatible: system prompt, detail + context images, L0 / L1, and the L2 tool loop', async () => {
+    const t = chatSetup([
+      { content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'search_text', arguments: '{"query":"定理 3.1"}' } }] },
+      { content: '由定理 3.1 [ref_1, P.2] 可得 $a=b$。' },
+    ]);
+    const frozen = fakeFrozen();
+    const answer = await t.transcriber.askSelection({ board: b, layout: null, selectionIds: ['s1', 's2'], question: '为什么？', historyTurns: [], frozenRef: frozen, allowTools: true });
+    expect(answer).toMatchObject({ text: '由定理 3.1 [ref_1, P.2] 可得 $a=b$。', model: 'ask-model', usedTools: true });
+    expect(answer.citations).toEqual([{ refId: 'ref_1', page: 2 }]);
+    expect(t.log).toEqual([`ask:s1,s2@${1600 * 1600}`]);
+    expect(t.bodies).toHaveLength(2);
+    const first = t.bodies[0];
+    expect(first.model).toBe('ask-model');
+    expect(first.tools).toHaveLength(5);
+    expect(first.messages[0].role).toBe('system');
+    expect(String(first.messages[0].content)).toContain('参考资料工具');
+    const user = first.messages[1];
+    expect(textOf(user.content)[0]).toBe('问题：为什么？');
+    expect(textOf(user.content).some((x) => x.includes('<reference_context>'))).toBe(true);
+    expect(imagesOf(user.content)).toEqual(['DETAIL:s1,s2', 'CONTEXT:s1,s2', 'REFPAGE2']);
+    expect(frozen.calls).toContain('search:定理 3.1');
+    expect(t.bodies[1].messages.some((m) => m.role === 'tool')).toBe(true);
+  });
+
+  it('without tools: one plain step, the no-tools rule, no tools field', async () => {
+    const t = chatSetup([{ content: '解释。' }]);
+    const answer = await t.transcriber.askSelection({ board: b, layout: null, selectionIds: ['s1'], question: '', historyTurns: [], frozenRef: fakeFrozen({ l1: false }), allowTools: false });
+    expect(answer.usedTools).toBe(false);
+    expect(t.bodies[0].tools).toBeUndefined();
+    expect(String(t.bodies[0].messages[0].content)).toContain('不要调用任何工具');
+    expect(textOf(t.bodies[0].messages[1].content)[0]).toContain('手写问号');
+  });
+
+  it('follow-ups resend the first turn images and earlier turns as text, never a new selection image', async () => {
+    const t = chatSetup([{ content: '继续推导。' }]);
+    await t.transcriber.askSelection({
+      board: b,
+      layout: null,
+      selectionIds: ['s1', 's2'],
+      question: '下一步呢？',
+      historyTurns: [
+        { role: 'user', content: '为什么？', createdAt: 1 },
+        { role: 'assistant', content: '因为 A。', createdAt: 2 },
+      ],
+      frozenRef: null,
+      allowTools: true,
+    });
+    const messages = t.bodies[0].messages;
+    expect(messages.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+    expect(textOf(messages[1].content)[0]).toBe('问题：为什么？');
+    expect(imagesOf(messages[1].content)).toEqual(['DETAIL:s1,s2', 'CONTEXT:s1,s2']);
+    expect(messages[2].content).toBe('因为 A。');
+    expect(messages[3].content).toBe('问题：下一步呢？');
+    expect(t.bodies[0].tools).toBeUndefined(); // no references → no tools
+  });
+
+  it('an empty selection is refused before any request', async () => {
+    const t = chatSetup([]);
+    await expect(
+      t.transcriber.askSelection({ board: b, layout: null, selectionIds: ['gone'], question: '', historyTurns: [], frozenRef: null, allowTools: false }),
+    ).rejects.toBeInstanceOf(AskEmptySelectionError);
+    expect(t.bodies).toHaveLength(0);
+  });
+
+  const desktopInfo: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: true, supportsKeychain: true, supportsBridgeServer: true, supportsNativeFiles: true };
+  const agent = (s: AISettings): AISettings => ({
+    ...s,
+    providers: [...s.providers, { ...s.providers[0], id: 'acp.antigravity', kind: 'acp', name: 'Antigravity', baseUrl: '', apiKey: '', command: 'agy', arguments: 'acp' }],
+    routes: { ...s.routes, ask: { providerId: 'acp.antigravity', model: 'gemini', thoughtLevel: '' } },
+  });
+
+  it('desktop ACP: prepares the document sandbox and passes sandboxDir with the sandbox paths in the prompt', async () => {
+    const ipc: Array<{ command: string; payload: any }> = [];
+    const adapter: PlatformAdapter = {
+      ...createWebAdapter({ storage: null }),
+      prepareAcpSandbox: async (docHash, entries) => {
+        ipc.push({ command: 'prepare_acp_sandbox', payload: { docHash, entries } });
+        return { sandboxDir: '/tmp/Sumink-ACP/docs/doc-1/ref', files: [{ refId: 'ref_1', relativePath: 'paper.pdf', size: 3, sha256: 'x' }], skipped: [], totalBytes: 3 };
+      },
+      acpSend: async (request) => {
+        ipc.push({ command: 'acp_send', payload: request });
+        return '见 [ref_1, 第2页]。';
+      },
+    };
+    const settings = agent(setup([]).settings);
+    const transcriber = new AITranscriber({ engine, settings: () => settings, renderer: selectionRenderer([]), platform: adapter, platformInfo: desktopInfo });
+    const answer = await transcriber.askSelection({ board: b, layout: null, selectionIds: ['s1'], question: 'q', historyTurns: [], frozenRef: fakeFrozen(), allowTools: true, docHash: 'doc-1' });
+    expect(answer.usedTools).toBe(true);
+    expect(answer.citations).toEqual([{ refId: 'ref_1', page: 2 }]);
+    expect(ipc[0]).toEqual({ command: 'prepare_acp_sandbox', payload: { docHash: 'doc-1', entries: [{ refId: 'ref_1', sourcePath: '/docs/paper.pdf', relativePath: 'paper.pdf' }] } });
+    expect(ipc[1].payload.sandboxDir).toBe('/tmp/Sumink-ACP/docs/doc-1/ref');
+    const texts = ipc[1].payload.parts.filter((p: { type: string }) => p.type === 'text').map((p: { text: string }) => p.text).join('\n');
+    expect(texts).toContain('/tmp/Sumink-ACP/docs/doc-1/ref/paper.pdf');
+    expect(texts).toContain('沙箱');
+  });
+
+  it('ACP through the Bridge: no sandbox, L0 + L1 only', async () => {
+    const bodies: any[] = [];
+    const fetchFn: FetchFn = async (url, init) => {
+      bodies.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
+      return Response.json({ text: '回答' });
+    };
+    let settings = agent(setup([]).settings);
+    settings = { ...settings, bridge: { ...settings.bridge, enabled: true, url: '192.168.1.10:18420', token: 't' } };
+    const transcriber = new AITranscriber({ engine, settings: () => settings, renderer: selectionRenderer([]), fetchFn });
+    const answer = await transcriber.askSelection({ board: b, layout: null, selectionIds: ['s1'], question: 'q', historyTurns: [], frozenRef: fakeFrozen(), allowTools: true, docHash: 'doc-1' });
+    expect(answer.usedTools).toBe(false);
+    expect(bodies[0].path).toBe('/v1/acp/send');
+    expect(bodies[0].body).not.toHaveProperty('sandboxDir');
+    const texts = bodies[0].body.parts.filter((p: { type: string }) => p.type === 'text').map((p: { text: string }) => p.text).join('\n');
+    expect(texts).toContain('不要调用任何工具');
+    expect(bodies[0].body.parts.some((p: { type: string; dataBase64?: string }) => p.dataBase64 === 'REFPAGE2')).toBe(true);
   });
 });

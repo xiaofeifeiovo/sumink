@@ -5,7 +5,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,6 +23,7 @@ struct State {
     serial: u64,
     pending: HashMap<u64, (String, Waiter)>,
     chunks: HashMap<String, String>,
+    sessions: HashMap<String, Option<PathBuf>>,
     failure: Option<AcpError>,
 }
 
@@ -162,6 +163,21 @@ impl Connection {
             .out
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}));
     }
+    pub fn register_session(&self, id: &str, sandbox: Option<PathBuf>) -> Result<(), AcpError> {
+        let mut state = self.state.lock().unwrap();
+        if state.sessions.contains_key(id) {
+            return Err(AcpError::Rpc {
+                method: "session/new".into(),
+                code: 0,
+                message: "重复的会话标识".into(),
+            });
+        }
+        state.sessions.insert(id.into(), sandbox);
+        Ok(())
+    }
+    pub fn unregister_session(&self, id: &str) {
+        self.state.lock().unwrap().sessions.remove(id);
+    }
     pub fn collect(&self, sid: &str) {
         self.state
             .lock()
@@ -179,19 +195,65 @@ impl Connection {
     }
 }
 
+fn read_permitted(params: &Value, state: &State) -> bool {
+    let Some(root) = params["sessionId"]
+        .as_str()
+        .and_then(|id| state.sessions.get(id))
+        .and_then(Option::as_ref)
+    else {
+        return false;
+    };
+    let call = &params["toolCall"];
+    if !matches!(
+        call["kind"].as_str(),
+        Some("read" | "search" | "glob" | "grep")
+    ) {
+        return false;
+    }
+    call["locations"].as_array().is_some_and(|locations| {
+        !locations.is_empty()
+            && locations.iter().all(|location| {
+                let Some(path) = location["path"].as_str().map(Path::new) else {
+                    return false;
+                };
+                if path.as_os_str().is_empty()
+                    || path.components().any(|p| p == Component::ParentDir)
+                {
+                    return false;
+                }
+                root.join(path)
+                    .canonicalize()
+                    .is_ok_and(|target| target != *root && target.starts_with(root))
+            })
+    })
+}
+
+fn permission_choice<'a>(params: &'a Value, state: &State) -> Option<&'a str> {
+    let options = params["options"].as_array()?;
+    let kinds: &[&str] = if read_permitted(params, state) {
+        &["allow_once", "reject_once", "reject_always"]
+    } else {
+        &["reject_once", "reject_always"]
+    };
+    kinds.iter().find_map(|kind| {
+        options
+            .iter()
+            .filter(|option| option["kind"] == *kind)
+            .find_map(|option| {
+                let id = option["optionId"].as_str()?;
+                // An ambiguous ID could select an option of a different kind.
+                (!id.is_empty() && options.iter().filter(|o| o["optionId"] == id).count() == 1)
+                    .then_some(id)
+            })
+    })
+}
+
 fn dispatch(msg: Value, state: &mut State, out: &mpsc::UnboundedSender<Value>) {
     let p = &msg["params"];
     if let Some(method) = msg["method"].as_str() {
         if let Some(id) = msg.get("id") {
             let reply = if method == "session/request_permission" {
-                let choice = ["reject_once", "reject_always"].iter().find_map(|kind| {
-                    p["options"].as_array()?.iter().find_map(|o| {
-                        (o["kind"] == *kind)
-                            .then(|| o["optionId"].as_str())
-                            .flatten()
-                    })
-                });
-                let outcome = choice
+                let outcome = permission_choice(p, state)
                     .map(|id| json!({"outcome":"selected","optionId":id}))
                     .unwrap_or(json!({"outcome":"cancelled"}));
                 json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})

@@ -355,3 +355,100 @@ export const AppMark = ({ size = 26 }: { size?: number }) => (
     <path d="M15 49c12-1.4 23-1.6 34-.8" fill="none" stroke="#C81E1E" strokeWidth="2.5" strokeLinecap="round" />
   </svg>
 );
+
+// MARK: - 局部提问 / 便签 / 参考资料
+
+export const FolderIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3.8 7.2a1.4 1.4 0 0 1 1.4-1.4h4.2l1.8 2h7.6a1.4 1.4 0 0 1 1.4 1.4v8.4a1.4 1.4 0 0 1-1.4 1.4H5.2a1.4 1.4 0 0 1-1.4-1.4V7.2z" />
+  </Icon>
+);
+
+export const FileTextIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M7 3.8h7l4 4v11.4a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.8a1 1 0 0 1 1-1z" />
+    <path d="M14 3.8v4h4M9 12h6M9 15.5h6" />
+  </Icon>
+);
+
+/** Split view with a side panel (参考面板). */
+export const PanelIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <rect x="3.8" y="4.8" width="16.4" height="14.4" rx="2" />
+    <path d="M9.5 4.8v14.4M5.8 8.5h1.8M5.8 11.5h1.8" />
+  </Icon>
+);
+
+export const SwapIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M4.5 9h14M15 5.5L18.5 9 15 12.5" />
+    <path d="M19.5 15h-14M9 11.5L5.5 15 9 18.5" />
+  </Icon>
+);
+
+export const ChevronLeftIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M14.5 6l-6 6 6 6" />
+  </Icon>
+);
+
+export const ChevronRightIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M9.5 6l6 6-6 6" />
+  </Icon>
+);
+
+export const SearchIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="10.8" cy="10.8" r="6" />
+    <path d="M15.2 15.2l4.6 4.6" />
+  </Icon>
+);
+
+export const ListIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M9 7h11M9 12h11M9 17h11" />
+    <path d="M4.5 7h.01M4.5 12h.01M4.5 17h.01" strokeWidth={2.4} />
+  </Icon>
+);
+
+export const CropIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M7 3.5V17h13.5" />
+    <path d="M3.5 7H17v13.5" />
+  </Icon>
+);
+
+export const SendIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 19V5.5M6.5 11L12 5.5 17.5 11" />
+  </Icon>
+);
+
+export const PinIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M9.2 3.8h5.6l-.9 5.4 3.3 3.2v1.4H6.8v-1.4l3.3-3.2-.9-5.4z" />
+    <path d="M12 13.8v6.4" />
+  </Icon>
+);
+
+export const HistoryIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3" />
+    <path d="M4.5 4.5v3.8h3.8M12 8v4.3l2.8 1.7" />
+  </Icon>
+);
+
+export const LocateIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="12" cy="12" r="5.5" />
+    <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+  </Icon>
+);
+
+export const AskIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5.5 5.5h13a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H11l-4 3.2V16.5H5.5A1.5 1.5 0 0 1 4 15V7a1.5 1.5 0 0 1 1.5-1.5z" />
+    <path d="M10.2 9.6a1.9 1.9 0 1 1 2.6 1.8c-.5.2-.8.6-.8 1.1v.3M12 14.4h.01" />
+  </Icon>
+);
