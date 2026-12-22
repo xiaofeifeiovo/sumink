@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AppStore } from '../model/store';
 import { defaultPreferences } from '../model/preferences';
 import { ImageCache } from '../canvas/imageCache';
@@ -9,6 +9,7 @@ import type { FetchFn } from './openai';
 import { createWebAdapter } from '../platform/webAdapter';
 import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo, ReferenceFileDto } from '../platform/types';
 import { MemoryAuthorizationRegistry, ReferenceStore, type ReferencePlatform } from './referenceStore';
+import { copy } from '../ui/copy';
 
 class MemoryKV {
   map = new Map<string, string>();
@@ -439,3 +440,28 @@ function fakeCanvas() {
   const ctx = new Proxy({}, { get: (_t, key) => (key === 'canvas' ? undefined : () => undefined), set: () => true });
   return { width: 0, height: 0, getContext: () => ctx as never, toDataURL: () => 'data:image/png;base64,UE5H' };
 }
+
+describe('copyText (复制 buttons)', () => {
+  function clipboardSetup(writeClipboardText: (text: string) => Promise<void>) {
+    const store = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    const adapter: PlatformAdapter = { ...createWebAdapter({ storage: null }), writeClipboardText };
+    const ai = new AiController({ store, images: new ImageCache(), storage: new MemoryKV(), renderer: fakeRenderer(), platform: adapter });
+    return { store, ai };
+  }
+
+  it('writes through platform.writeClipboardText by default and confirms with a toast', async () => {
+    const copied: string[] = [];
+    const { store, ai } = clipboardSetup(async (text) => void copied.push(text));
+    expect(await ai.copyText('\\frac{a}{b}', '已复制 LaTeX')).toBe(true);
+    expect(copied).toEqual(['\\frac{a}{b}']);
+    expect(store.toasts.at(-1)).toMatchObject({ message: '已复制 LaTeX', tone: 'success' });
+  });
+
+  it('reports a failed copy with an error toast instead of failing silently', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { store, ai } = clipboardSetup(() => Promise.reject(new Error('NotAllowedError')));
+    expect(await ai.copyText('x^2')).toBe(false);
+    expect(store.toasts.at(-1)).toMatchObject({ message: copy.toasts.copyFailed, tone: 'error' });
+    vi.restoreAllMocks();
+  });
+});

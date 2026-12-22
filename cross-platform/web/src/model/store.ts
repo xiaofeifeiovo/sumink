@@ -135,6 +135,8 @@ export interface UiSnapshot {
   saveStatus: SaveStatus;
   docTitle: string;
   fileDirty: boolean;
+  /** Edits autosave into a file on disk (desktop path or a writable File System Access handle). */
+  hasBoundFile: boolean;
   isEmpty: boolean;
   engineKind: EngineKind;
   toasts: readonly Toast[];
@@ -150,6 +152,16 @@ export interface UiSnapshot {
   hasExportableContent: boolean;
 }
 
+/** Where a bound-file autosave writes (see `AppStoreOptions.autoSaveFile`). */
+export interface AutoSaveFileTarget {
+  /** Desktop: absolute path of the bound `.sumink` / `.inkboard`. */
+  path: string | null;
+  /** Browser: the writable File System Access handle (only when there is no `path`). */
+  handle: FileHandleLike | null;
+  content: string;
+  suggestedName: string;
+}
+
 /** A committed board change: `addedStroke` is set only when a new pen stroke was written. */
 export type CommitListener = (board: Board, addedStroke: string | null) => void;
 
@@ -158,9 +170,14 @@ export interface AppStoreOptions {
   engineKind?: EngineKind;
   storage?: DocumentStorage | null;
   prefsStorage?: KeyValueStorage | null;
-  /** Debounce for IndexedDB autosave (ms). */
+  /** Debounce for autosave (ms). */
   autosaveDelay?: number;
   initialPreferences?: Preferences;
+  /**
+   * Writes the document back to its bound file during autosave. Must never open a dialog;
+   * throws when the file cannot be written. Without it, autosave only keeps the IndexedDB copy.
+   */
+  autoSaveFile?: (target: AutoSaveFileTarget) => Promise<void>;
 }
 
 export class AppStore {
@@ -192,6 +209,11 @@ export class AppStore {
   filePath: string | null = null;
   fileDirty = false;
   saveStatus: SaveStatus = 'saved';
+  /**
+   * Monotonic edit revision: bumped on every dirtying edit and whenever the document is loaded,
+   * replaced or saved, so an autosave that finishes late can tell whether newer edits raced it.
+   */
+  editSeq = 0;
   layout: LayoutOverlay | null = null;
   toasts: Toast[] = [];
   /** Every committed change (commit, undo, redo, erase end) — the auto-checker listens here. */
@@ -205,6 +227,11 @@ export class AppStore {
   private readonly prefsStorage: KeyValueStorage | null;
   private readonly autosaveDelay: number;
   private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoSaveFile: ((target: AutoSaveFileTarget) => Promise<void>) | null;
+  /** The single running autosave loop (passes never overlap: no concurrent disk writes). */
+  private flushLoop: Promise<void> | null = null;
+  /** Another autosave pass is wanted after the current one. */
+  private flushPending = false;
   private layoutTimer: ReturnType<typeof setTimeout> | null = null;
   private layoutBoard: Board | null = null;
   private layoutGroups: boolean | null = null;
@@ -218,6 +245,7 @@ export class AppStore {
     this.storage = options.storage ?? null;
     this.prefsStorage = options.prefsStorage ?? null;
     this.autosaveDelay = options.autosaveDelay ?? 600;
+    this.autoSaveFile = options.autoSaveFile ?? null;
     this.prefs = options.initialPreferences ?? loadPreferences(this.prefsStorage);
   }
 
@@ -257,6 +285,7 @@ export class AppStore {
         saveStatus: this.saveStatus,
         docTitle: this.docName ?? copy.app.untitledBoard,
         fileDirty: this.fileDirty,
+        hasBoundFile: this.hasBoundFile,
         isEmpty: isBoardEmpty(this.board),
         engineKind: this.engineKind,
         toasts: this.toasts,
@@ -317,6 +346,7 @@ export class AppStore {
       if (kept.length !== this.selection.size) this.selection = new Set(kept);
     }
     this.fileDirty = true;
+    this.editSeq += 1;
     this.growWorld();
     const asksMoved = this.refreshAskBounds();
     this.scheduleAutosave();
@@ -458,6 +488,7 @@ export class AppStore {
     const empty = !state || (!state.enabled && state.checks.length === 0 && state.pages.length === 0);
     this.autoCheck = empty ? undefined : state;
     this.fileDirty = true;
+    this.editSeq += 1;
     this.scheduleAutosave();
     this.emit(Change.autoCheck | Change.ui);
   }
@@ -465,7 +496,10 @@ export class AppStore {
   // MARK: - Document metadata (局部提问 / 便签 / 参考资料: never undoable, autosaved)
 
   private metadataChanged(flag: number, markDirty = true): void {
-    if (markDirty) this.fileDirty = true;
+    if (markDirty) {
+      this.fileDirty = true;
+      this.editSeq += 1;
+    }
     this.scheduleAutosave();
     this.emit(flag | Change.ui);
   }
@@ -748,6 +782,7 @@ export class AppStore {
     this.fileHandle = handle;
     this.filePath = path;
     this.fileDirty = markDirty;
+    this.editSeq += 1;
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.growWorld();
     if (this.notes.length) this.growWorld(this.notes.reduce<Rect | null>((r, n) => unionRect(r, { x: n.x, y: n.y, width: n.width, height: NOTE_ESTIMATED_HEIGHT }), null));
@@ -771,6 +806,7 @@ export class AppStore {
     this.fileHandle = null;
     this.filePath = null;
     this.fileDirty = false;
+    this.editSeq += 1;
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.layout = null;
     this.viewport = this.clampViewport({ ...this.viewport, x: 0, y: 0, scale: 1 });
@@ -779,13 +815,28 @@ export class AppStore {
     this.onDocumentReplaced?.();
   }
 
+  /**
+   * The document was just written to `path` / `handle` (保存 / 另存为 / 新建到文件夹). Clears the
+   * dirty flag and refreshes the IndexedDB copy; the file itself is not written again.
+   */
   markFileSaved(name: string, handle: FileHandleLike | null, path: string | null = null): void {
     this.docName = name;
     this.fileHandle = handle;
     this.filePath = path;
     this.fileDirty = false;
+    this.editSeq += 1;
     this.scheduleAutosave();
     this.emit(Change.ui);
+  }
+
+  /** Edits autosave into a file: a desktop path or a writable File System Access handle. */
+  get hasBoundFile(): boolean {
+    return Boolean(this.filePath) || Boolean(this.fileHandle?.createWritable);
+  }
+
+  /** Installs (or removes) the bound-file writer used by autosave. */
+  setAutoSaveFile(fn: AppStoreOptions['autoSaveFile'] | null): void {
+    this.autoSaveFile = fn ?? null;
   }
 
   // MARK: - Autosave
@@ -796,8 +847,10 @@ export class AppStore {
     try {
       const doc = await this.storage.load();
       if (!doc) return false;
-      this.loadJson(doc.json, doc.name || null, null, doc.fileDirty === true, doc.path || null);
-      this.saveStatus = 'saved';
+      const dirty = doc.fileDirty === true;
+      this.loadJson(doc.json, doc.name || null, null, dirty, doc.path || null);
+      // A bound file whose last edits never reached the disk must not claim to be saved.
+      this.saveStatus = dirty && doc.path ? 'unsaved' : 'saved';
       this.emit(Change.ui);
       return true;
     } catch {
@@ -805,36 +858,112 @@ export class AppStore {
     }
   }
 
+  private get canAutosave(): boolean {
+    return this.storage !== null || this.autoSaveFile !== null;
+  }
+
   scheduleAutosave(): void {
-    if (!this.storage) return;
+    if (!this.canAutosave) return;
     this.saveStatus = 'unsaved';
     if (this.autosaveTimer) clearTimeout(this.autosaveTimer);
     this.autosaveTimer = setTimeout(() => void this.flushAutosave(), this.autosaveDelay);
   }
 
-  /** Writes pending changes now (also called when the page is hidden). */
+  /**
+   * Writes pending changes now (also called when the page is hidden, before a document is
+   * replaced, and by the debounce timer). Passes run one at a time; edits arriving during a pass
+   * queue exactly one more, and the returned promise resolves once the queue has drained.
+   */
   async flushAutosave(): Promise<void> {
-    if (!this.storage) return;
+    if (!this.canAutosave) return;
     if (this.autosaveTimer) {
       clearTimeout(this.autosaveTimer);
       this.autosaveTimer = null;
-    } else if (this.saveStatus === 'saved') {
-      return;
+      this.flushPending = true;
+    } else if (!this.flushLoop && (this.saveStatus !== 'saved' || (this.fileDirty && this.hasBoundFile && this.autoSaveFile))) {
+      // A failed earlier pass, a restored unsaved file, or a writer installed after the edits.
+      this.flushPending = true;
     }
+    if (!this.flushLoop) {
+      if (!this.flushPending) return;
+      this.flushLoop = this.runFlushLoop();
+    }
+    await this.flushLoop;
+  }
+
+  /**
+   * Cancels a debounced autosave and waits for an in-flight pass, so a manual 保存 never races an
+   * autosave on the same file. Call `scheduleAutosave()` afterwards if the manual save is cancelled.
+   */
+  async waitForAutosave(): Promise<void> {
+    if (this.autosaveTimer) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+    }
+    this.flushPending = false;
+    if (this.flushLoop) await this.flushLoop;
+  }
+
+  private async runFlushLoop(): Promise<void> {
+    try {
+      while (this.flushPending) {
+        this.flushPending = false;
+        await this.flushOnce();
+      }
+    } finally {
+      // Runs in the same tick as the last `flushPending` check: a caller that queued a pass
+      // either got it picked up above or finds no loop and starts a new one.
+      this.flushLoop = null;
+    }
+  }
+
+  /** One autosave pass: the bound file (when edited), then the IndexedDB crash-recovery copy. */
+  private async flushOnce(): Promise<void> {
+    const epoch = this.documentEpoch;
+    const seq = this.editSeq;
+    const wasDirty = this.fileDirty;
+    const path = this.filePath;
+    const handle = this.fileHandle;
+    const name = this.docName ?? '';
+    const writer = this.autoSaveFile;
+    const json = this.serialize();
     this.saveStatus = 'saving';
     this.emit(Change.ui);
-    try {
-      await this.storage.save({
-        json: this.serialize(),
-        name: this.docName ?? '',
-        updatedAt: Date.now(),
-        fileDirty: this.fileDirty,
-        ...(this.filePath ? { path: this.filePath } : {}),
-      });
-      if (!this.autosaveTimer) this.saveStatus = 'saved';
-    } catch {
-      this.saveStatus = 'unsaved';
+
+    let ok = true;
+    let wroteFile = false;
+    if (wasDirty && writer && this.hasBoundFile) {
+      try {
+        await writer({ path, handle: path ? null : handle, content: json, suggestedName: name || copy.app.untitledBoard });
+        wroteFile = true;
+        // Edits that arrived while writing keep the document dirty (the next pass saves them).
+        if (this.documentEpoch === epoch && this.editSeq === seq) this.fileDirty = false;
+      } catch (error) {
+        console.warn('[sumink] autosave to file failed', error);
+        ok = false;
+      }
     }
+    // The document was replaced while the file was being written: its own pass takes over.
+    if (this.documentEpoch !== epoch) return;
+
+    if (this.storage) {
+      try {
+        await this.storage.save({
+          json,
+          name,
+          updatedAt: Date.now(),
+          // This snapshot matches the file on disk when it was just written.
+          fileDirty: wasDirty && !wroteFile,
+          ...(path ? { path } : {}),
+        });
+      } catch {
+        // Only the IndexedDB copy failed: a bound file written above is still saved.
+        if (!wroteFile) ok = false;
+      }
+    }
+    if (this.documentEpoch !== epoch) return;
+    if (!ok) this.saveStatus = 'unsaved';
+    else if (!this.autosaveTimer && !this.flushPending) this.saveStatus = 'saved';
     this.emit(Change.ui);
   }
 

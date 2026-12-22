@@ -5,7 +5,9 @@ import { createFallbackEngine } from '../wasm/fallbackEngine';
 import { eraseStrokes } from './erase';
 import { defaultPreferences } from './preferences';
 import { MemoryStorage } from './storage';
-import { ALL_CHANGES, AppStore, Change, MIN_CANVAS, CANVAS_MARGIN } from './store';
+import { saveIndicator } from '../ui/StatusBar';
+import { copy } from '../ui/copy';
+import { ALL_CHANGES, AppStore, Change, MIN_CANVAS, CANVAS_MARGIN, type AutoSaveFileTarget } from './store';
 
 const engine = createFallbackEngine();
 const BLACK = { red: 0, green: 0, blue: 0, alpha: 255 };
@@ -25,6 +27,7 @@ const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8B
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('AppStore editing & undo', () => {
@@ -207,6 +210,244 @@ describe('AppStore documents & autosave', () => {
     expect(store.history.canUndo).toBe(false);
     expect(store.fileDirty).toBe(false);
     expect(store.docName).toBeNull();
+  });
+});
+
+describe('AppStore bound-file autosave', () => {
+  /** A controllable bound-file writer: every call waits until `release()` (or resolves at once). */
+  function fileWriter(options: { manual?: boolean; fail?: boolean } = {}) {
+    const writes: AutoSaveFileTarget[] = [];
+    const pending: Array<() => void> = [];
+    let active = 0;
+    let maxActive = 0;
+    const write = vi.fn(async (target: AutoSaveFileTarget) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (options.manual) await new Promise<void>((resolve) => pending.push(resolve));
+        if (options.fail) throw new Error('disk full');
+        writes.push(target);
+      } finally {
+        active -= 1;
+      }
+    });
+    return {
+      write,
+      writes,
+      get maxActive() {
+        return maxActive;
+      },
+      release: () => pending.splice(0).forEach((resolve) => resolve()),
+      get waiting() {
+        return pending.length;
+      },
+    };
+  }
+
+  function boundStore(storage: MemoryStorage | null, write: (t: AutoSaveFileTarget) => Promise<void>) {
+    const store = makeStore(storage);
+    store.setAutoSaveFile(write);
+    store.markFileSaved('notes', null, '/Users/me/notes.sumink');
+    return store;
+  }
+
+  it('writes edits back into the bound file, clears fileDirty and shows saved', async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryStorage();
+    const file = fileWriter();
+    const store = boundStore(storage, file.write);
+    await vi.advanceTimersByTimeAsync(20);
+    // markFileSaved refreshes IndexedDB only: the file was just written by the caller.
+    expect(file.write).not.toHaveBeenCalled();
+    expect(store.hasBoundFile).toBe(true);
+    expect(store.snapshot().hasBoundFile).toBe(true);
+
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    expect(store.fileDirty).toBe(true);
+    expect(store.saveStatus).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(file.write).toHaveBeenCalledTimes(1);
+    expect(file.writes[0].path).toBe('/Users/me/notes.sumink');
+    expect(file.writes[0].handle).toBeNull();
+    expect(file.writes[0].suggestedName).toBe('notes');
+    expect(engine.decodeSuminkJson(file.writes[0].content).strokes).toHaveLength(1);
+    expect(store.fileDirty).toBe(false);
+    expect(store.saveStatus).toBe('saved');
+    expect(store.snapshot().fileDirty).toBe(false);
+    expect(storage.doc?.fileDirty).toBe(false);
+    expect(storage.doc?.path).toBe('/Users/me/notes.sumink');
+
+    // Nothing new: another flush writes nothing.
+    await store.flushAutosave();
+    expect(file.write).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes passes: edits during an in-flight write are saved right after, never concurrently', async () => {
+    const storage = new MemoryStorage();
+    const file = fileWriter({ manual: true });
+    const store = boundStore(storage, file.write);
+    await store.flushAutosave(); // markFileSaved's IndexedDB refresh (no file write)
+
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const first = store.flushAutosave();
+    await vi.waitFor(() => expect(file.waiting).toBe(1));
+    expect(store.saveStatus).toBe('saving');
+
+    // More ink while the first write is still on its way.
+    store.addStroke(line(0, 40, 80, 60), 2.6, BLACK);
+    store.addStroke(line(0, 80, 80, 100), 2.6, BLACK);
+    const second = store.flushAutosave();
+    let secondDone = false;
+    void second.then(() => (secondDone = true));
+
+    file.release();
+    // The first pass finished, but newer edits raced it: still dirty, a second pass follows.
+    await vi.waitFor(() => expect(file.waiting).toBe(1));
+    expect(file.writes).toHaveLength(1);
+    expect(engine.decodeSuminkJson(file.writes[0].content).strokes).toHaveLength(1);
+    expect(store.fileDirty).toBe(true);
+    expect(secondDone).toBe(false);
+
+    file.release();
+    await Promise.all([first, second]);
+    expect(file.maxActive).toBe(1);
+    expect(file.writes).toHaveLength(2);
+    expect(engine.decodeSuminkJson(file.writes[1].content).strokes).toHaveLength(3);
+    expect(store.fileDirty).toBe(false);
+    expect(store.saveStatus).toBe('saved');
+    expect(engine.decodeSuminkJson(storage.doc!.json).strokes).toHaveLength(3);
+    expect(storage.doc?.fileDirty).toBe(false);
+  });
+
+  it('a failed file write keeps the board dirty, shows unsaved and still keeps a crash copy', async () => {
+    const storage = new MemoryStorage();
+    const file = fileWriter({ fail: true });
+    const store = boundStore(storage, file.write);
+    await store.flushAutosave();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    await store.flushAutosave();
+    expect(file.write).toHaveBeenCalledTimes(1);
+    expect(store.fileDirty).toBe(true);
+    expect(store.saveStatus).toBe('unsaved');
+    expect(storage.doc?.fileDirty).toBe(true);
+    expect(engine.decodeSuminkJson(storage.doc!.json).strokes).toHaveLength(1);
+
+    // The next flush retries the write (no new edit needed).
+    await store.flushAutosave();
+    expect(file.write).toHaveBeenCalledTimes(2);
+    expect(store.saveStatus).toBe('unsaved');
+  });
+
+  it('an unbound board only keeps an IndexedDB draft: still dirty, no file write', async () => {
+    const storage = new MemoryStorage();
+    const file = fileWriter();
+    const store = makeStore(storage);
+    store.setAutoSaveFile(file.write);
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    await store.flushAutosave();
+    expect(file.write).not.toHaveBeenCalled();
+    expect(store.hasBoundFile).toBe(false);
+    expect(store.snapshot().hasBoundFile).toBe(false);
+    expect(store.fileDirty).toBe(true);
+    expect(store.saveStatus).toBe('saved');
+    expect(storage.doc?.fileDirty).toBe(true);
+  });
+
+  it('a writable File System Access handle counts as a bound file and is passed to the writer', async () => {
+    const file = fileWriter();
+    const store = makeStore(new MemoryStorage());
+    store.setAutoSaveFile(file.write);
+    const handle = { name: 'web.sumink', getFile: async () => new File([], 'web.sumink'), createWritable: async () => ({ write: async () => undefined, close: async () => undefined }) };
+    store.markFileSaved('web', handle, null);
+    expect(store.hasBoundFile).toBe(true);
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    await store.flushAutosave();
+    expect(file.writes[0].path).toBeNull();
+    expect(file.writes[0].handle).toBe(handle);
+    expect(store.fileDirty).toBe(false);
+
+    // A read-only handle (no createWritable) is not a bound file.
+    store.markFileSaved('ro', { name: 'ro.sumink', getFile: async () => new File([], 'ro.sumink') }, null);
+    expect(store.hasBoundFile).toBe(false);
+  });
+
+  it('a document replaced during a write never gets the old document cached over it', async () => {
+    const storage = new MemoryStorage();
+    const file = fileWriter({ manual: true });
+    const store = boundStore(storage, file.write);
+    await store.flushAutosave();
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const flushing = store.flushAutosave();
+    await vi.waitFor(() => expect(file.waiting).toBe(1));
+    store.newBoard();
+    file.release();
+    await flushing;
+    await store.flushAutosave();
+    expect(file.writes).toHaveLength(1);
+    expect(engine.decodeSuminkJson(storage.doc!.json).strokes).toHaveLength(0);
+    expect(storage.doc?.path).toBeUndefined();
+    expect(store.fileDirty).toBe(false);
+  });
+
+  it('waitForAutosave drops the debounced pass and waits for the running one', async () => {
+    vi.useFakeTimers();
+    const file = fileWriter();
+    const store = boundStore(new MemoryStorage(), file.write);
+    await vi.advanceTimersByTimeAsync(20);
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    await store.waitForAutosave();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(file.write).not.toHaveBeenCalled();
+    expect(store.saveStatus).toBe('unsaved');
+    store.markFileSaved('notes', null, '/Users/me/notes.sumink');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(file.write).not.toHaveBeenCalled();
+    expect(store.fileDirty).toBe(false);
+    expect(store.saveStatus).toBe('saved');
+  });
+
+  it('restoring a bound file with unwritten edits shows unsaved, a clean one saved', async () => {
+    const storage = new MemoryStorage();
+    const source = makeStore();
+    source.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    await storage.save({ json: source.serialize(), name: 'notes', updatedAt: 1, fileDirty: true, path: '/Users/me/notes.sumink' });
+    const restored = makeStore(storage);
+    expect(await restored.restoreAutosave()).toBe(true);
+    expect(restored.fileDirty).toBe(true);
+    expect(restored.hasBoundFile).toBe(true);
+    expect(restored.saveStatus).toBe('unsaved');
+
+    await storage.save({ json: source.serialize(), name: 'notes', updatedAt: 2, fileDirty: false, path: '/Users/me/notes.sumink' });
+    const clean = makeStore(storage);
+    expect(await clean.restoreAutosave()).toBe(true);
+    expect(clean.saveStatus).toBe('saved');
+
+    // An unbound draft restores as saved (to the cache) but dirty.
+    await storage.save({ json: source.serialize(), name: '', updatedAt: 3, fileDirty: true });
+    const draft = makeStore(storage);
+    expect(await draft.restoreAutosave()).toBe(true);
+    expect(draft.saveStatus).toBe('saved');
+    expect(draft.fileDirty).toBe(true);
+    expect(draft.hasBoundFile).toBe(false);
+  });
+
+  it('bumps editSeq on edits and document changes but not on quiet metadata', () => {
+    const store = makeStore();
+    const seq0 = store.editSeq;
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const seq1 = store.editSeq;
+    expect(seq1).toBeGreaterThan(seq0);
+    store.setAutoCheckState({ enabled: true, nextTag: 1, checks: [], pages: [] });
+    expect(store.editSeq).toBeGreaterThan(seq1);
+    const seq2 = store.editSeq;
+    store.markFileSaved('a', null, '/a.sumink');
+    expect(store.editSeq).toBeGreaterThan(seq2);
+    const seq3 = store.editSeq;
+    store.newBoard();
+    expect(store.editSeq).toBeGreaterThan(seq3);
   });
 });
 
@@ -434,5 +675,22 @@ describe('AppStore document metadata', () => {
     expect(restored.asks.map((a) => a.id)).toEqual([ASK_ID]);
     expect(restored.notes.map((n) => n.id)).toEqual([NOTE_ID]);
     expect(restored.context?.items[0].id).toBe('ref_1');
+  });
+});
+
+describe('status bar save indicator', () => {
+  it('only shows 已自动保存 when the edits are really in a file', () => {
+    expect(saveIndicator({ saveStatus: 'saving', fileDirty: true, hasBoundFile: true }).mode).toBe('saving');
+    expect(saveIndicator({ saveStatus: 'unsaved', fileDirty: false, hasBoundFile: false }).mode).toBe('unsaved');
+    // Bound file whose edits have not reached the disk (no writer, or not written yet).
+    expect(saveIndicator({ saveStatus: 'saved', fileDirty: true, hasBoundFile: true })).toMatchObject({ mode: 'unsaved', text: copy.status.unsavedChanges });
+    // Unbound board cached in IndexedDB only: a draft, with the explanatory tooltip.
+    expect(saveIndicator({ saveStatus: 'saved', fileDirty: true, hasBoundFile: false })).toEqual({
+      mode: 'draft',
+      text: copy.status.savedDraft,
+      title: copy.status.savedDraftHint,
+    });
+    expect(saveIndicator({ saveStatus: 'saved', fileDirty: false, hasBoundFile: true })).toMatchObject({ mode: 'saved', text: copy.status.savedLocal });
+    expect(saveIndicator({ saveStatus: 'saved', fileDirty: false, hasBoundFile: false }).mode).toBe('saved');
   });
 });

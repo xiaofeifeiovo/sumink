@@ -10,10 +10,29 @@ function nextZoom(current: number, direction: 1 | -1): number {
   return [...ZOOM_STEPS].reverse().find((z) => z < current - 1e-3) ?? ZOOM_STEPS[0];
 }
 
+export type SaveIndicatorMode = 'saving' | 'unsaved' | 'draft' | 'saved';
+
+/**
+ * What the save dot says. Green 「已自动保存」 only when the edits really are in a file (or there is
+ * nothing to save); an unbound board whose edits sit in the offline cache is a 「草稿」, and a bound
+ * file with edits not yet written is 「未保存」.
+ */
+export function saveIndicator(ui: Pick<UiSnapshot, 'saveStatus' | 'fileDirty' | 'hasBoundFile'>): {
+  mode: SaveIndicatorMode;
+  text: string;
+  title: string;
+} {
+  if (ui.saveStatus === 'saving') return { mode: 'saving', text: copy.status.savingLocal, title: copy.status.savingLocal };
+  if (ui.saveStatus === 'unsaved' || (ui.hasBoundFile && ui.fileDirty)) {
+    return { mode: 'unsaved', text: copy.status.unsavedChanges, title: copy.status.unsavedChanges };
+  }
+  if (!ui.hasBoundFile && ui.fileDirty) return { mode: 'draft', text: copy.status.savedDraft, title: copy.status.savedDraftHint };
+  return { mode: 'saved', text: copy.status.savedLocal, title: copy.status.savedLocal };
+}
+
 /** Bottom pill: zoom, counts, engine and autosave state, shortcuts. */
 export function StatusBar({ store, ui, onShowShortcuts }: { store: AppStore; ui: UiSnapshot; onShowShortcuts: () => void }) {
-  const saveText =
-    ui.saveStatus === 'saving' ? copy.status.savingLocal : ui.saveStatus === 'saved' ? copy.status.savedLocal : copy.status.unsavedChanges;
+  const save = saveIndicator(ui);
   return (
     <div className="status glass" role="status">
       <div className="status__zoom">
@@ -62,9 +81,9 @@ export function StatusBar({ store, ui, onShowShortcuts }: { store: AppStore; ui:
         {ui.engineKind === 'wasm' ? copy.status.engineReady : copy.status.engineFallback}
       </span>
 
-      <span className={`status__save status__optional status__save--${ui.saveStatus}`} title={saveText}>
+      <span className={`status__save status__optional status__save--${save.mode}`} title={save.title}>
         <span className="status__dot" aria-hidden="true" />
-        {saveText}
+        {save.text}
       </span>
 
       <button type="button" className="mini-button" aria-label={copy.actions.shortcutsHelp} title={copy.actions.shortcutsHelp} onPointerDown={keepFocus} onClick={onShowShortcuts}>

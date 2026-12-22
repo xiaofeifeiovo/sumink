@@ -314,6 +314,54 @@ fn ipc_platform_keychain_and_pending_files() {
 }
 
 #[test]
+fn ipc_clipboard_write_text_uses_injected_writer() {
+    use crate::clipboard::MemoryClipboard;
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let app = register(
+        mock_builder(),
+        test_state().with_clipboard(clipboard.clone()),
+    )
+    .build(mock_context(noop_assets()))
+    .expect("mock app builds");
+    let window = WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
+        .build()
+        .expect("mock window builds");
+
+    assert_eq!(
+        invoke(
+            &window,
+            "clipboard_write_text",
+            json!({ "text": "\\frac{a}{b}" })
+        )
+        .unwrap(),
+        Value::Null
+    );
+    assert_eq!(clipboard.last().as_deref(), Some("\\frac{a}{b}"));
+    invoke(
+        &window,
+        "clipboard_write_text",
+        json!({ "text": "$$x^2$$" }),
+    )
+    .unwrap();
+    assert_eq!(
+        clipboard.writes(),
+        vec!["\\frac{a}{b}".to_string(), "$$x^2$$".to_string()]
+    );
+    // Wrong argument name → rejected, nothing written.
+    assert!(invoke(&window, "clipboard_write_text", json!({ "value": "x" })).is_err());
+    assert_eq!(clipboard.writes().len(), 2);
+}
+
+#[test]
+fn ipc_clipboard_without_plugin_or_writer_errors_instead_of_panicking() {
+    // The mock app registers no clipboard plugin and no test writer: a clean error comes back
+    // (and the host clipboard is never touched).
+    let (_app, window) = mock_app();
+    let err = invoke(&window, "clipboard_write_text", json!({ "text": "x" })).unwrap_err();
+    assert_eq!(err, json!(crate::clipboard::CLIPBOARD_UNAVAILABLE));
+}
+
+#[test]
 fn ipc_files_and_native_pdf() {
     let (_app, window) = mock_app();
     let dir = scratch("files");

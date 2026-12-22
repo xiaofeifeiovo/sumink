@@ -295,6 +295,15 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
     revealInFolder: (path: string) => ipc.invoke<void>('reveal_in_folder', { path }),
     setMenuItemEnabled: (action: MenuAction, enabled: boolean) => ipc.invoke<void>('menu_set_enabled', { action, enabled }),
 
+    async writeClipboardText(text: string) {
+      try {
+        await ipc.invoke<void>('clipboard_write_text', { text });
+      } catch (error) {
+        console.warn('[sumink] native clipboard failed, using the webview', error);
+        await web.writeClipboardText(text);
+      }
+    },
+
     subscribeNativeDrop(handler: (event: NativeDropEvent) => void) {
       let disposed = false;
       const unlisteners: Array<() => void> = [];

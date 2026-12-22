@@ -6,6 +6,7 @@
 //! CORS-free OpenAI proxy and file commands, and answers the ACP/bridge commands with a clean
 //! "unsupported" result.
 
+pub mod clipboard;
 mod commands;
 pub mod files;
 pub mod keychain;
@@ -17,6 +18,7 @@ pub mod references;
 
 #[cfg(desktop)]
 use sumink_bridge::BridgeStatusDto;
+use clipboard::ClipboardWriter;
 use keychain::SecretStore;
 use serde::Serialize;
 use std::{
@@ -86,6 +88,9 @@ pub struct AppState {
     #[cfg(desktop)]
     pub bridge: tokio::sync::Mutex<Option<sumink_bridge::BridgeHandle>>,
     pub keychain: Arc<dyn SecretStore>,
+    /// Clipboard override (tests install a [`clipboard::MemoryClipboard`]); `None` → the
+    /// `tauri-plugin-clipboard-manager` system clipboard.
+    pub clipboard: Option<Arc<dyn ClipboardWriter>>,
     /// `.sumink` / legacy `.inkboard` files opened before the frontend drained the queue (CLI args, Finder launch).
     pub pending_open_files: Mutex<Vec<String>>,
     /// Set by the first `take_pending_open_files`: from then on opens go out as events.
@@ -104,9 +109,16 @@ impl AppState {
             #[cfg(desktop)]
             bridge: tokio::sync::Mutex::new(None),
             keychain,
+            clipboard: None,
             pending_open_files: Mutex::new(Vec::new()),
             frontend_ready: AtomicBool::new(false),
         }
+    }
+
+    /// Routes `clipboard_write_text` to `writer` instead of the system clipboard (tests).
+    pub fn with_clipboard(mut self, writer: Arc<dyn ClipboardWriter>) -> Self {
+        self.clipboard = Some(writer);
+        self
     }
 
     /// Queues `paths` until the frontend has drained the queue once; afterwards returns them so
@@ -251,13 +263,16 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>, state: AppState) -> taur
             commands::resolve_reference_path,
             commands::reveal_in_folder,
             commands::menu_set_enabled,
+            commands::clipboard_write_text,
         ])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = register(
-        tauri::Builder::default().plugin(tauri_plugin_dialog::init()),
+        tauri::Builder::default()
+            .plugin(tauri_plugin_dialog::init())
+            .plugin(tauri_plugin_clipboard_manager::init()),
         AppState::new(keychain::platform_store()),
     )
     .setup(|app| {

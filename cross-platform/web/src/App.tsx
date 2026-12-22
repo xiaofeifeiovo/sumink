@@ -6,7 +6,7 @@ import { AppStore } from './model/store';
 import { emptyBoard } from './model/board';
 import { browserStorage } from './model/preferences';
 import { createDocumentStorage } from './model/storage';
-import { baseName, isBoardFileName, pickFilesWithInput, type FileHandleLike } from './model/fileIO';
+import { baseName, isBoardFileName, pickFilesWithInput, writeBoardToHandle, type FileHandleLike } from './model/fileIO';
 import {
   WEB_PLATFORM_INFO,
   fileNameOfPath,
@@ -187,11 +187,52 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
 
   // MARK: Documents
 
-  /** Replacing a board with unsaved, non-empty content asks first. */
-  const confirmDiscard = useCallback(
-    () => store.snapshot().isEmpty || !store.fileDirty || window.confirm(copy.actions.confirmClearBoard),
-    [store],
-  );
+  // Autosave writes edits back into the bound file (desktop path / writable File System Access
+  // handle) — never through a dialog or a download.
+  useEffect(() => {
+    store.setAutoSaveFile(async (target) => {
+      if (platformInfo.supportsNativeFiles && target.path) {
+        const saved = await adapter.saveBoardFile({
+          path: target.path,
+          handle: null,
+          suggestedName: target.suggestedName,
+          content: target.content,
+          saveAs: false,
+        });
+        if (!saved) throw new Error(copy.status.unsavedChanges);
+        return;
+      }
+      if (!platformInfo.supportsNativeFiles && target.handle?.createWritable) {
+        await writeBoardToHandle(target.content, target.handle);
+        return;
+      }
+      throw new Error(copy.status.unsavedChanges);
+    });
+    return () => store.setAutoSaveFile(null);
+  }, [store, adapter, platformInfo.supportsNativeFiles]);
+
+  /** True while a 新建 / 打开 is deciding whether the current board may be replaced. */
+  const discarding = useRef(false);
+
+  /**
+   * Replacing the document (新建 / 打开 / 拖入画板): a bound file first gets its pending edits
+   * written; whatever is still not in a file (unbound draft, failed write) asks before it is
+   * dropped — that cannot be undone, unlike 清空画布. Resolves false when the user declines or
+   * another replacement is already deciding (rapid ⌘N ⌘N).
+   */
+  const confirmDiscard = useCallback(async (): Promise<boolean> => {
+    if (discarding.current) return false;
+    discarding.current = true;
+    try {
+      if (store.hasBoundFile && (store.fileDirty || store.saveStatus !== 'saved')) await store.flushAutosave();
+      const snap = store.snapshot();
+      const empty = !snap.hasExportableContent && !snap.hasContext && snap.askCount === 0;
+      if (empty || !store.fileDirty) return true;
+      return window.confirm(copy.actions.confirmDiscardChanges);
+    } finally {
+      discarding.current = false;
+    }
+  }, [store]);
 
   const loadText = useCallback(
     (text: string, fileName: string, handle: FileHandleLike | null, path: string | null = null) => {
@@ -214,7 +255,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   /** Desktop: a `.sumink` (or legacy `.inkboard`) opened from Finder / Explorer (double-click, 打开方式, drag onto the icon). */
   const openPath = useCallback(
     async (path: string) => {
-      if (!confirmDiscard()) return;
+      if (!(await confirmDiscard())) return;
       try {
         const file = await adapter.readBoardPath(path);
         loadText(file.content, file.name, null, file.path || path);
@@ -268,7 +309,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     async (files: File[], center?: Point) => {
       const board = files.find((f) => isBoardFileName(f.name));
       if (board) {
-        if (!confirmDiscard()) return;
+        if (!(await confirmDiscard())) return;
         if (!loadText(await board.text(), board.name, null)) return;
       }
       const images = files.filter(isImageFile);
@@ -281,7 +322,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
 
   /** A blank `.sumink` written at once to a folder the user picks (in-memory board bound to it). */
   const newInFolder = useCallback(async () => {
-    if (!confirmDiscard()) return;
+    if (!(await confirmDiscard())) return;
     try {
       const content = store.engine.encodeSuminkJson(emptyBoard(), undefined, {});
       const saved = await adapter.createBoardFile({
@@ -325,7 +366,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
           refDir = folder.path ? dirOf(folder.path) : null;
           attach = () => ai.attachReferenceFolder(folder);
         }
-        if (!confirmDiscard()) return;
+        if (!(await confirmDiscard())) return;
         const name = suggestBoardNameFromRef(refName);
         if (platformInfo.supportsNativeFiles) {
           const saved = await adapter.createBoardFile({
@@ -337,7 +378,8 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
           store.newBoard();
           store.markFileSaved(baseName(saved.name), null, saved.path || null);
           await attach();
-          // Write the attached context into the new file at once.
+          // Write the attached context into the new file at once (after any autosave in flight).
+          await store.waitForAutosave();
           const again = await adapter.saveBoardFile({ path: store.filePath, handle: null, suggestedName: saved.name, content: store.serialize(), saveAs: false });
           if (again) store.markFileSaved(baseName(again.name), null, again.path || null);
           store.toast(copy.reference.toasts.createdFromRef(saved.name), 'success');
@@ -352,6 +394,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         togglePanel(true);
       } catch (error) {
         console.error('[sumink] new from reference failed', error);
+        if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();
         store.toast(errorText(error), 'error');
       }
     },
@@ -360,13 +403,13 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
 
   const actions = useMemo<AppActions>(
     () => ({
-      newBoard: () => {
-        if (confirmDiscard()) store.newBoard();
+      newBoard: async () => {
+        if (await confirmDiscard()) store.newBoard();
       },
       newInFolder: () => void newInFolder(),
       newFromReference: () => setNewRefOpen(true),
       openFile: async () => {
-        if (!confirmDiscard()) return;
+        if (!(await confirmDiscard())) return;
         try {
           const file = await adapter.openBoardFile();
           if (file) loadText(file.content, file.name, (file.handle as FileHandleLike | undefined) ?? null, file.path || null);
@@ -376,6 +419,8 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         }
       },
       saveFile: async (saveAs: boolean) => {
+        // Never race an autosave writing the same file: drop the debounced pass, finish the running one.
+        await store.waitForAutosave();
         try {
           const result = await adapter.saveBoardFile({
             path: store.filePath,
@@ -384,11 +429,15 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
             content: store.serialize(),
             saveAs,
           });
-          if (!result) return;
+          if (!result) {
+            if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();
+            return;
+          }
           store.markFileSaved(baseName(result.name), (result.handle as FileHandleLike | undefined) ?? null, result.path || null);
           store.toast(copy.toasts.savedFile(result.name), 'success');
         } catch (error) {
           console.error('[sumink] save failed', error);
+          if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();
           store.toast(errorText(error), 'error');
         }
       },

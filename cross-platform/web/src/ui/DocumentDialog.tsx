@@ -15,14 +15,10 @@ export function DocumentDialog({ ai }: { ai: AiController }) {
   const close = useCallback(() => ai.closeDocumentResult(), [ai]);
   const strings = copy.ai.documentDialog;
 
+  // Native clipboard on Tauri (+ browser fallbacks); a failure shows 「复制失败」.
   const copyMarkdown = async () => {
     if (!entry) return;
-    try {
-      await navigator.clipboard.writeText(entry.result.markdown);
-      ai.store.toast(copy.toasts.markdownCopied, 'success');
-    } catch (error) {
-      ai.store.toast(copy.toasts.aiRequestFailed(String(error)), 'error');
-    }
+    await ai.copyText(entry.result.markdown, copy.toasts.markdownCopied);
   };
 
   const download = async () => {

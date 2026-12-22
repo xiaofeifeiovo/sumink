@@ -6,6 +6,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 #[cfg(desktop)]
 use tauri::Manager;
@@ -115,15 +116,29 @@ pub fn read_text_file(path: &Path) -> Result<NativeFile, String> {
     })
 }
 
+/// Per-process counter that keeps concurrent writes to the same target on distinct temp files.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hidden, unique temporary sibling of `path` (`.{name}.{pid}-{seq}.sumink-tmp`).
+fn temp_sibling(dir: &Path, path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".{}.{}-{seq}.sumink-tmp",
+        file_name(path),
+        std::process::id()
+    ))
+}
+
 /// Writes through a hidden temporary sibling and renames it over the target, so a crash or full
-/// disk never leaves a half-written board behind.
+/// disk never leaves a half-written board behind. Every call uses its own temp file, so an
+/// autosave and a manual save racing on the same board can never clobber each other's bytes.
 pub fn write_bytes_file(path: &Path, bytes: &[u8]) -> Result<SavedFile, String> {
     let fail = |e: std::io::Error| format!("无法写入「{}」：{e}", file_name(path));
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp = dir.join(format!(".{}.sumink-tmp", file_name(path)));
+    let tmp = temp_sibling(dir, path);
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -406,6 +421,49 @@ mod tests {
         assert!(write_text_file(&dir.join("不存在的目录").join("x.md"), "x").is_err());
         assert!(save_sibling_markdown(Path::new(""), "x").is_err());
         fs::remove_dir_all(scratch("rw")).unwrap();
+    }
+
+    #[test]
+    fn temp_siblings_are_unique_and_concurrent_writes_leave_no_leftovers() {
+        let dir = scratch("concurrent");
+        let board = dir.join("并发.sumink");
+        let a = temp_sibling(&dir, &board);
+        let b = temp_sibling(&dir, &board);
+        assert_ne!(a, b);
+        for tmp in [&a, &b] {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(".并发.sumink."), "{name}");
+            assert!(name.ends_with(".sumink-tmp"), "{name}");
+            assert!(!is_board_path(tmp));
+        }
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let board = board.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        write_text_file(&board, &format!("{{\"writer\":{i},\"pass\":{j}}}"))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // Whatever writer won last, the board is one complete payload — never interleaved bytes.
+        let content = fs::read_to_string(&board).unwrap();
+        assert!(
+            content.starts_with("{\"writer\":") && content.ends_with('}'),
+            "{content}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".sumink-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

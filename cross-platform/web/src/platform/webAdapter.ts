@@ -41,6 +41,58 @@ export interface WebEnvironment {
   maxTouchPoints: number;
   share?: (data: { files?: File[]; title?: string }) => Promise<void>;
   canShare?: (data: { files?: File[] }) => boolean;
+  /** Async Clipboard API (`navigator.clipboard.writeText`), when exposed. */
+  clipboardWriteText?: (text: string) => Promise<void>;
+  /** Legacy fallback: copies through a hidden `<textarea>`; false when the browser refused. */
+  execCopy?: (text: string) => boolean;
+}
+
+/**
+ * `document.execCommand('copy')` through an off-screen read-only `<textarea>` — works where the
+ * async Clipboard API is missing or refused (insecure origins, some WebViews). Focus and the
+ * page's text selection are restored afterwards.
+ */
+export function execCommandCopy(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') return false;
+  const active = (document.activeElement as HTMLElement | null) ?? null;
+  const selection = typeof document.getSelection === 'function' ? document.getSelection() : null;
+  const ranges: Range[] = [];
+  if (selection) for (let i = 0; i < selection.rangeCount; i += 1) ranges.push(selection.getRangeAt(i));
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.setAttribute('aria-hidden', 'true');
+  area.style.position = 'fixed';
+  area.style.top = '0';
+  area.style.left = '-9999px';
+  area.style.opacity = '0';
+  area.style.pointerEvents = 'none';
+  document.body.appendChild(area);
+  let ok = false;
+  try {
+    area.focus({ preventScroll: true });
+    area.select();
+    area.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    area.remove();
+    if (selection) {
+      try {
+        selection.removeAllRanges();
+        for (const range of ranges) selection.addRange(range);
+      } catch {
+        // The old selection may no longer be valid.
+      }
+    }
+    try {
+      if (active && active !== document.body && typeof active.focus === 'function') active.focus({ preventScroll: true });
+    } catch {
+      // Ignore.
+    }
+  }
+  return ok;
 }
 
 export interface WebAdapterOptions {
@@ -62,6 +114,8 @@ function browserEnvironment(): WebEnvironment {
     maxTouchPoints: nav.maxTouchPoints ?? 0,
     share: typeof nav.share === 'function' ? (data) => nav.share(data) : undefined,
     canShare: typeof nav.canShare === 'function' ? (data) => nav.canShare!(data) : undefined,
+    clipboardWriteText: typeof nav.clipboard?.writeText === 'function' ? (text) => nav.clipboard.writeText(text) : undefined,
+    execCopy: execCommandCopy,
   };
 }
 
@@ -224,5 +278,19 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
     revealInFolder: () => unsupported('file paths'),
     subscribeNativeDrop: () => () => undefined,
     setMenuItemEnabled: async () => undefined,
+
+    async writeClipboardText(text: string) {
+      let apiError: unknown = null;
+      if (env.clipboardWriteText) {
+        try {
+          await env.clipboardWriteText(text);
+          return;
+        } catch (error) {
+          apiError = error; // Refused (permissions, no focus, WebView policy): try the legacy path.
+        }
+      }
+      if (env.execCopy?.(text)) return;
+      throw apiError instanceof Error ? apiError : new Error('clipboard unavailable');
+    },
   };
 }

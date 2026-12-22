@@ -24,7 +24,7 @@ cargo check -p sumink-wasm --target wasm32-unknown-unknown
 cd cross-platform/web
 npm run build:wasm           # 编译 crates/sumink-wasm -> web/src/wasm/pkg（全新检出或改 Rust core/wasm 后必跑）
 npm run typecheck            # TypeScript 类型检查
-npm test                     # Vitest 全量测试（23 个测试文件：几何/WASM Golden、状态、压感、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
+npm test                     # Vitest 全量测试（23 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
 npm run build                # tsc + vite build -> web/dist
 npm run dev                  # 本地 Web / PWA 开发服务器
 ```
@@ -60,6 +60,7 @@ npm run build                    # 生成当前桌面平台的默认安装包
 - **测试依赖与兼容约束**：
   - 仓库已跟踪的 5 份 `test/*.inkboard`（`未命名`、`test`、`多元统计分析`、`FNO`、`指数函数线性组合表示幂函数`）与 `cross-platform/golden/fixtures/*.json` 是 Rust（`sumink-core`、`sumink-wasm`、`sumink-desktop`）和 Web（`wasmGolden.test.ts`、`suminkJson.test.ts`）测试直接读取的回归样本（同时验证 `.inkboard` 向下兼容），不要删除或破坏。
   - 文件格式约定：**新建与保存默认使用 `.sumink`**，但所有打开入口（`tauri.conf.json` 文件关联、`files.rs` `BOARD_EXTENSIONS` / `is_board_path`、`fileIO.ts`、`CanvasStage.tsx` 拖放、PWA `manifest.webmanifest`）必须持续兼容 `.inkboard`。
+  - 测试不得读写本机真实剪贴板或钥匙串：Rust 侧用 `AppState::with_clipboard` 注入 `MemoryClipboard`（钥匙串同理注入 `MemorySecretStore`），Web 侧经 `WebEnvironment` 的 `clipboardWriteText` / `execCopy` 注入。
   - `sumink-acp` 的离线测试通过 `/usr/bin/python3` 启动 `cross-platform/crates/sumink-acp/tests/fixtures/mock_agent.py`，不联网。
   - 改动 `crates/sumink-core` 或 `crates/sumink-wasm` 后，如要在 Web 侧生效或跑 `wasmGolden.test.ts` / `stage2.test.ts`，必须在 `cross-platform/web` 重新执行 `npm run build:wasm`。
   - 修改分块时，用合成笔画断言每个块的类型和笔画归属。覆盖分式与带上下限的积分、后补笔画、以对齐等号开头的续行，以及孤立点击对行间距的影响。本机如有未跟踪的 `test/none.inkboard` 可用于回放实际书写顺序，但仓库测试不得依赖未跟踪文件，应能在全新检出时独立运行。
@@ -98,7 +99,8 @@ gh run watch "$run_id" --exit-status &&
 
 - **应用标识与钥匙串**：Bundle ID / macOS `codesign --identifier` 为 `local.sumink.crossplatform`；桌面端系统钥匙串服务名为 `local.sumink.crossplatform.api-key`（`keychain.rs`）。
 - **文稿类型与兼容**：主扩展名 `.sumink`（MIME `application/x-sumink+json`，macOS UTI `local.sumink.board`），向下兼容打开 `.inkboard`（`application/x-inkboard+json`）；`version: 2` 顶层可选扩展包含 `asks`（局部提问记录）、`notes`（画布便签）与 `context`（参考资料上下文与面板状态）。
-- **Tauri 事件、IPC 与压感桥接**：桌面端向 WebView 发送 `sumink://open-file` 与 `sumink://menu-action`（19 项 `MenuAction`，见 `menu.rs` / `platform/types.ts`，含 `new-in-folder`、`new-from-reference`、`toggle-reference-panel`、`ask-selection`、`ask-history`），并监听 Tauri 原生拖放事件（`tauri://drag-enter|over|drop|leave`，支持 `.sumink`/`.inkboard`、参考资料与本地图片经 `read_image_bytes` 插入画布）；新增参考资料/沙箱/图片/菜单 IPC（`pick_reference_files`、`pick_reference_folder`、`scan_reference_sources`、`read_reference_bytes`、`read_image_bytes`、`create_board_file`、`suggest_board_name`、`prepare_acp_sandbox`、`cleanup_acp_sandbox`、`compute_relative_path`、`resolve_reference_path`、`reveal_in_folder`、`menu_set_enabled`）；macOS 原生压感推送全局对象 `window.__SUMINK_NATIVE_PRESSURE__`。
+- **Tauri 事件、IPC 与压感桥接**：桌面端向 WebView 发送 `sumink://open-file` 与 `sumink://menu-action`（19 项 `MenuAction`，见 `menu.rs` / `platform/types.ts`，含 `new-in-folder`、`new-from-reference`、`toggle-reference-panel`、`ask-selection`、`ask-history`），并监听 Tauri 原生拖放事件（`tauri://drag-enter|over|drop|leave`，支持 `.sumink`/`.inkboard`、参考资料与本地图片经 `read_image_bytes` 插入画布）；参考资料/沙箱/图片/菜单/剪贴板 IPC（`pick_reference_files`、`pick_reference_folder`、`scan_reference_sources`、`read_reference_bytes`、`read_image_bytes`、`create_board_file`、`suggest_board_name`、`prepare_acp_sandbox`、`cleanup_acp_sandbox`、`compute_relative_path`、`resolve_reference_path`、`reveal_in_folder`、`menu_set_enabled`、`clipboard_write_text`）；macOS 原生压感推送全局对象 `window.__SUMINK_NATIVE_PRESSURE__`。
+- **新增 IPC 或插件时的同步点**：命令实现在 `commands.rs`，在 `lib.rs` 的 `generate_handler!` 注册，由 `web/src/platform/tauriAdapter.ts` 调用（接口在 `platform/types.ts`，浏览器实现在 `webAdapter.ts`），并登记到 `contracts/STAGE3_CONTRACT.md`；插件还需在 `lib.rs` 的 `run()` 中注册，权限写入 `capabilities/default.json`（现有 `core:default`、`dialog:default`、`clipboard-manager:allow-write-text`）。
 - **Web 本地存储、构建打包与离线缓存**：`localStorage` 键前缀 `sumink.*`（偏好 `sumink.tools.*` / `sumink.canvas.*` / `sumink.layout.*` / `sumink.input.*`、AI 配置 `sumink.ai.v2.config` / `catalogs`、Web 密钥 `sumink.secret.*`、本机已授权参考路径 `sumink.references.authorized`）；IndexedDB 库名 `sumink`（v3，含 `documents`、`references`、`pdfRenders` 三个 store）；`cross-platform/web/vite.config.ts` 的 `pdfjsAssets` 插件在开发与构建期将 `pdfjs-dist` 的 `cmaps` / `standard_fonts` / `wasm` / `iccs` 本地零 CDN 复制至 `pdfjs/` 并生成 `sw-manifest.json`；Service Worker 缓存 `sumink-shell-v2`（安装期预缓存 `sw-manifest.json` 构建产物及 `pdf.worker`，运行期按需缓存 `pdfjs/` 静态资源）。
 - **外部元数据与沙箱**：PDF `/Creator (Sumink)`；ACP `clientInfo.name = "Sumink"`，默认隔离目录 `$TMPDIR/Sumink-ACP`，每文档只读参考资料沙箱位于 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/`（仅桌面本地 ACP 可用，Bridge 远程调用强制剥离 `sandboxDir`）；Companion Bridge 服务名 `Sumink Bridge`。
 
@@ -130,15 +132,22 @@ gh run watch "$run_id" --exit-status &&
     3. macOS 浏览器下 WebKit 私有 Force Touch 事件（`webkitmouseforcewillbegin` / `webkitmouseforcedown` / `webkitmouseforcechanged` / `webkitmouseforceup`），曲线与参考实现一致（轻按 `0.25..0.85`，重按 `0.85..1.0`）；
     4. 普通鼠标回退固定 `0.6`。
 - `model/`：画板快照撤销栈（`history.ts`）、状态管理（`store.ts`，含不进撤销栈的 `asks` / `notes` / `context` / `autoCheck`）、文件读写与 `.sumink`/`.inkboard` 兼容（`fileIO.ts`）、工具与偏好持久化（`tools.ts` / `preferences.ts`）、IndexedDB 离线文档存储（`storage.ts`）；配合 `canvas/noteRasterizer.ts` 为导出 PDF / 整板 PNG 提供 WebKit 双级兜底便签光栅化（SVG `<foreignObject>` → 纯 Canvas 2D 降级，仅注入临时导出快照而不写回 `images`）。
+- 自动保存（`model/store.ts` + `App.tsx`），改动文档读写时须保持：
+  - `hasBoundFile` 为真（桌面端有 `filePath`，或浏览器持有带 `createWritable` 的文件句柄）时，编辑经约 600 ms 防抖写回原文件，同时更新 IndexedDB 副本；否则只写 IndexedDB，`fileDirty` 保持为真。文件写入函数由 `App.tsx` 通过 `setAutoSaveFile` 注入，不得弹出对话框或触发下载，写入失败必须抛错。
+  - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。
+  - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入）前先 `await confirmDiscard()`。
+  - 状态栏文案由 `ui/StatusBar.tsx` 的 `saveIndicator` 决定：「已自动保存」只用于内容已写入文件或没有待保存内容，仅存于缓存的未绑定画板显示「草稿已暂存」。浏览器文件句柄不持久化，刷新页面后画板恢复为未绑定状态。
 - `ai/`：五大独立 AI 模块（`AI_MODULES`: `ask` 局部提问、`formula` 选区转 LaTeX、`document` 全局转换、`segmentation` 分块识别、`check` 自动检查），涵盖配置与路由（`settings.ts` / `openai.ts` / `acp.ts` / `bridgeClient.ts`）、离屏渲染（`render.ts`）、局部提问并发调度（`askManager.ts`）、参考资料 L0/L1/L2 存储与 PDF 懒加载（`referenceStore.ts` / `pdfLoader.ts`，依赖本地打包的 `pdfjs-dist`）、OpenAI 有界只读工具循环（`toolHarness.ts`，内置 `list_refs`/`get_outline`/`search_text`/`read_text_slice`/`render_pdf_page` 5 工具，服务拒绝 `tools` 时自动降级）、转写与自动检查调度（`transcriber.ts` / `autoChecker.ts` / `writingTracker.ts` / `controller.ts`）。
-- `platform/`：平台适配器（`webAdapter.ts` / `tauriAdapter.ts` / `idb.ts` / `referenceCache.ts` / `webReferences.ts`），统一文件存取、参考资料读写与沙箱、原生拖放、系统钥匙串、原生菜单事件、OpenAI 代理、ACP 与 Bridge 调用。
+- `platform/`：平台适配器（`webAdapter.ts` / `tauriAdapter.ts` / `idb.ts` / `referenceCache.ts` / `webReferences.ts`），统一文件存取、参考资料读写与沙箱、原生拖放、系统钥匙串、原生菜单事件、剪贴板、OpenAI 代理、ACP 与 Bridge 调用。所有复制按钮都走 `writeClipboardText`（有 `AiController` 时用 `ai.copyText`，自带成功 / 失败提示），不要直接调用 `navigator.clipboard`：Tauri WebView 可能拒绝它。Tauri 端调用原生 `clipboard_write_text`，失败再回退到浏览器实现；浏览器端先用 Clipboard API，再回退 `execCommand('copy')`。
 - `ui/`：`.app-shell` / `.canvas-workspace` 分屏布局（弹窗以画布工作区边界夹取、不遮盖参考面板；面板切换/调宽时同步刷新 `input.measure()`）、工具栏分体下拉按钮、防误触开关、选区操作胶囊与淡紫匀速流光层（`AskLayer.tsx`）、轻提问框与回答浮窗（`AskComposer.tsx` / `AskPopover.tsx`）、问答记录（`AskHistoryPanel.tsx`）、画布便签层（`NotesLayer.tsx`）、公式 MathML 预览气泡（`LatexPreviewPopover.tsx`）、左/右可切换且可调宽折叠的参考资料分屏面板与胶囊（`ReferencePanel.tsx` / `ReferenceCapsule.tsx`）、基于 `markdown-it`（禁用 raw HTML）+ 原生 MathML 的安全排版（`markdownMath.ts`）、设置弹窗、自动检查详情、中文文案契约（`copyTypes.ts` / `copy.ts`）。
 
 ### 3. Tauri v2 壳层（`cross-platform/apps/tauri/`）
 
 - `src-tauri/src/`：
-  - `lib.rs` / `commands.rs` / `files.rs` / `references.rs` / `keychain.rs` / `menu.rs`：桌面端（macOS / Windows / Linux）链接 `sumink-core`、`sumink-acp`、`sumink-bridge` 与 OS 钥匙串，支持 `.sumink` / `.inkboard` 文件关联（`BOARD_EXTENSIONS`）、同目录 `.md` 落盘、原生菜单与动态启用态、参考资料安全扫描（`pdf`/`md`/`markdown`/`txt`/`tex`，跳过符号链接并限制深度/文件数/体积）、只读沙箱（退出时自动清理）、相对路径解析、原生图片读取（`read_image_bytes`）与原生 PDF 导出；移动端（iOS / Android）自动裁剪桌面能力。
+  - `lib.rs` / `commands.rs` / `files.rs` / `references.rs` / `keychain.rs` / `menu.rs` / `clipboard.rs`：桌面端（macOS / Windows / Linux）链接 `sumink-core`、`sumink-acp`、`sumink-bridge` 与 OS 钥匙串，支持 `.sumink` / `.inkboard` 文件关联（`BOARD_EXTENSIONS`）、同目录 `.md` 落盘、原生菜单与动态启用态、参考资料安全扫描（`pdf`/`md`/`markdown`/`txt`/`tex`，跳过符号链接并限制深度/文件数/体积）、只读沙箱（退出时自动清理）、相对路径解析、原生图片读取（`read_image_bytes`）与原生 PDF 导出；移动端（iOS / Android）自动裁剪桌面能力。
   - 打开和保存文件复用 `files.rs` 的 `file_dialog`。设置父窗口（`set_parent`）和恢复最小化窗口（`unminimize`）只在 `#[cfg(desktop)]` 内调用；移动端通过系统文件选择器处理。
+  - 写用户文件（文稿、Markdown、PNG、PDF）统一走 `files.rs` 的 `write_bytes_file`：先写同目录隐藏临时文件 `.{文件名}.{pid}-{序号}.sumink-tmp`，再重命名覆盖目标。每次写入使用独立的临时文件名，避免自动保存与手动保存互相覆盖。
+  - `clipboard.rs` 定义可注入的 `ClipboardWriter`，正式运行时使用 `tauri-plugin-clipboard-manager`，桌面端与移动端均可用。
   - `pressure.rs`（仅 `#[cfg(target_os = "macos")]`）：通过 `objc2-app-kit` 注册主线程 `NSEvent` 本地事件监听（`LeftMouseDown/Dragged/Up`、`TabletPoint`、`TabletProximity`、`Pressure`、`MouseCancelled`），仅按事件类型安全读取合法属性并过滤主窗口；在事件送达 `WKWebView` 前直接调用 `WKWebView::evaluateJavaScript_completionHandler` 同步推送 `window.__SUMINK_NATIVE_PRESSURE__`（变化阈值 `0.004`，普通鼠标拖动零开销；抬笔保留末值与 `down: false` 供尾帧平滑过渡）。
 
 ## 详细设计文档

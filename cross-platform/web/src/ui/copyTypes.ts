@@ -79,6 +79,7 @@ export interface AppCopy {
     deleteSelected: string;
     clearBoard: string;
     confirmClearBoard: string;
+    confirmDiscardChanges: string;
     resetZoom: string;
     zoomIn: string;
     zoomOut: string;
@@ -109,6 +110,8 @@ export interface AppCopy {
     engineLoading: string;
     engineError: string;
     savedLocal: string;
+    savedDraft: string;
+    savedDraftHint: string;
     savingLocal: string;
     unsavedChanges: string;
     strokesCount: (count: number) => string;
@@ -144,6 +147,7 @@ export interface AppCopy {
     bridgeStarted: (url: string) => string;
     bridgeStopped: string;
     tokenCopied: string;
+    copyFailed: string;
     palmRejectionOn: string;
     palmRejectionOff: string;
   };

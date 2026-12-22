@@ -384,6 +384,13 @@ export interface PlatformAdapter {
   subscribeNativeDrop(handler: (event: NativeDropEvent) => void): () => void;
   /** Enables / disables a native menu item (e.g. 「选区转 LaTeX」 follows the selection). */
   setMenuItemEnabled(action: MenuAction, enabled: boolean): Promise<void>;
+
+  /**
+   * Plain text onto the system clipboard (Tauri: native `clipboard_write_text`, since WKWebView /
+   * WebView2 may refuse `navigator.clipboard`; browser: async Clipboard API, then a hidden
+   * `<textarea>` + `execCommand('copy')`). Rejects when nothing could be copied.
+   */
+  writeClipboardText(text: string): Promise<void>;
 }
 
 /** Thrown by an adapter for a capability its runtime does not have (e.g. ACP in a browser). */

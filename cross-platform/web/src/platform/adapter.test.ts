@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AISettingsStore, CONFIG_KEY } from '../ai/settings';
 import { baseName, isBoardFileName, normalizeSuminkFileName } from '../model/fileIO';
 import { createPlatformAdapter, platform, resolvePlatformInfo, setPlatformAdapter, WEB_PLATFORM_INFO } from './index';
@@ -14,7 +14,7 @@ import {
   type NativeDropEvent,
   type PlatformInfoDto,
 } from './types';
-import { SECRET_PREFIX, createWebAdapter, detectMobileOs, type WebEnvironment } from './webAdapter';
+import { SECRET_PREFIX, createWebAdapter, detectMobileOs, execCommandCopy, type WebEnvironment } from './webAdapter';
 import { folderFromRelativePaths, importWebReferenceFiles } from './webReferences';
 
 class MemoryKV {
@@ -66,6 +66,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 afterEach(() => {
   delete (globalThis as { window?: unknown }).window;
   setPlatformAdapter(null);
+  vi.restoreAllMocks();
 });
 
 describe('runtime detection', () => {
@@ -573,5 +574,112 @@ describe('reference material: browser import', () => {
     await adapter.cleanupAcpSandbox('abc');
     expect(await adapter.computeRelativePath('/a/b.sumink', '/a/c.pdf')).toBeNull();
     expect(await adapter.resolveReferencePath('/a/b.sumink', 'c.pdf', '/a/c.pdf')).toBeNull();
+  });
+});
+
+describe('clipboard (复制 buttons)', () => {
+  const desktopEnv: WebEnvironment = { userAgent: 'Mozilla/5.0 (Macintosh)', maxTouchPoints: 0 };
+
+  it('Tauri writes through the native clipboard_write_text command', async () => {
+    const webCopies: string[] = [];
+    const web = { ...createWebAdapter({ storage: null, env: { ...desktopEnv, clipboardWriteText: async (t) => void webCopies.push(t) } }) };
+    const { ipc, calls } = fakeIpc(desktopInfo, { clipboard_write_text: () => null });
+    const adapter = createTauriAdapter({ ipc, fallback: web });
+    await adapter.writeClipboardText('\\frac{a}{b}');
+    expect(calls).toEqual([{ command: 'clipboard_write_text', args: { text: '\\frac{a}{b}' } }]);
+    expect(webCopies).toEqual([]);
+  });
+
+  it('Tauri falls back to the webview clipboard when the native command fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const webCopies: string[] = [];
+    const web = createWebAdapter({ storage: null, env: { ...desktopEnv, clipboardWriteText: async (t) => void webCopies.push(t) } });
+    const { ipc } = fakeIpc(desktopInfo, {
+      clipboard_write_text: () => {
+        throw new Error('plugin missing');
+      },
+    });
+    await createTauriAdapter({ ipc, fallback: web }).writeClipboardText('$x^2$');
+    expect(webCopies).toEqual(['$x^2$']);
+
+    // Both fail → the caller sees the rejection (and can show 「复制失败」).
+    const broken = createWebAdapter({ storage: null, env: { ...desktopEnv, execCopy: () => false } });
+    await expect(createTauriAdapter({ ipc, fallback: broken }).writeClipboardText('x')).rejects.toThrow();
+  });
+
+  it('web uses navigator.clipboard first, then execCommand(copy) when it is missing or refused', async () => {
+    const legacy: string[] = [];
+    const execCopy = (t: string) => {
+      legacy.push(t);
+      return true;
+    };
+    const api: string[] = [];
+    await createWebAdapter({ storage: null, env: { ...desktopEnv, clipboardWriteText: async (t) => void api.push(t), execCopy } }).writeClipboardText('a');
+    expect(api).toEqual(['a']);
+    expect(legacy).toEqual([]);
+
+    const refused = createWebAdapter({
+      storage: null,
+      env: { ...desktopEnv, clipboardWriteText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')), execCopy },
+    });
+    await refused.writeClipboardText('b');
+    expect(legacy).toEqual(['b']);
+
+    await createWebAdapter({ storage: null, env: { ...desktopEnv, execCopy } }).writeClipboardText('c');
+    expect(legacy).toEqual(['b', 'c']);
+
+    const nothing = createWebAdapter({
+      storage: null,
+      env: { ...desktopEnv, clipboardWriteText: () => Promise.reject(new Error('denied')), execCopy: () => false },
+    });
+    await expect(nothing.writeClipboardText('d')).rejects.toThrow('denied');
+    await expect(createWebAdapter({ storage: null, env: desktopEnv }).writeClipboardText('e')).rejects.toThrow('clipboard unavailable');
+  });
+
+  it('execCommandCopy copies through a temporary textarea and restores focus and selection', () => {
+    expect(execCommandCopy('x')).toBe(false); // no document in Node
+
+    const appended: Array<{ value: string; removed: boolean }> = [];
+    const focused: string[] = [];
+    const range = { id: 'r1' };
+    const restored: unknown[] = [];
+    const button = { focus: () => focused.push('button') };
+    const fakeDocument = {
+      body: {
+        appendChild: (el: { value: string; removed: boolean }) => appended.push(el),
+      },
+      activeElement: button,
+      getSelection: () => ({
+        rangeCount: 1,
+        getRangeAt: () => range,
+        removeAllRanges: () => restored.splice(0),
+        addRange: (r: unknown) => restored.push(r),
+      }),
+      createElement: () => {
+        const el = {
+          value: '',
+          removed: false,
+          style: {} as Record<string, string>,
+          setAttribute: () => undefined,
+          focus: () => focused.push('textarea'),
+          select: () => undefined,
+          setSelectionRange: () => undefined,
+          remove: () => (el.removed = true),
+        };
+        return el;
+      },
+      execCommand: vi.fn((command: string) => command === 'copy' && appended.at(-1)?.value === '$$\\int$$'),
+    };
+    (globalThis as { document?: unknown }).document = fakeDocument;
+    try {
+      expect(execCommandCopy('$$\\int$$')).toBe(true);
+      expect(fakeDocument.execCommand).toHaveBeenCalledWith('copy');
+      expect(appended).toHaveLength(1);
+      expect(appended[0].removed).toBe(true);
+      expect(focused).toEqual(['textarea', 'button']);
+      expect(restored).toEqual([range]);
+    } finally {
+      delete (globalThis as { document?: unknown }).document;
+    }
   });
 });

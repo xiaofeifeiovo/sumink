@@ -51,10 +51,11 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 | **原生菜单栏与动态启用态** | `sumink://menu-action`（19 项 `MenuAction`）+ `menu_set_enabled` | 统一提供新建、在文件夹中新建、基于参考资料新建、打开、保存、另存为、导出 PNG / PDF、参考资料面板、对选区提问、问答记录、选区转 LaTeX、全局转换、分块识别、自动检查与 AI 设置入口，并根据选区状态同步菜单启用/禁用态。 |
 | **全局转换同目录 `.md` 落盘** | `file_save_sibling_markdown` | 对已保存的 `.sumink` / `.inkboard` 文稿执行全局转换后，直接将生成的 Markdown 保存为同目录下的同名 `.md` 文件，并弹出「已保存至同目录…」提示。 |
 | **原生 Rust 矢量 PDF 导出** | `export_pdf_native`（支持 `overlayImages` 便签前景层）+ `file_save_bytes` | 直接在原生 Rust 进程中调用 `sumink-core::pdf` 生成 A4 矢量 PDF（免去 WASM 内存桥接拷贝），再经系统原生保存对话框落盘。 |
-| **系统文件对话框与基于参考新建** | `file_open_dialog` / `file_save_text` / `file_read_path` / `create_board_file` / `suggest_board_name` | 支持记住当前文件路径与原生增量保存；基于参考资料新建时自动在同目录建议防重名 `<stem>.sumink`（或 `<stem> (2).sumink`）。 |
+| **系统文件对话框、自动保存与基于参考新建** | `file_open_dialog` / `file_save_text` / `file_read_path` / `create_board_file` / `suggest_board_name` | 已绑定本地 `.sumink` / `.inkboard` 文件的画板在修改后会自动写回原文件并显示「已自动保存」；尚未保存为文件的未命名草稿仅暂存在本地缓存并显示「草稿已暂存」，新建或切换画板前会提示确认；基于参考资料新建时自动在同目录建议防重名 `<stem>.sumink`（或 `<stem> (2).sumink`）。 |
 | **参考资料选择、目录扫描与路径解析** | `pick_reference_files` / `pick_reference_folder` / `scan_reference_sources` / `read_reference_bytes` / `compute_relative_path` / `resolve_reference_path` / `reveal_in_folder` | 安全扫描 `.pdf/.md/.markdown/.txt/.tex`（拒绝符号链接、最大深度 `3` 层、最多 `40` 份、单文件 `≤ 50 MB`，跳过隐藏项与 `.git`/`node_modules`/`__pycache__`），优先保存相对 `.sumink` 的路径并支持在访达/资源管理器中显示；`read_reference_bytes` 以原始 `ArrayBuffer` 返回避免 JSON 膨胀。 |
 | **原生拖放与图片读取** | Tauri `tauri://drag-enter\|over\|drop\|leave` + `read_image_bytes` | 直接获取拖入文件的真实路径：`.sumink`/`.inkboard` 打开文稿，`.pdf`/`.md`/`.txt`/`.tex` 或文件夹关联为参考资料并自动授权，图片文件（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.heic`/`.heif`/`.bmp`/`.avif`/`.tif`/`.tiff`，拒绝符号链接、单图 `≤ 25 MB`）经 `read_image_bytes` 零复制读取后插入画布。 |
 | **每文档 ACP 只读沙箱** | `prepare_acp_sandbox` / `cleanup_acp_sandbox` | 原子构建 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` 只读副本（总预算 `≤ 150 MB`，附 `manifest.json`），文档切换、关闭 L2 开关或应用退出时自动清理。 |
+| **原生系统剪贴板写入** | `clipboard_write_text`（基于 `tauri-plugin-clipboard-manager`） | 桌面端与移动端统一经由原生剪贴板写入文本，解决 `tauri://localhost` / `http://tauri.localhost` WebView 中 `navigator.clipboard.writeText` 静默失败的问题，确保公式 LaTeX、AI 回答与配对 Token 复制可靠生效；纯 Web 环境则使用 `navigator.clipboard` 与 `execCommand` 回退。 |
 
 ### 1.3 系统钥匙串与原生免 CORS HTTP 直连
 
@@ -269,6 +270,8 @@ Sumink 在移动端提供 **PWA（开箱即用）** 与 **Tauri v2 Mobile（原�
 | :--- | :---: | :---: | :---: |
 | `isMobile` | `false` | `true` | — |
 | 原生 Rust 矢量 PDF 导出（`sumink-core`） | ✅ 原生 IPC | ✅ 原生 IPC | ✅ WASM 离线生成 |
+| 原生剪贴板写入（`clipboard_write_text`） | ✅ 原生 IPC | ✅ 原生 IPC | 浏览器 `navigator.clipboard` + 回退 |
+| 画板自动保存 | ✅ 已绑定文件自动写回原 `.sumink` / `.inkboard`；未绑定草稿暂存 IndexedDB | IndexedDB `documents` 暂存草稿 | 已授权可写文件句柄自动写回；否则暂存 IndexedDB |
 | OpenAI 兼容 API（五模块独立路由 + L2 工具循环） | ✅ Rust 原生免 CORS | ✅ Rust 原生免 CORS | ✅ 浏览器 `fetch`（支持 CORS 代理或经 Bridge 转发） |
 | 本地直接派生 ACP 子进程（`supportsAcp`） | ✅ `true`（支持每文档只读沙箱） | ❌ `false`（移动沙箱限制） | ❌ `false`（浏览器沙箱限制） |
 | 托管 Bridge 服务端（`supportsBridgeServer`） | ✅ `true` | ❌ `false` | ❌ `false` |

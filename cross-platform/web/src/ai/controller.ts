@@ -172,8 +172,9 @@ export class AiController {
       docHash: () => this.trackedDocHash(),
       layout: () => this.currentLayout(),
     });
-    this.writeClipboard =
-      options.writeClipboard ?? ((text) => (typeof navigator !== 'undefined' && navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject(new Error('clipboard unavailable'))));
+    // Native clipboard on Tauri (WKWebView / WebView2 may refuse `navigator.clipboard`), with the
+    // browser API and an `execCommand('copy')` fallback behind it.
+    this.writeClipboard = options.writeClipboard ?? ((text) => this.platform.writeClipboardText(text));
     this.checker.autoRecheck = this.settings.settings.autoRecheck;
     this.lastSignature = checkSignature(this.settings.settings);
     this.lastPixels = this.settings.settings.maxImagePixels;
@@ -569,9 +570,14 @@ export class AiController {
         this.store.toast(copy.toasts.formulaEmptyBox, 'info');
         return null;
       }
-      await this.writeClipboard(latex).catch(() => undefined);
+      let copied = true;
+      await this.writeClipboard(latex).catch((error) => {
+        console.warn('[sumink] clipboard write failed', error);
+        copied = false;
+      });
       const preview = latex.length > 48 ? latex.slice(0, 48) + '…' : latex;
-      this.store.toast(copy.toasts.formulaCopied(preview), 'success', 4200);
+      if (copied) this.store.toast(copy.toasts.formulaCopied(preview), 'success', 4200);
+      else this.store.toast(copy.toasts.copyFailed, 'error');
       return latex;
     } catch (error) {
       this.fail(error);
@@ -777,7 +783,9 @@ export class AiController {
       await this.writeClipboard(text);
       this.store.toast(message, 'success');
       return true;
-    } catch {
+    } catch (error) {
+      console.warn('[sumink] clipboard write failed', error);
+      this.store.toast(copy.toasts.copyFailed, 'error');
       return false;
     }
   }

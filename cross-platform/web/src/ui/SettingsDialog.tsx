@@ -15,6 +15,7 @@ import {
   type ProviderStatus,
 } from '../ai/settings';
 import { AI_MODULES, errorMessage, type AIModule, type ModelCatalog } from '../ai/types';
+import { platform } from '../platform';
 import type { PlatformInfo } from '../platform/types';
 import { copy } from './copy';
 import { Dialog } from './Dialog';
@@ -175,17 +176,19 @@ function StatusDot({ status }: { status: ProviderStatus }) {
   return <span className={`status-dot status-dot--${tone}`} title={statusText(status)} aria-label={statusText(status)} />;
 }
 
+/** Native clipboard on Tauri, the browser API / `execCommand('copy')` elsewhere. */
 async function writeClipboard(text: string): Promise<boolean> {
   try {
-    await navigator.clipboard.writeText(text);
+    await platform().writeClipboardText(text);
     return true;
-  } catch {
+  } catch (error) {
+    console.warn('[sumink] clipboard write failed', error);
     return false;
   }
 }
 
-/** Copy button that briefly shows a check mark. */
-function CopyButton({ text, label, onCopied }: { text: string; label: string; onCopied?: () => void }) {
+/** Copy button that briefly shows a check mark (or reports a failed copy through `onFailed`). */
+function CopyButton({ text, label, onCopied, onFailed }: { text: string; label: string; onCopied?: () => void; onFailed?: () => void }) {
   const [done, setDone] = useState(false);
   useEffect(() => {
     if (!done) return;
@@ -201,7 +204,10 @@ function CopyButton({ text, label, onCopied }: { text: string; label: string; on
       disabled={!text}
       onClick={() =>
         void writeClipboard(text).then((ok) => {
-          if (!ok) return;
+          if (!ok) {
+            onFailed?.();
+            return;
+          }
           setDone(true);
           onCopied?.();
         })
@@ -841,6 +847,7 @@ function BridgeServer({ ai, settings }: { ai: AiController; settings: AISettings
   const snapshot = useAi(ai);
   const status = snapshot.bridgeServer;
   const running = status?.running === true;
+  const copyFailed = () => ai.store.toast(copy.toasts.copyFailed, 'error');
   const [busy, setBusy] = useState(false);
   const [portDraft, setPortDraft] = useState(String(settings.bridge.port));
   useEffect(() => setPortDraft(String(settings.bridge.port)), [settings.bridge.port]);
@@ -900,37 +907,37 @@ function BridgeServer({ ai, settings }: { ai: AiController; settings: AISettings
           <span className="form-grid__label">{B.localUrlLabel}</span>
           <div className="field-row">
             <code className="field field--code">{status.localUrl}</code>
-            <CopyButton text={status.localUrl} label={B.copyUrl} />
+            <CopyButton text={status.localUrl} label={B.copyUrl} onFailed={copyFailed} />
           </div>
         </>
       )}
       {running &&
         status?.lanUrls.map((url, i) => (
-          <BridgeUrlRow key={url} label={i === 0 ? B.lanUrlLabel : ''} url={url} />
+          <BridgeUrlRow key={url} label={i === 0 ? B.lanUrlLabel : ''} url={url} onFailed={copyFailed} />
         ))}
       {running && status?.token && (
         <>
           <span className="form-grid__label">{B.tokenLabel}</span>
-          <BridgeToken token={status.token} onCopied={() => ai.store.toast(copy.toasts.tokenCopied, 'success')} />
+          <BridgeToken token={status.token} onCopied={() => ai.store.toast(copy.toasts.tokenCopied, 'success')} onFailed={copyFailed} />
         </>
       )}
     </div>
   );
 }
 
-function BridgeUrlRow({ label, url }: { label: string; url: string }) {
+function BridgeUrlRow({ label, url, onFailed }: { label: string; url: string; onFailed?: () => void }) {
   return (
     <>
       <span className="form-grid__label">{label}</span>
       <div className="field-row">
         <code className="field field--code">{url}</code>
-        <CopyButton text={url} label={B.copyUrl} />
+        <CopyButton text={url} label={B.copyUrl} onFailed={onFailed} />
       </div>
     </>
   );
 }
 
-function BridgeToken({ token, onCopied }: { token: string; onCopied: () => void }) {
+function BridgeToken({ token, onCopied, onFailed }: { token: string; onCopied: () => void; onFailed?: () => void }) {
   const [shown, setShown] = useState(false);
   return (
     <div className="field-row">
@@ -945,7 +952,7 @@ function BridgeToken({ token, onCopied }: { token: string; onCopied: () => void 
       >
         {shown ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
       </button>
-      <CopyButton text={token} label={B.copyToken} onCopied={onCopied} />
+      <CopyButton text={token} label={B.copyToken} onCopied={onCopied} onFailed={onFailed} />
     </div>
   );
 }

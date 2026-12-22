@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
 sumink-core = { path = "../../../crates/sumink-core" }
 # Only `forward_openai_request` (pure reqwest + rustls) is used on mobile; the server/ACP parts stay desktop-only.
 sumink-bridge = { path = "../../../crates/sumink-bridge" }

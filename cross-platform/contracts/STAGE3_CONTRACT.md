@@ -153,6 +153,7 @@ Command names invoked from `web/src/platform/tauriAdapter.ts` via Tauri `invoke`
 - `resolve_reference_path` (`{ boardPath?: string | null, relPath?: string | null, absPath?: string | null }`) -> `string | null`
 - `reveal_in_folder` (`{ path: string }`) -> `void` (desktop only)
 - `menu_set_enabled` (`{ action: MenuAction, enabled: boolean }`) -> `void` (desktop only; no-op on mobile or unknown action)
+- `clipboard_write_text` (`{ text: string }`) -> `void` (desktop & mobile; backed by `tauri-plugin-clipboard-manager` so clipboard writes work reliably in `tauri://localhost` / `http://tauri.localhost` webviews)
 - Window events emitted by Rust / Tauri webview:
   - `sumink://open-file` payload `{ path: string }`
   - `sumink://menu-action` payload `{ action: MenuAction }` where `MenuAction` is the 19-member union (`menu.rs` `MENU_ACTIONS` & `platform/types.ts` `MENU_ACTIONS`): `"new" | "new-in-folder" | "new-from-reference" | "open" | "save" | "save-as" | "export-png" | "export-pdf" | "settings" | "toggle-grid" | "toggle-blocks" | "toggle-reference-panel" | "formula" | "ask-selection" | "ask-history" | "document" | "segment" | "toggle-autocheck" | "shortcuts"`

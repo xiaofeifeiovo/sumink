@@ -153,6 +153,18 @@ export async function saveSuminkFile(
   return { name: fileName, handle: null };
 }
 
+/**
+ * Rewrites the file behind an already-granted writable `handle` (autosave of a board bound to a
+ * File System Access file). Never opens a picker and never falls back to a download: throws when
+ * the handle cannot be written.
+ */
+export async function writeBoardToHandle(json: string, handle: FileHandleLike): Promise<void> {
+  if (!handle.createWritable) throw new Error(`「${handle.name}」不可写入`);
+  const stream = await handle.createWritable();
+  await stream.write(new Blob([json], { type: 'application/json' }));
+  await stream.close();
+}
+
 export function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

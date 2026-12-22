@@ -467,3 +467,26 @@ pub fn menu_set_enabled<R: Runtime>(app: AppHandle<R>, action: String, enabled: 
         Ok(())
     }
 }
+
+// MARK: - Clipboard
+
+/// Plain-text clipboard write for every 复制 button (WKWebView / WebView2 may refuse
+/// `navigator.clipboard`). Uses the injected test writer when `AppState` has one, else the
+/// clipboard-manager plugin; a missing plugin is an error, never a panic.
+#[tauri::command]
+pub async fn clipboard_write_text<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    text: String,
+) -> CmdResult<()> {
+    if let Some(writer) = state.clipboard.clone() {
+        return writer.write_text(&text);
+    }
+    use tauri::Manager;
+    let clipboard = app
+        .try_state::<tauri_plugin_clipboard_manager::Clipboard<R>>()
+        .ok_or_else(|| crate::clipboard::CLIPBOARD_UNAVAILABLE.to_string())?;
+    clipboard
+        .write_text(text)
+        .map_err(crate::clipboard::write_failed)
+}
