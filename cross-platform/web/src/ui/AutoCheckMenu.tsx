@@ -213,6 +213,12 @@ export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => 
         checked={settings.autoRecheck}
         onClick={() => ai.setAutoRecheck(!settings.autoRecheck)}
       />
+      <MenuItem
+        label={copy.autoCheck.pictureContextToggle}
+        hint={copy.autoCheck.pictureContextHint}
+        checked={settings.pictureContextForCheck}
+        onClick={() => ai.setPictureContextForCheck(!settings.pictureContextForCheck)}
+      />
       <MenuItem label={copy.autoCheck.turnOff} onClick={act(() => ai.toggleAutoCheck())} />
     </div>
   );

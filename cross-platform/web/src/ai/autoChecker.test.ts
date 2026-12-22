@@ -3,19 +3,20 @@ import type { AutoCheckStateRecord, StrokeRecord } from '../wasm/contract';
 import type { Board } from '../model/board';
 import { AutoChecker, type CheckReferenceContext } from './autoChecker';
 import type { FrozenReferenceSnapshot } from './referenceStore';
-import { ERROR_ISSUE, ScriptedCheckService, WARNING_ISSUE, board, fakeRenderer, stroke, testEngine } from './testHarness';
+import type { AiImageRenderer } from './render';
+import { ERROR_ISSUE, ScriptedCheckService, WARNING_ISSUE, board, fakeRenderer, picture, stroke, testEngine } from './testHarness';
 import { pngPart, textPart, type CheckToolAccess, type ModelConversation, type PromptPart } from './types';
 import { unitIds } from './sets';
 
 const engine = testEngine();
 const prompts = engine.aiPrompts().autoCheck;
 
-function setup(options: { useGroups?: boolean; state?: AutoCheckStateRecord } = {}) {
+function setup(options: { useGroups?: boolean; state?: AutoCheckStateRecord; renderer?: AiImageRenderer } = {}) {
   const service = new ScriptedCheckService(engine.aiPrompts);
   const checker = new AutoChecker({
     engine,
     service,
-    renderer: fakeRenderer(),
+    renderer: options.renderer ?? fakeRenderer(),
     layoutOptions: () => ({ useGroups: options.useGroups ?? false }),
     pageOptions: () => ({ maxSide: 2000 }),
   });
@@ -390,6 +391,253 @@ describe('AutoChecker: segmentation changes', () => {
     await t.checker.waitUntilIdle();
     expect(t.service.requests.length).toBe(before);
     expect(t.checker.modifiedUnits.map((u) => [...unitIds(u)].sort())).toEqual([['a1', 'b1']]);
+  });
+});
+
+describe('AutoChecker: pictures as context', () => {
+  const imagesSent = (t: ReturnType<typeof setup>) => t.service.requests.map((r) => r.images);
+
+  /** Switched on over `images`, with block A finished (B1) while B is being written. */
+  async function started(images: Board['images']) {
+    const t = setup();
+    t.edit(board([], { images }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    expect(t.service.requests).toHaveLength(0); // only pictures: nothing to check
+    t.write(stroke('a1', 0, 200));
+    t.write(stroke('b1', 0, 400));
+    await t.checker.waitUntilIdle();
+    return t;
+  }
+
+  it('sends the pictures beside the ink whole with the first turn, and never again in that conversation', async () => {
+    const t = await started([picture('p1', 0, 0), picture('p2', 500, 0)]);
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(1);
+    expect(imagesSent(t)).toEqual([['PICTURE:p1', 'PICTURE:p2', 'BLOCK:a1'], ['BLOCK:b1']]);
+    const { texts } = t.service.turns[0];
+    expect(texts[1]).toContain('当前页附带的贴图');
+    expect(texts[1]).toContain('共 2 张');
+    expect(texts.slice(2, 4)).toEqual(['贴图 1：', '贴图 2：']);
+    expect(texts.at(-1)).toContain('新写完的块 B1');
+  });
+
+  it('a picture pasted later goes with the next block on its own; moving one sends nothing', async () => {
+    const t = await started([picture('p1', 0, 0)]);
+    t.edit({ ...t.board, images: [picture('p1', 100, 0), picture('p2', 500, 0)] });
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(1);
+    expect(imagesSent(t)).toEqual([['PICTURE:p1', 'BLOCK:a1'], ['PICTURE:p2', 'BLOCK:b1']]);
+    expect(t.service.turns[1].texts.slice(0, 2)).toEqual([expect.stringContaining('当前页新增的贴图'), '贴图 2：']);
+  });
+
+  it('重新检查 and a rebuilt conversation each carry the pictures once, before the checked blocks', async () => {
+    const t = await started([picture('p1', 0, 0)]);
+    t.checker.check(new Set(['a1']));
+    await t.checker.waitUntilIdle();
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p1', 'BLOCK:a1']);
+
+    t.service.failNext = ['服务暂时不可用'];
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    t.checker.retry();
+    await t.checker.waitUntilIdle();
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p1', 'BLOCK:a1', 'BLOCK:b1']);
+  });
+
+  it('a conversation started with a page image has seen the pictures on it', async () => {
+    const t = setup();
+    t.edit(board([stroke('a1', 0, 200)], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('b1', 0, 400));
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(1);
+    expect(imagesSent(t)).toEqual([['PAGE:B1'], ['BLOCK:b1']]);
+  });
+
+  it('a picture partly hidden by another on the page image is also sent whole', async () => {
+    const t = setup();
+    t.edit(board([stroke('a1', 0, 200)], { images: [picture('p1', 0, 0), picture('p2', 20, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('b1', 0, 400));
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(1);
+    expect(imagesSent(t)).toEqual([['PICTURE:p1', 'PAGE:B1'], ['BLOCK:b1']]);
+  });
+
+  it('deleting a picture the conversation has seen starts a new one without it', async () => {
+    const t = await started([picture('p1', 0, 0), picture('p2', 500, 0)]);
+    t.edit({ ...t.board, images: [picture('p2', 500, 0)] });
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p2', 'BLOCK:a1', 'BLOCK:b1']);
+  });
+
+  it('a page with only a picture belongs to the page written after it, not to later ones', async () => {
+    const t = setup();
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    for (const s of [stroke('a1', 0, 1100), stroke('b1', 0, 1300), stroke('c1', 0, 2100), stroke('d1', 0, 2300)]) {
+      t.write(s);
+      await t.checker.waitUntilIdle();
+    }
+    const turns = t.service.turns.map((r) => r.images);
+    expect(turns).toEqual([['PICTURE:p1', 'BLOCK:a1'], ['BLOCK:b1'], ['BLOCK:c1']]);
+  });
+
+  it('whole-page requests get the pictures of a picture-only page before them', async () => {
+    const t = setup();
+    t.edit(board([stroke('a1', 0, 1100), stroke('b1', 0, 2100)], { images: [picture('p1', 0, 0), picture('p2', 0, 1300)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    const page = t.service.independent.find((r) => r.texts[0] === prompts.pageRequestIntro)!;
+    expect(page.images).toEqual(['PICTURE:p1', 'PAGE:B1']); // p2 is on the page image
+    expect(t.service.turns.map((r) => r.images)).toEqual([['PAGE:B2']]);
+
+    const last = setup();
+    last.edit(board([stroke('a1', 0, 1100)], { images: [picture('p1', 0, 0)] }));
+    last.checker.setEnabled(true);
+    await last.checker.waitUntilIdle();
+    expect(last.service.turns.map((r) => r.images)).toEqual([['PICTURE:p1', 'PAGE:B1']]);
+  });
+
+  it('switched off: nothing is attached, and a conversation holding pictures is not continued', async () => {
+    const t = await started([picture('p1', 0, 0)]);
+    t.checker.setPictureContext(false);
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.turns.at(-1)!.images).toEqual(['BLOCK:a1', 'BLOCK:b1']);
+
+    // Back on: the same conversation goes on, the next block brings the picture.
+    t.checker.setPictureContext(true);
+    t.write(stroke('d1', 0, 800));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p1', 'BLOCK:c1']);
+  });
+
+  it('switched off while a request with pictures is running: that conversation ends with it', async () => {
+    const t = setup();
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.service.hold();
+    t.write(stroke('a1', 0, 200));
+    t.write(stroke('b1', 0, 400));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.service.turns.map((r) => r.images)).toEqual([['PICTURE:p1', 'BLOCK:a1']]);
+    t.checker.setPictureContext(false);
+    t.service.release();
+    await t.checker.waitUntilIdle();
+    expect(checkOf(t.checker, 'B1')?.strokes).toEqual(['a1']); // the answer still counts
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.turns.at(-1)!.images).toEqual(['BLOCK:a1', 'BLOCK:b1']);
+  });
+
+  it('switched off while the blocks of a request are still being rendered: it goes out without pictures', async () => {
+    const renderer = fakeRenderer();
+    const t = setup({ renderer });
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 200));
+    t.write(stroke('b1', 0, 400));
+    await t.checker.waitUntilIdle();
+    const { blockImage } = renderer;
+    renderer.blockImage = async (...args) => {
+      t.checker.setPictureContext(false);
+      return blockImage(...args);
+    };
+    t.checker.check(new Set(['a1'])); // 重新检查
+    await t.checker.waitUntilIdle();
+    expect(t.service.turns.at(-1)!.images).toEqual(['BLOCK:a1']);
+  });
+
+  it('switching 自动检查 off while the pictures of a recheck are rendered sends nothing', async () => {
+    const renderer = fakeRenderer();
+    const t = setup({ renderer });
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 200));
+    t.write(stroke('b1', 0, 400));
+    await t.checker.waitUntilIdle();
+    const before = t.service.requests.length;
+    const { pictureImages } = renderer;
+    renderer.pictureImages = async (...args) => {
+      t.checker.setEnabled(false);
+      return pictureImages(...args);
+    };
+    t.checker.check(new Set(['a1']));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.service.requests).toHaveLength(before);
+    expect(t.checker.activity.kind).toBe('idle');
+  });
+
+  it('a picture deleted while the page image showing it is being judged also ends the conversation', async () => {
+    const t = setup();
+    t.edit(board([stroke('a1', 0, 200)], { images: [picture('p1', 0, 0)] }));
+    t.service.hold();
+    t.checker.setEnabled(true);
+    await new Promise((r) => setTimeout(r, 0));
+    t.edit({ ...t.board, images: [] });
+    t.service.release();
+    await t.checker.waitUntilIdle();
+    t.write(stroke('b1', 0, 400));
+    t.write(stroke('c1', 0, 600));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(2);
+    expect(t.service.turns.at(-1)!.images).toEqual(['BLOCK:a1', 'BLOCK:b1']);
+  });
+
+  it('a picture replaced on its own transcribed page is the one that goes along', async () => {
+    const t = setup();
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 1100));
+    t.write(stroke('b1', 0, 1300));
+    await t.checker.waitUntilIdle();
+    expect(t.checker.state.pages.map((p) => p.ids)).toEqual([['p1']]);
+    t.edit({ ...t.board, images: [picture('p2', 0, 0)] });
+    t.write(stroke('c1', 0, 1500));
+    await t.checker.waitUntilIdle();
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p2', 'BLOCK:a1', 'BLOCK:b1']);
+  });
+
+  it('a picture counts where it is now: dragged from a transcribed page beside the current writing', async () => {
+    const t = setup();
+    t.edit(board([], { images: [picture('p1', 0, 0)] }));
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    for (const s of [stroke('a1', 0, 200), stroke('b1', 0, 1100), stroke('c1', 0, 1300)]) {
+      t.write(s);
+      await t.checker.waitUntilIdle();
+    }
+    expect(t.checker.state.pages.map((p) => p.ids)).toEqual([['a1', 'p1']]);
+    expect(t.service.turns.at(-1)!.images).toEqual(['BLOCK:b1']); // left behind on the page before
+    t.edit({ ...t.board, images: [picture('p1', 500, 1100)] });
+    t.write(stroke('d1', 0, 1500));
+    await t.checker.waitUntilIdle();
+    expect(t.service.turns.at(-1)!.images).toEqual(['PICTURE:p1', 'BLOCK:c1']);
+  });
+
+  it('a picture that cannot be decoded is left out; the block is checked anyway', async () => {
+    const t = await started([picture('p1', 0, 0, 'broken')]);
+    expect(imagesSent(t)).toEqual([['BLOCK:a1']]);
+    expect(t.service.turns[0].texts.some((x) => x.includes('贴图 1'))).toBe(false);
+    expect(checkOf(t.checker, 'B1')?.strokes).toEqual(['a1']);
   });
 });
 

@@ -51,6 +51,8 @@ export interface AiImageRenderer extends Partial<SelectionImageRenderer> {
   labelingPages(board: Board, units: readonly LabelingUnit[], pages: readonly InkPage[], maxPixels: number): Promise<RenderedImage[]>;
   blockImage(unit: CheckUnit, board: Board, padding?: number, maxPixels?: number): Promise<RenderedImage | null>;
   pageImage(board: Board, rect: Rect, ids: Iterable<string>, tagged: readonly TaggedBox[], maxPixels: number): Promise<RenderedImage | null>;
+  /** Whole pictures without the ink or other pictures on them, one image per id; null = can't be decoded. */
+  pictureImages(board: Board, ids: readonly string[], maxSide: number): Promise<(RenderedImage | null)[]>;
 }
 
 export const BLOCK_PADDING = 16;
@@ -384,6 +386,40 @@ export function renderAutoCheckBlockImage(
 }
 
 /**
+ * 自动检查: whole pictures as context, one image each — also when they overlap, so no part of one is
+ * missing. The ink on them is left out: the blocks' own images show it. Together they take at most the
+ * pixels of one page image (`maxSide`²); a picture that can't be decoded is null, never a blank.
+ */
+export async function renderAutoCheckPictures(
+  board: Board,
+  ids: readonly string[],
+  engine: Pick<InkEngineApi, 'strokeOutlineCommands'>,
+  images: ImageCache,
+  maxSide: number,
+): Promise<(RenderedImage | null)[]> {
+  const items = await Promise.all(
+    ids.map(async (id) => {
+      const picture = board.images.find((im) => im.id === id);
+      if (!picture || (await images.ensure(picture)) === null) return null;
+      const { frame } = picture;
+      const longest = Math.max(frame.width, frame.height);
+      const scale = longest > 0 ? Math.min(2, Math.min(BLOCK_MAX_PIXELS, maxSide) / longest) : 0;
+      return { picture, frame, longest, scale };
+    }),
+  );
+  let total = 0;
+  for (const item of items) if (item) total += item.frame.width * item.frame.height * item.scale ** 2;
+  const shrink = total > maxSide ** 2 ? maxSide / Math.sqrt(total) : 1;
+  return Promise.all(
+    items.map((item) =>
+      item
+        ? renderInk({ strokes: [], images: [item.picture], labels: [], groups: [] }, item.frame, item.longest * item.scale * shrink, engine, images)
+        : null,
+    ),
+  );
+}
+
+/**
  * 自动检查: the page `rect` with only `ids` drawn, every tagged unit boxed in red with its tag above
  * the box's top-left corner; the area grows where a tag would stick out (`AutoCheckRender.pageImage`).
  */
@@ -459,5 +495,6 @@ export function createCanvasAiRenderer(engine: Pick<InkEngineApi, 'strokeOutline
     labelingPages: (board, units, pages, maxPixels) => renderLabelingPages(board, units, pages, engine, images, maxPixels),
     blockImage: (unit, board, padding, maxPixels) => renderAutoCheckBlockImage(unit, board, engine, images, padding, maxPixels),
     pageImage: (board, rect, ids, tagged, maxPixels) => renderAutoCheckPageImage(board, rect, ids, tagged, engine, images, maxPixels),
+    pictureImages: (board, ids, maxSide) => renderAutoCheckPictures(board, ids, engine, images, maxSide),
   };
 }

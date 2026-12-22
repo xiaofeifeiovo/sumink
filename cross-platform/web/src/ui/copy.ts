@@ -212,6 +212,8 @@ export const copy: AppCopy = {
     turnOff: '关闭自动检查',
     autoRecheckToggle: '自动重新检查改过的块',
     autoRecheckHint: '改完旧块并在别处落笔后，自动从当前页第一个改过的块起重新检查（会重建上下文）',
+    pictureContextToggle: '检查时附带贴图',
+    pictureContextHint: '让 AI 对照当前页的贴图（题目、原文等）检查，会增加 token 用量',
     sectionChecking: '正在检查',
     sectionQueued: (count: number) => `排队中（${count}）`,
     sectionWriting: '正在书写',

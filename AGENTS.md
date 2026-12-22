@@ -24,7 +24,7 @@ cargo check -p sumink-wasm --target wasm32-unknown-unknown
 cd cross-platform/web
 npm run build:wasm           # 编译 crates/sumink-wasm -> web/src/wasm/pkg（全新检出或改 Rust core/wasm 后必跑）
 npm run typecheck            # TypeScript 类型检查
-npm test                     # Vitest 全量测试（23 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
+npm test                     # Vitest 全量测试（24 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
 npm run build                # tsc + vite build -> web/dist
 npm run dev                  # 本地 Web / PWA 开发服务器
 ```
@@ -138,7 +138,7 @@ gh run watch "$run_id" --exit-status &&
   - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。
   - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入）前先 `await confirmDiscard()`。
   - 状态栏文案由 `ui/StatusBar.tsx` 的 `saveIndicator` 决定：「已自动保存」只用于内容已写入文件或没有待保存内容，仅存于缓存的未绑定画板显示「草稿已暂存」。浏览器文件句柄不持久化，刷新页面后画板恢复为未绑定状态。
-- `ai/`：五大独立 AI 模块（`AI_MODULES`: `ask` 局部提问、`formula` 选区转 LaTeX、`document` 全局转换、`segmentation` 分块识别、`check` 自动检查），涵盖配置与路由（`settings.ts` / `openai.ts` / `acp.ts` / `bridgeClient.ts`）、离屏渲染（`render.ts`）、局部提问并发调度（`askManager.ts`）、参考资料 L0/L1/L2 存储与 PDF 懒加载（`referenceStore.ts` / `pdfLoader.ts`，依赖本地打包的 `pdfjs-dist`）、OpenAI 有界只读工具循环（`toolHarness.ts`，内置 `list_refs`/`get_outline`/`search_text`/`read_text_slice`/`render_pdf_page` 5 工具，服务拒绝 `tools` 时自动降级）、转写与自动检查调度（`transcriber.ts` / `autoChecker.ts` / `writingTracker.ts` / `controller.ts`）。
+- `ai/`：五大独立 AI 模块（`AI_MODULES`: `ask` 局部提问、`formula` 选区转 LaTeX、`document` 全局转换、`segmentation` 分块识别、`check` 自动检查），涵盖配置与路由（`settings.ts` / `openai.ts` / `acp.ts` / `bridgeClient.ts`）、离屏渲染（`render.ts`）、局部提问并发调度（`askManager.ts`）、参考资料 L0/L1/L2 存储与 PDF 懒加载（`referenceStore.ts` / `pdfLoader.ts`，依赖本地打包的 `pdfjs-dist`）、OpenAI 有界只读工具循环（`toolHarness.ts`，内置 `list_refs`/`get_outline`/`search_text`/`read_text_slice`/`render_pdf_page` 5 工具，服务拒绝 `tools` 时自动降级）、转写与自动检查调度（`transcriber.ts` / `autoChecker.ts` / `writingTracker.ts` / `controller.ts`；贴图不是检查单元，由 `pictureParts` 每个对话附带一次当前页的完整贴图，开关 `pictureContextForCheck` 默认开，换页后不沿用）。
 - `platform/`：平台适配器（`webAdapter.ts` / `tauriAdapter.ts` / `idb.ts` / `referenceCache.ts` / `webReferences.ts`），统一文件存取、参考资料读写与沙箱、原生拖放、系统钥匙串、原生菜单事件、剪贴板、OpenAI 代理、ACP 与 Bridge 调用。所有复制按钮都走 `writeClipboardText`（有 `AiController` 时用 `ai.copyText`，自带成功 / 失败提示），不要直接调用 `navigator.clipboard`：Tauri WebView 可能拒绝它。Tauri 端调用原生 `clipboard_write_text`，失败再回退到浏览器实现；浏览器端先用 Clipboard API，再回退 `execCommand('copy')`。
 - `ui/`：`.app-shell` / `.canvas-workspace` 分屏布局（弹窗以画布工作区边界夹取、不遮盖参考面板；面板切换/调宽时同步刷新 `input.measure()`）、工具栏分体下拉按钮、防误触开关、选区操作胶囊与淡紫匀速流光层（`AskLayer.tsx`）、轻提问框与回答浮窗（`AskComposer.tsx` / `AskPopover.tsx`）、问答记录（`AskHistoryPanel.tsx`）、画布便签层（`NotesLayer.tsx`）、公式 MathML 预览气泡（`LatexPreviewPopover.tsx`）、左/右可切换且可调宽折叠的参考资料分屏面板与胶囊（`ReferencePanel.tsx` / `ReferenceCapsule.tsx`）、基于 `markdown-it`（禁用 raw HTML）+ 原生 MathML 的安全排版（`markdownMath.ts`）、设置弹窗、自动检查详情、中文文案契约（`copyTypes.ts` / `copy.ts`）。
 

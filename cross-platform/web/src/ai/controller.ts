@@ -176,6 +176,7 @@ export class AiController {
     // browser API and an `execCommand('copy')` fallback behind it.
     this.writeClipboard = options.writeClipboard ?? ((text) => this.platform.writeClipboardText(text));
     this.checker.autoRecheck = this.settings.settings.autoRecheck;
+    this.checker.setPictureContext(this.settings.settings.pictureContextForCheck);
     this.lastSignature = checkSignature(this.settings.settings);
     this.lastPixels = this.settings.settings.maxImagePixels;
     this.lastUseGroups = store.prefs.useAiGroups;
@@ -272,6 +273,7 @@ export class AiController {
 
   private settingsChanged(settings: AISettings): void {
     this.checker.autoRecheck = settings.autoRecheck;
+    this.checker.setPictureContext(settings.pictureContextForCheck);
     const signature = checkSignature(settings);
     if (signature !== this.lastSignature) {
       this.lastSignature = signature;
@@ -503,6 +505,10 @@ export class AiController {
 
   setAutoRecheck(on: boolean): void {
     this.settings.update((s) => ({ ...s, autoRecheck: on }));
+  }
+
+  setPictureContextForCheck(on: boolean): void {
+    this.settings.update((s) => ({ ...s, pictureContextForCheck: on }));
   }
 
   checkLatest(): boolean {

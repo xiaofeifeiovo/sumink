@@ -29,7 +29,7 @@ import type {
   Rect,
 } from '../wasm/contract';
 import { geometryView, type Board } from '../model/board';
-import { integralRect, insetRect, unionRect } from '../model/rect';
+import { integralRect, insetRect, rectsIntersect, unionRect } from '../model/rect';
 import * as P from './prompts';
 import type { AiImageRenderer, TaggedBox } from './render';
 import { splitL0, type FrozenReferenceSnapshot, type L0Context } from './referenceStore';
@@ -148,6 +148,16 @@ interface PageConversation {
    * pages in the reader later never adds images to this conversation.
    */
   reference: RequestReference | null;
+  /** Pictures the conversation has seen whole (attached, or on a page image). */
+  pictures: Set<string>;
+  /** Picture images attached as context so far (numbers the next ones). */
+  attachedPictures: number;
+}
+
+/** Pictures to send as context: the message parts and the pictures they show. */
+interface PictureContext {
+  parts: PromptPart[];
+  ids: string[];
 }
 
 function job(kind: JobKind, automatic: boolean, continuable: boolean, recheck = false, rejudgingAll = false): Job {
@@ -175,6 +185,9 @@ export class AutoChecker {
 
   /** 自动重新检查: a block edited since its check is re-checked once the edit is finished. */
   autoRecheck = false;
+
+  /** 检查时附带贴图 (`setPictureContext`). */
+  private pictureContext = true;
 
   readonly engine: InkEngineApi;
   readonly service: AutoCheckService;
@@ -369,6 +382,17 @@ export class AutoChecker {
   settingsDidChange(): void {
     if (!this.task) this.closeConversation();
     else this.conversationStale = true;
+  }
+
+  /**
+   * 检查时附带贴图: whole pictures go with a conversation as context. Switched off, a conversation
+   * holding some is not continued (its history would keep sending them); switched on, the next
+   * block brings the pictures along.
+   */
+  setPictureContext(on: boolean): void {
+    if (on === this.pictureContext) return;
+    this.pictureContext = on;
+    if (!on && this.conversation && this.conversation.attachedPictures > 0) this.settingsDidChange();
   }
 
   /**
@@ -713,7 +737,7 @@ export class AutoChecker {
       opened.close();
       throw new CancelledError();
     }
-    return { conversation: opened, sent: [], turns: 0, reference };
+    return { conversation: opened, sent: [], turns: 0, reference, pictures: new Set(), attachedPictures: 0 };
   }
 
   /**
@@ -813,10 +837,14 @@ export class AutoChecker {
     }
   }
 
-  /** A block the conversation has seen was erased: the AI would still take it as context. */
+  /** A block or picture the conversation has seen was erased: the AI would still take it as context. */
   private conversationLostContext(): boolean {
     const conv = this.conversation;
     if (!conv) return false;
+    if (this.pictureContext && conv.pictures.size > 0) {
+      const pictures = new Set(this.board.images.map((im) => im.id));
+      if (!isSubset(conv.pictures, pictures)) return true;
+    }
     const present = new Set(this.board.strokes.map((s) => s.id));
     return conv.sent.some((tag) => {
       const check = this.result(tag);
@@ -834,6 +862,64 @@ export class AutoChecker {
 
   private async image(unit: CheckUnit): Promise<string | null> {
     return (await this.renderer.blockImage(unit, this.board))?.base64 ?? null;
+  }
+
+  // MARK: Pictures as context
+
+  /**
+   * The pictures that go with a page: those on it, and those of the pages right before it that hold
+   * no ink to check (a large picture gets a page of its own). `ids`: what an open page holds;
+   * `fixedIndex`: a fixed page instead. Ink stays on the page it was transcribed with, but a picture
+   * counts where it is now — replaced on a fixed page, or dragged beside the current writing.
+   */
+  private picturesFor(ids: ReadonlySet<string>, fixedIndex: number | null = null): Set<string> {
+    const images = new Set(this.board.images.map((im) => im.id));
+    if (images.size === 0) return images;
+    const fixed = this.state.pages.map((p) => ({ ...p, ids: p.ids.filter((id) => !images.has(id)) }));
+    const pictures = this.blocks.filter((b) => b.imageIds.length > 0);
+    const homes = pictures.map((b) => this.engine.autoCheckFixedPageIndex(b, fixed));
+    const inked = new Set(this.units.map((u) => this.fixedPageIndexOf(u)));
+    const whole = this.blocks.map((b) => ({ ...b, lines: [] }));
+    const pages = [
+      ...fixed.map((p, i) => ({
+        ids: new Set(pictures.flatMap((b, k) => (homes[k] === i ? b.imageIds : []))) as ReadonlySet<string>,
+        hasInk: p.tags.length > 0 && inked.has(i),
+        isTarget: i === fixedIndex,
+      })),
+      ...this.engine.autoCheckOpenPages(whole, fixed, this.pageOptions()).map((p) => ({
+        ids: pageIds(p),
+        hasInk: this.unitsOn(p).length > 0,
+        isTarget: fixedIndex === null && intersects(pageIds(p), ids),
+      })),
+    ];
+    const first = pages.findIndex((p) => p.isTarget);
+    const found = pages.filter((p) => p.isTarget).map((p) => p.ids);
+    for (let i = first - 1; i >= 0 && !pages[i].hasInk; i--) found.push(pages[i].ids);
+    return new Set([...union(found)].filter((id) => images.has(id)));
+  }
+
+  /** The pictures among `ids` not in `seen`, whole, in reading order; numbered on in `conv`. */
+  private async pictureParts(ids: ReadonlySet<string>, seen: ReadonlySet<string>, conv: PageConversation | null): Promise<PictureContext> {
+    const none: PictureContext = { parts: [], ids: [] };
+    if (!this.pictureContext) return none;
+    const unseen = this.blocks.flatMap((b) => b.imageIds.filter((id) => ids.has(id) && !seen.has(id)));
+    if (unseen.length === 0) return none;
+    const images = await this.renderer.pictureImages(this.board, unseen, this.maxSide());
+    if (!this.pictureContext) return none; // switched off meanwhile
+    const shown = unseen.flatMap((id, i) => {
+      const image = images[i];
+      return image ? [{ id, image }] : [];
+    });
+    if (shown.length === 0) return none;
+    const first = (conv?.attachedPictures ?? 0) + 1;
+    if (conv) conv.attachedPictures += shown.length;
+    return {
+      parts: [
+        textPart(P.picturesIntro(shown.length, conv !== null && conv.turns > 0)),
+        ...shown.flatMap(({ image }, i) => [textPart(P.pictureLabel(first + i)), pngPart(image.base64)]),
+      ],
+      ids: shown.map(({ id }) => id),
+    };
   }
 
   /**
@@ -894,15 +980,26 @@ export class AutoChecker {
     this.stateChanged(); // tags handed out
 
     const prompts = this.engine.aiPrompts().autoCheck;
-    const parts: PromptPart[] = [textPart(prompts.conversationIntro), ...(conv.reference?.parts ?? []), ...this.previousPagesParts(this.state.pages)];
     const context = await this.contextParts(pageUnits.slice(0, start));
-    parts.push(...context.parts, textPart(P.recheckFrom(tags, changed)));
+    const judged: PromptPart[] = [];
     for (let i = 0; i < judge.length; i++) {
       const image = await this.image(judge[i]);
       if (!image) continue;
-      parts.push(textPart(P.blockLabel(tags[i])), pngPart(image));
+      judged.push(textPart(P.blockLabel(tags[i])), pngPart(image));
     }
     this.ensureCurrent(run);
+    // Last, so that switching 检查时附带贴图 off while the blocks render still counts.
+    const pictures = await this.pictureParts(this.picturesFor(pageIds(page)), conv.pictures, conv);
+    this.ensureCurrent(run);
+    const parts: PromptPart[] = [
+      textPart(prompts.conversationIntro),
+      ...(conv.reference?.parts ?? []),
+      ...this.previousPagesParts(this.state.pages),
+      ...pictures.parts,
+      ...context.parts,
+      textPart(P.recheckFrom(tags, changed)),
+      ...judged,
+    ];
     if (continuable) {
       const i = judge.findIndex(isTarget);
       if (i >= 0) this.continuationTag = tags[i];
@@ -920,6 +1017,7 @@ export class AutoChecker {
       else this.setVerdict(result, unitIds(unit));
     });
     conv.sent = [...context.checked, ...tags];
+    for (const id of pictures.ids) conv.pictures.add(id);
     conv.turns = 1;
     this.stateChanged();
   }
@@ -938,13 +1036,17 @@ export class AutoChecker {
     let later: string[] = [];
     let sent = conv.sent;
     const isUnit = (u: CheckUnit) => sameIds(unitIds(u), unitIds(unit));
+    const context = conv.turns === 0 ? await this.contextParts(this.unitsOn(page).filter((u) => !isUnit(u))) : { parts: [], checked: [] };
+    this.ensureCurrent(run);
+    // Pictures of the page: all of them with the first turn, later only those pasted since. Rendered
+    // last, so that switching 检查时附带贴图 off while the blocks render still counts.
+    const pictures = await this.pictureParts(this.picturesFor(pageIds(page)), conv.pictures, conv);
+    this.ensureCurrent(run);
 
     if (conv.turns === 0) {
-      // Context: the fixed pages' Markdown and this page's other blocks.
+      // Context: the fixed pages' Markdown, this page's pictures and its other blocks.
       parts.push(textPart(prompts.conversationIntro), ...(conv.reference?.parts ?? []), ...this.previousPagesParts(this.state.pages));
-      const context = await this.contextParts(this.unitsOn(page).filter((u) => !isUnit(u)));
-      this.ensureCurrent(run);
-      parts.push(...context.parts);
+      parts.push(...pictures.parts, ...context.parts);
       sent = context.checked;
       if (hadCheck) {
         // Blocks after it in reading order may depend on it.
@@ -958,16 +1060,19 @@ export class AutoChecker {
         );
         later = sent.filter((t) => after.has(t));
       }
-    } else if (conv.sent.includes(tag)) {
-      // Checked blocks after it on the page that this conversation has seen.
-      const pageUnits = this.unitsOn(page);
-      const found = pageUnits.findIndex(isUnit);
-      const position = found < 0 ? pageUnits.length : found;
-      const seen = new Set(conv.sent);
-      later = pageUnits
-        .slice(Math.min(position + 1, pageUnits.length))
-        .map((u) => this.tagIfChecked(u))
-        .filter((t): t is string => t !== null && t !== tag && seen.has(t));
+    } else {
+      parts.push(...pictures.parts);
+      if (conv.sent.includes(tag)) {
+        // Checked blocks after it on the page that this conversation has seen.
+        const pageUnits = this.unitsOn(page);
+        const found = pageUnits.findIndex(isUnit);
+        const position = found < 0 ? pageUnits.length : found;
+        const seen = new Set(conv.sent);
+        later = pageUnits
+          .slice(Math.min(position + 1, pageUnits.length))
+          .map((u) => this.tagIfChecked(u))
+          .filter((t): t is string => t !== null && t !== tag && seen.has(t));
+      }
     }
     if (hadCheck && (later.length > 0 || sent.includes(tag))) parts.push(textPart(P.recheckBlock(tag, later)));
     else parts.push(textPart(P.checkBlock(tag)));
@@ -986,6 +1091,7 @@ export class AutoChecker {
     this.setVerdict(own, unitIds(unit));
     for (const result of results) if (result.tag !== tag) this.updateVerdict(result, false);
     if (!conv.sent.includes(tag)) conv.sent = [...conv.sent, tag];
+    for (const id of pictures.ids) conv.pictures.add(id);
     conv.turns += 1;
     this.stateChanged();
   }
@@ -1043,10 +1149,13 @@ export class AutoChecker {
     const prompts = this.engine.aiPrompts();
     const reference = await this.prepareReference(false);
     this.ensureCurrent(run);
+    const pictures = await this.pictureParts(this.picturesFor(ids, replacing), ids, null); // not those on the page image
+    this.ensureCurrent(run);
     const parts: PromptPart[] = [
       textPart(prompts.autoCheck.pageRequestIntro),
       ...(reference?.parts ?? []),
       ...this.previousPagesParts(this.state.pages.slice(0, replacing ?? this.state.pages.length)),
+      ...pictures.parts,
       textPart(P.checkAndTranscribePage(judgeTags, modified, prompts)),
       pngPart(image.base64),
     ];
@@ -1193,14 +1302,21 @@ export class AutoChecker {
     const judgeTags = judge.map((u) => this.tagFor(u));
     this.stateChanged();
     const tagged = pageUnits.map((u, i) => ({ tag: tags[i], bounds: u.bounds }));
+    // The pictures the page image shows whole; one under another picture goes along by itself.
+    const onImage = this.board.images
+      .filter((im, i, all) => pageIds(page).has(im.id) && !all.slice(i + 1).some((above) => rectsIntersect(im.frame, above.frame)))
+      .map((im) => im.id);
     const image = await this.renderer.pageImage(this.board, page.rect, page.ids, tagged, this.maxSide());
     if (!image) return;
+    this.ensureCurrent(run);
+    const pictures = await this.pictureParts(this.picturesFor(pageIds(page)), union([conv.pictures, new Set(onImage)]), conv);
     this.ensureCurrent(run);
     const prompts = this.engine.aiPrompts().autoCheck;
     const parts: PromptPart[] = [
       textPart(prompts.conversationIntro),
       ...(conv.turns === 0 ? conv.reference?.parts ?? [] : []),
       ...this.previousPagesParts(this.state.pages),
+      ...pictures.parts,
       textPart(P.checkPage(judgeTags)),
       pngPart(image.base64),
     ];
@@ -1215,6 +1331,7 @@ export class AutoChecker {
       if (k >= 0) this.setVerdict(result, unitIds(judge[k]));
     }
     conv.sent = tags;
+    for (const id of [...onImage, ...pictures.ids]) conv.pictures.add(id);
     conv.turns += 1;
     this.conversation = conv;
     // Writing on at the end of the page continues its last block.

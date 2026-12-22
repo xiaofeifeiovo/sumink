@@ -1,13 +1,16 @@
 /**
  * Deterministic test doubles for the AI layer (used only by `*.test.ts`):
  *  - `testEngine`: the TS engine with a predictable layout — strokes group into a text block per
- *    (100-unit band, 500-unit column), or per `groups` entry with `useGroups` — and pages per
- *    1000-unit band, so tests control blocks and page rollover exactly;
- *  - `fakeRenderer`: images whose "PNG" is a readable description (`BLOCK:id,id`, `PAGE:B1,B2`);
+ *    (100-unit band, 500-unit column), or per `groups` entry with `useGroups`, every picture is a
+ *    block of its own — and pages per 1000-unit band, so tests control blocks and page rollover
+ *    exactly;
+ *  - `fakeRenderer`: images whose "PNG" is a readable description (`BLOCK:id,id`, `PAGE:B1,B2`,
+ *    `PICTURE:id`; pictures made with `picture(..., 'broken')` can't be decoded);
  *  - `ScriptedCheckService`: answers every request in the right format, records everything, and
  *    can be told to fail or to report issues for given tags.
  */
 import type {
+  BoardImageRecord,
   BoardState,
   CheckIssueRecord,
   InkBlock,
@@ -37,6 +40,10 @@ export function stroke(id: string, x: number, y: number, width = 40, height = 20
     ],
     bounds: { x, y, width, height },
   };
+}
+
+export function picture(id: string, x: number, y: number, dataBase64 = ''): BoardImageRecord {
+  return { id, frame: { x, y, width: 300, height: 80 }, dataBase64 };
 }
 
 export function board(strokes: StrokeRecord[], extra: Partial<Board> = {}): Board {
@@ -76,7 +83,8 @@ export function fakeAnalyze(board: BoardState, options: LayoutOptions = {}): Lay
       keyed.set(key, [...(keyed.get(key) ?? []), s]);
     }
   }
-  const blocks = [...grouped.values(), ...keyed.values()].map(block);
+  const pictures = board.images.map((im): InkBlock => ({ kind: 'image', bounds: im.frame, strokeIds: [], imageIds: [im.id], lines: [], children: [] }));
+  const blocks = [...[...grouped.values(), ...keyed.values()].map(block), ...pictures];
   blocks.sort((a, b) => Math.floor(a.bounds.y / 100) - Math.floor(b.bounds.y / 100) || a.bounds.x - b.bounds.x);
   return { blocks, textHeight: 20 };
 }
@@ -126,6 +134,11 @@ export function fakeRenderer(log: string[] = []): AiImageRenderer {
     },
     blockImage: async (unit) => image(`BLOCK:${unit.strokeIds.join(',')}`, unit.bounds),
     pageImage: async (_b, rect, _ids, tagged) => image(`PAGE:${tagged.map((t) => t.tag).join(',')}`, rect),
+    pictureImages: async (b, ids) =>
+      ids.map((id) => {
+        const shown = b.images.find((im) => im.id === id && im.dataBase64 !== 'broken');
+        return shown ? image(`PICTURE:${id}`, shown.frame) : null;
+      }),
   };
 }
 

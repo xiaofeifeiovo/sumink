@@ -449,6 +449,14 @@ function ModuleCard({
                 <small>{copy.autoCheck.autoRecheckHint}</small>
               </span>
             </label>
+            <span aria-hidden="true" />
+            <label className="check-row">
+              <input type="checkbox" checked={settings.pictureContextForCheck} onChange={(e) => ai.setPictureContextForCheck(e.target.checked)} />
+              <span>
+                {copy.autoCheck.pictureContextToggle}
+                <small>{copy.autoCheck.pictureContextHint}</small>
+              </span>
+            </label>
           </>
         )}
       </div>

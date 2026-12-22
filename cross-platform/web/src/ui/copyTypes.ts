@@ -195,6 +195,8 @@ export interface AppCopy {
     turnOff: string;
     autoRecheckToggle: string;
     autoRecheckHint: string;
+    pictureContextToggle: string;
+    pictureContextHint: string;
     sectionChecking: string;
     sectionQueued: (count: number) => string;
     sectionWriting: string;

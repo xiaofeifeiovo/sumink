@@ -82,10 +82,13 @@ export interface AISettings {
   referenceToolsForAsk: boolean;
   /** L2 for 自动检查 (frequent, automatic requests): default off. 全局转换 never uses tools. */
   referenceToolsForCheck: boolean;
+  /** 自动检查 sends the page's pictures along as context, once per conversation. Default on. */
+  pictureContextForCheck: boolean;
 }
 
 export const DEFAULT_REFERENCE_TOOLS_FOR_ASK = true;
 export const DEFAULT_REFERENCE_TOOLS_FOR_CHECK = false;
+export const DEFAULT_PICTURE_CONTEXT_FOR_CHECK = true;
 
 export interface PromptDefaults {
   formulaPrompt: string;
@@ -185,6 +188,7 @@ export function defaultSettings(prompts: PromptDefaults, env: SettingsEnvironmen
     dismissedPresets: [],
     referenceToolsForAsk: DEFAULT_REFERENCE_TOOLS_FOR_ASK,
     referenceToolsForCheck: DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
+    pictureContextForCheck: DEFAULT_PICTURE_CONTEXT_FOR_CHECK,
   };
 }
 
@@ -359,6 +363,7 @@ interface StoredConfig {
   dismissedPresets?: string[];
   referenceToolsForAsk?: boolean;
   referenceToolsForCheck?: boolean;
+  pictureContextForCheck?: boolean;
 }
 
 type StoredCatalogs = Record<
@@ -438,6 +443,7 @@ export function loadSettings(storage: KeyValueStorage | null, prompts: PromptDef
     dismissedPresets: Array.isArray(raw.dismissedPresets) ? raw.dismissedPresets.filter((x): x is string => typeof x === 'string') : [],
     referenceToolsForAsk: typeof raw.referenceToolsForAsk === 'boolean' ? raw.referenceToolsForAsk : DEFAULT_REFERENCE_TOOLS_FOR_ASK,
     referenceToolsForCheck: typeof raw.referenceToolsForCheck === 'boolean' ? raw.referenceToolsForCheck : DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
+    pictureContextForCheck: typeof raw.pictureContextForCheck === 'boolean' ? raw.pictureContextForCheck : DEFAULT_PICTURE_CONTEXT_FOR_CHECK,
   };
   for (const module of AI_MODULES) {
     const route = raw.routes?.[module];
@@ -507,6 +513,7 @@ export function saveSettings(storage: KeyValueStorage | null, settings: AISettin
     dismissedPresets: settings.dismissedPresets,
     referenceToolsForAsk: settings.referenceToolsForAsk,
     referenceToolsForCheck: settings.referenceToolsForCheck,
+    pictureContextForCheck: settings.pictureContextForCheck,
   };
   const catalogs: StoredCatalogs = {};
   for (const p of settings.providers) {

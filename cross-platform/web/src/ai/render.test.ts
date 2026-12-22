@@ -150,3 +150,73 @@ describe('selection image rendering', () => {
     expect(await renderer.renderAskImages(board, null, ids, 0)).toBeNull();
   });
 });
+
+describe('自动检查 picture context rendering', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** Records what is drawn on each canvas; pictures named in `broken` can't be decoded. */
+  function recording(broken: string[] = []) {
+    const canvases: { width: number; height: number; drawn: string[]; fills: number; transform: number[] }[] = [];
+    vi.stubGlobal('Path2D', class { addPath() {} });
+    vi.stubGlobal('OffscreenCanvas', class {
+      record;
+      constructor(width: number, height: number) {
+        this.record = { width, height, drawn: [] as string[], fills: 0, transform: [] as number[] };
+        canvases.push(this.record);
+      }
+      getContext() {
+        const { record } = this;
+        return {
+          fillRect() {}, beginPath() {},
+          fill() { record.fills += 1; },
+          setTransform(...values: number[]) { record.transform = values; },
+          drawImage(image: { name: string }) { record.drawn.push(image.name); },
+        };
+      }
+      async convertToBlob() { return new Blob(['encoded']); }
+    });
+    const images = new ImageCache();
+    const decoded = (id: string) => (broken.includes(id) ? null : ({ name: id } as unknown as ImageBitmap));
+    vi.spyOn(images, 'ensure').mockImplementation(async (im) => decoded(im.id));
+    vi.spyOn(images, 'get').mockImplementation((im) => decoded(im.id));
+    return { canvases, renderer: createCanvasAiRenderer({ strokeOutlineCommands: () => new Float64Array() }, images) };
+  }
+  const withPictures = (...pictures: [string, Rect][]) => {
+    const board = boardWith(stroke('ink', rect(10, 10, 50, 50)));
+    for (const [id, frame] of pictures) board.images.push({ id, frame, dataBase64: '' });
+    return board;
+  };
+
+  it('draws whole pictures without the ink or other pictures on them, one image each', async () => {
+    const { canvases, renderer } = recording();
+    const board = withPictures(['p1', rect(0, 0, 400, 300)], ['p2', rect(300, 200, 400, 300)], ['p3', rect(0, 900, 100, 100)], ['other', rect(0, 0, 50, 50)]);
+    const out = await renderer.pictureImages(board, ['p1', 'p2', 'p3'], 2000);
+    expect(out.map((im) => im?.rect)).toEqual([rect(0, 0, 400, 300), rect(300, 200, 400, 300), rect(0, 900, 100, 100)]);
+    expect(out.map((im) => [im?.width, im?.height])).toEqual([[800, 600], [800, 600], [200, 200]]); // at most 2x
+    expect(canvases.map((c) => c.drawn)).toEqual([['p1'], ['p2'], ['p3']]);
+    expect(canvases.every((c) => c.fills === 0)).toBe(true);
+  });
+
+  it('caps each picture at 1600 px a side and all of them at the pixels of one page image', async () => {
+    const { renderer } = recording();
+    const [large] = await renderer.pictureImages(withPictures(['p1', rect(0, 0, 3200, 800)]), ['p1'], 2000);
+    expect([large!.width, large!.height]).toEqual([1600, 400]);
+
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const many = withPictures(...ids.map((id, i): [string, Rect] => [id, rect(i * 900, 0, 800, 800)]));
+    const out = await renderer.pictureImages(many, ids, 2000);
+    const pixels = out.reduce((sum, im) => sum + im!.width * im!.height, 0);
+    expect(pixels).toBeLessThanOrEqual(2000 * 2000);
+    expect(pixels).toBeGreaterThan(2000 * 2000 * 0.98);
+    expect(new Set(out.map((im) => im!.width)).size).toBe(1); // shrunk alike
+  });
+
+  it('returns null instead of a blank image when a picture cannot be decoded', async () => {
+    const { canvases, renderer } = recording(['bad']);
+    const board = withPictures(['bad', rect(0, 0, 400, 300)], ['good', rect(300, 200, 400, 300)]);
+    const [none, good] = await renderer.pictureImages(board, ['bad', 'good'], 2000);
+    expect(none).toBeNull();
+    expect(good!.rect).toEqual(rect(300, 200, 400, 300));
+    expect(canvases.map((c) => c.drawn)).toEqual([['good']]);
+  });
+});

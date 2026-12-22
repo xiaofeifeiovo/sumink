@@ -20,6 +20,19 @@ export function previousVerdict(json: string): string {
   return `此块之前的检查结果：${json}`;
 }
 
+/**
+ * Before the pictures sent as context with a conversation or page request (`added`: pasted after
+ * the conversation started). Not part of the frozen bundle: nothing in the answer depends on it.
+ */
+export function picturesIntro(count: number, added: boolean): string {
+  return `以下是当前页${added ? '新增' : '附带'}的贴图（可能是题目、原文、参考答案或资料），共 ${count} 张，仅作上下文。不要检查贴图中的文字，也不要为贴图输出结果；请结合贴图内容判断手写块是否有误，例如抄错条件、漏译或与原文不符。`;
+}
+
+/** Text right before a picture ("贴图 1："). */
+export function pictureLabel(number: number): string {
+  return `贴图 ${number}：`;
+}
+
 export function checkBlock(tag: string): string {
   return `下面图片是新写完的块 ${tag}。请只判断 ${tag}，按上述 JSON 格式输出结果：`;
 }

@@ -241,6 +241,7 @@ describe('AI settings: 局部提问 route and L2 reference tools', () => {
     expect(s.routes.ask).toEqual({ providerId: DEFAULT_PROVIDER_ID, model: '', thoughtLevel: '' });
     expect(s.referenceToolsForAsk).toBe(true);
     expect(s.referenceToolsForCheck).toBe(false);
+    expect(s.pictureContextForCheck).toBe(true);
     expect(modulesUsing(s, DEFAULT_PROVIDER_ID)).toContain('ask');
   });
 
@@ -264,22 +265,25 @@ describe('AI settings: 局部提问 route and L2 reference tools', () => {
     expect(loaded.routes.ask).toEqual({ providerId: 'acp.antigravity', model: 'gemini', thoughtLevel: 'high' });
     expect(loaded.referenceToolsForAsk).toBe(true);
     expect(loaded.referenceToolsForCheck).toBe(false);
+    expect(loaded.pictureContextForCheck).toBe(true);
   });
 
-  it('a stored ask route and both switches persist', () => {
+  it('a stored ask route and the switches persist', () => {
     const storage = new MemoryStorage();
     const store = new AISettingsStore(storage, prompts);
     store.updateRoute('ask', { model: 'ask-model', thoughtLevel: 'low' });
     store.updateRoute('check', { model: 'check-model' });
-    store.update((s) => ({ ...s, referenceToolsForAsk: false, referenceToolsForCheck: true }));
+    store.update((s) => ({ ...s, referenceToolsForAsk: false, referenceToolsForCheck: true, pictureContextForCheck: false }));
     const saved = JSON.parse(storage.getItem(CONFIG_KEY)!);
     expect(saved.referenceToolsForAsk).toBe(false);
     expect(saved.referenceToolsForCheck).toBe(true);
+    expect(saved.pictureContextForCheck).toBe(false);
     const reloaded = loadSettings(storage, prompts);
     expect(reloaded.routes.ask).toEqual({ providerId: DEFAULT_PROVIDER_ID, model: 'ask-model', thoughtLevel: 'low' });
     expect(reloaded.routes.check.model).toBe('check-model');
     expect(reloaded.referenceToolsForAsk).toBe(false);
     expect(reloaded.referenceToolsForCheck).toBe(true);
+    expect(reloaded.pictureContextForCheck).toBe(false);
     expect(isRouteConfigured(reloaded, 'ask')).toBe(true);
   });
 
