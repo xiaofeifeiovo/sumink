@@ -63,7 +63,8 @@ npm run build                    # 生成当前桌面平台的默认安装包
   - 测试不得读写本机真实剪贴板或钥匙串：Rust 侧用 `AppState::with_clipboard` 注入 `MemoryClipboard`（钥匙串同理注入 `MemorySecretStore`），Web 侧经 `WebEnvironment` 的 `clipboardWriteText` / `execCopy` 注入。
   - `sumink-acp` 的离线测试通过 `/usr/bin/python3` 启动 `cross-platform/crates/sumink-acp/tests/fixtures/mock_agent.py`，不联网。
   - 改动 `crates/sumink-core` 或 `crates/sumink-wasm` 后，如要在 Web 侧生效或跑 `wasmGolden.test.ts` / `stage2.test.ts`，必须在 `cross-platform/web` 重新执行 `npm run build:wasm`。
-  - 修改分块时，用合成笔画断言每个块的类型和笔画归属。覆盖分式与带上下限的积分、后补笔画、以对齐等号开头的续行，以及孤立点击对行间距的影响。本机如有未跟踪的 `test/none.inkboard` 可用于回放实际书写顺序，但仓库测试不得依赖未跟踪文件，应能在全新检出时独立运行。
+  - 修改分块时，用合成笔画断言每个块的类型和笔画归属。覆盖分式与带上下限的积分、后补笔画、以等号开头的续行（不要求对齐，但超过 2 倍字高就不合并）、潦草的等号与倾斜分数线、下划线及其标注、花括号、插入补写、高笔画字母、连续正文换行，以及孤立点击对行间距的影响。相隔很远的内容即使意思连续也不强行并块。本机如有未跟踪的 `test/` 样本可用于回放实际书写顺序，但仓库测试不得依赖未跟踪文件，应能在全新检出时独立运行。
+  - 分块结果有意改变时，先逐项核对差异，再只更新 `golden/fixtures/real-samples-golden.json` 与 `stage2-vectors-golden.json` 中受影响的样本；`core-vectors-golden.json` 的合成布局应保持不变。
   - 手工回放脚本、解包文件、日志和校验截图集中放在仓库的 `tmp/`，保留其中已有的内容，提交时不要把 `tmp/` 或未跟踪样本带入 git。
 
 ## 六平台构建
@@ -113,7 +114,7 @@ gh run watch "$run_id" --exit-status &&
 - `sumink-core`：纯 Rust 核心引擎（零 UI / OS 依赖）：
   - `smoother.rs` / `geometry.rs`：向心 Catmull-Rom 增量平滑（`pressureSmoothing = 0.45`）、压感半径曲线 `r = max(0.35, width * 0.5 * (0.3 + p^0.8))`、逆时针圆与外切梯形 `Stamper` 与紧凑 `Float64Array` 路径命令流（`0 M / 1 L / 2 C / 3 Z`），供单次 `nonzero` 填充。
   - `ops.rs`：擦除并保色切分、套索/矩形框选（默认阈值 0.5）、点击命中、平移、插入/删除空间、图片等比例缩放。
-  - `layout.rs` / `pages.rs`：纯矢量分块（`text`、`formula`、`drawing`、`diagram`、`image`、`figure`，支持 `useGroups` AI 分组）与 `PageAssembler` 按块装页。
+  - `layout.rs` / `pages.rs`：纯矢量分块（`text`、`formula`、`drawing`、`diagram`、`image`、`figure`，支持 `useGroups` AI 分组）与 `PageAssembler` 按块装页。笔画先分为文字、横线、图形和标记四种角色；标记（下划线、插入斜线、行花括号）在成行之后才归属到所指的行，不参与行的几何判断。距离阈值都以估计字高为单位。
   - `store.rs`：冻结 `.sumink`（兼容 `.inkboard`）v1/v2 JSON 无损读写（坐标与压力 1/100 舍入，默认黑色省略 `color`，保留 `images`、`labels`、`groups`、`autoCheck` 及顶层可选扩展 `asks`、`notes`、`context`，单条错误隔离且 `pending -> interrupted`）。
   - `auto_check.rs` / `prompts.rs` / `reply_json.rs`：自动检查状态机、固定/开放页、块号回复解析与冻结提示词。
   - `latex_mathml.rs` / `latex_symbols.rs` / `grapheme.rs`：零依赖 LaTeX → 原生 MathML 转换器（供自动检查详情、局部提问、画布便签、公式预览与 Markdown 参考面板渲染公式）。

@@ -1,6 +1,8 @@
 //! Display-formula segmentation on synthetic ink: a fraction followed by an open integral with
 //! a raised limit, rows that sit close only through that raised ink, later insertions and stray
-//! taps. Built from simple polylines with a fixed text height, so no local sample is needed.
+//! taps. The second half covers loose handwriting: sloppy equals signs and fraction bars,
+//! underlines, braces, insertions, tall letters, running text and axis labels.
+//! Built from simple polylines with a fixed text height, so no local sample is needed.
 use sumink_core::*;
 
 const H: f64 = 16.;
@@ -290,7 +292,7 @@ fn indented_continuation_still_joins_its_derivation() {
 }
 
 #[test]
-fn aligned_leading_equals_join_nearby_rows_without_a_tap() {
+fn leading_equals_continue_the_formula_above_only_nearby() {
     let row = |x, y| {
         vec![
             bar(x, x + 10., y + 5.),
@@ -299,7 +301,14 @@ fn aligned_leading_equals_join_nearby_rows_without_a_tap() {
             letter(x + 32., y, 8., H),
         ]
     };
-    for (x, y, expected) in [(2., 2.75 * H, 1), (2., 3.5 * H, 2), (14., 2.75 * H, 2)] {
+    // The equals signs need not line up, but ink that sits far away is never pulled in.
+    for (x, y, expected) in [
+        (2., 2.75 * H, 1),
+        (14., 2.75 * H, 1),
+        (2., 3.5 * H, 2),
+        (14., 3.5 * H, 2),
+        (140., 2.75 * H, 2),
+    ] {
         let mut strokes = row(0., 0.);
         strokes.extend(row(x, y));
         let blocks = layout(&board(strokes));
@@ -339,4 +348,267 @@ fn axis_with_labels_on_different_rows_stays_a_drawing() {
         axis.kind,
         InkBlockKind::Drawing | InkBlockKind::Diagram
     ));
+}
+
+/// Letters of one row, 14 apart.
+fn word(x: f64, y: f64, n: usize) -> Vec<Stroke> {
+    (0..n)
+        .map(|k| letter(x + 14. * k as f64, y, 8., H))
+        .collect()
+}
+fn line_of<'a>(blocks: &'a [InkBlock], s: &Stroke) -> &'a InkLine {
+    block_of(blocks, s)
+        .lines
+        .iter()
+        .find(|l| l.stroke_ids.contains(&s.id))
+        .expect("the stroke belongs to a line")
+}
+fn owned(b: &InkBlock) -> Ids {
+    b.stroke_ids.iter().copied().collect()
+}
+
+#[test]
+fn hooked_and_uneven_bars_still_make_an_equals_sign() {
+    let pairs = [
+        // The pen hooks down before the first bar and up after the second.
+        [
+            ink(&[(20., 8.), (21., 5.), (29., 5.)]),
+            ink(&[(20., 10.), (28., 10.), (29., 7.)]),
+        ],
+        // A dash above a much longer one.
+        [bar(23., 26., 5.), bar(20., 30., 10.)],
+        // Both bars tilt.
+        [
+            ink(&[(20., 7.), (30., 3.5)]),
+            ink(&[(20., 12.), (30., 8.5)]),
+        ],
+    ];
+    for (k, pair) in pairs.into_iter().enumerate() {
+        let mut strokes = word(0., 0., 1);
+        strokes.extend(pair);
+        strokes.extend(word(40., 0., 2));
+        let blocks = layout(&board(strokes));
+        assert_eq!(blocks.len(), 1, "pair {k}");
+        assert_eq!(blocks[0].kind, InkBlockKind::Formula, "pair {k}");
+        assert!(blocks[0].lines[0].has_equals, "pair {k}");
+    }
+}
+
+#[test]
+fn flat_topped_denominator_is_a_fraction_not_an_equals_sign() {
+    // `a 1/Γ b`: the bar and the top of Γ are written one after the other, close and parallel.
+    let mut strokes = word(0., 0., 1);
+    strokes.push(stem(32., -14., 2.));
+    strokes.push(bar(20., 44., 8.));
+    strokes.push(bar(26., 38., 13.));
+    strokes.push(stem(26., 13., 29.));
+    strokes.extend(word(52., 0., 1));
+    let blocks = layout(&board(strokes));
+    assert_eq!(blocks.len(), 1);
+    let line = &blocks[0].lines[0];
+    assert!(line.has_fraction && !line.has_equals);
+}
+
+#[test]
+fn tilted_bar_shorter_than_its_denominator_is_a_fraction() {
+    // The bar climbs 0.8h; the letters follow it, so they overlap its bounds but not its ink.
+    let level = |x: f64| 31. - 13. * x / 56.;
+    let mut strokes: Vec<_> = [6., 20., 34., 48.]
+        .map(|x| letter(x, level(x + 4.) - 3. - H, 8., H))
+        .to_vec();
+    strokes.push(ink(&[(0., level(0.)), (56., level(56.))]));
+    // Written without gaps, the denominator reaches past both ends of the bar.
+    strokes.extend((0..7).map(|k| {
+        let x = -10. + 11. * k as f64;
+        letter(x, level(x + 4.) + 3., 8., H)
+    }));
+    let all = ids(&strokes);
+    let blocks = layout(&board(strokes));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].lines.len(), 1);
+    assert!(blocks[0].lines[0].has_fraction);
+    assert_eq!(owned(&blocks[0]), all);
+}
+
+#[test]
+fn underlines_and_their_notes_stay_with_the_row_above() {
+    let wave: Vec<_> = (0..=8)
+        .map(|k| (12. * k as f64, if k % 2 == 0 { 24. } else { 29. }))
+        .collect();
+    // A single straight line right above a note reads as a fraction, so only that one has none.
+    for (name, marks, noted) in [
+        ("wavy", vec![ink(&wave)], true),
+        ("double", vec![bar(0., 94., 23.), bar(2., 96., 28.)], true),
+        ("low", vec![bar(0., 94., 32.)], false),
+    ] {
+        let mut upper = word(0., 0., 7);
+        upper.extend(marks);
+        if noted {
+            // The note names the underlined words; the next row starts below it.
+            upper.extend([30., 42., 54.].map(|x| letter(x, 36., 8., 12.)));
+        }
+        let lower = word(0., 82., 7);
+        let mut strokes = upper.clone();
+        strokes.extend(lower.clone());
+        let blocks = layout(&board(strokes));
+        assert_eq!(blocks.len(), 2, "{name}");
+        assert_eq!(owned(block_of(&blocks, &upper[0])), ids(&upper), "{name}");
+        assert_eq!(owned(block_of(&blocks, &lower[0])), ids(&lower), "{name}");
+        for b in &blocks {
+            assert_eq!(b.kind, InkBlockKind::Text, "{name}");
+            assert!(b.lines.iter().all(|l| !l.has_equals && !l.has_fraction));
+        }
+    }
+}
+
+#[test]
+fn double_underline_does_not_reach_for_the_next_row() {
+    // The next row starts right below the lines, which must not turn into a fraction bar.
+    let mut upper = word(0., 0., 7);
+    upper.extend([bar(0., 60., 24.), bar(-2., 62., 30.)]);
+    let lower = word(0., 40., 7);
+    let mut strokes = upper.clone();
+    strokes.extend(lower.clone());
+    let blocks = layout(&board(strokes));
+    let (a, b) = (line_of(&blocks, &upper[0]), line_of(&blocks, &lower[0]));
+    assert_eq!(a.stroke_ids.iter().copied().collect::<Ids>(), ids(&upper));
+    assert_eq!(b.stroke_ids.iter().copied().collect::<Ids>(), ids(&lower));
+    assert!(!a.has_fraction && !a.has_equals);
+}
+
+#[test]
+fn tall_letters_belong_to_their_words() {
+    // Two touching f, 2.8h tall, inside a word; neither is an operator.
+    let f = |x: f64| {
+        ink(&[
+            (x + 9., -10.),
+            (x + 6., -14.),
+            (x + 3., -9.),
+            (x, 14.),
+            (x - 1., 31.),
+        ])
+    };
+    let mut strokes = word(0., 0., 3);
+    strokes.extend([f(44.), f(52.)]);
+    strokes.extend(word(66., 0., 3));
+    let all = ids(&strokes);
+    let blocks = layout(&board(strokes));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, InkBlockKind::Text);
+    assert_eq!(blocks[0].lines.len(), 1);
+    assert_eq!(owned(&blocks[0]), all);
+}
+
+#[test]
+fn rows_behind_a_brace_are_one_block() {
+    // Three rows, 2h apart and indented differently, of which only one has an equals sign.
+    let mut strokes = vec![ink(&[
+        (10., 0.),
+        (5., 4.),
+        (4., 50.),
+        (0., 56.),
+        (4., 62.),
+        (5., 108.),
+        (10., 112.),
+    ])];
+    strokes.extend(word(20., 0., 3));
+    strokes.extend([bar(64., 74., 5.), bar(64., 74., 10.)]);
+    strokes.extend(word(80., 0., 2));
+    strokes.extend(word(40., 48., 4));
+    strokes.extend(word(24., 96., 5));
+    let apart = word(0., 170., 5);
+    let braced = ids(&strokes);
+    strokes.extend(apart.clone());
+    let blocks = layout(&board(strokes.clone()));
+    assert_eq!(blocks.len(), 2);
+    let system = block_of(&blocks, &strokes[0]);
+    assert_eq!(system.kind, InkBlockKind::Formula);
+    assert_eq!(system.lines.len(), 3);
+    assert_eq!(owned(system), braced);
+    assert_eq!(owned(block_of(&blocks, &apart[0])), ids(&apart));
+}
+
+#[test]
+fn words_inserted_with_a_slanted_stroke_join_their_row() {
+    let row = word(0., 0., 12);
+    // Drawn afterwards from below the row to the words written beside it.
+    let mut inserted = vec![ink(&[(70., 18.), (92., 72.)])];
+    inserted.extend(word(98., 56., 4));
+    let mut strokes = row.clone();
+    strokes.extend(inserted);
+    let all = ids(&strokes);
+    let blocks = layout(&board(strokes));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].kind, InkBlockKind::Text);
+    assert_eq!(owned(&blocks[0]), all);
+}
+
+#[test]
+fn running_text_keeps_together_and_ends_at_a_short_row() {
+    // Long tails close most gaps between rows, so the one row without them looks far from the
+    // next. The fifth row stops early: the sixth starts another paragraph.
+    let pitch = 1.9 * H;
+    let rows: Vec<_> = (0..8)
+        .map(|k| {
+            let y = k as f64 * pitch;
+            let mut row = word(0., y, if k == 4 { 13 } else { 22 });
+            if k != 2 {
+                row.push(stem(90., y + 10., y + 28.));
+            }
+            row
+        })
+        .collect();
+    let blocks = layout(&board(rows.concat()));
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(
+        owned(block_of(&blocks, &rows[0][0])),
+        ids(&rows[..5].concat())
+    );
+    assert_eq!(
+        owned(block_of(&blocks, &rows[5][0])),
+        ids(&rows[5..].concat())
+    );
+    assert!(blocks.iter().all(|b| b.kind == InkBlockKind::Text));
+}
+
+#[test]
+fn narrow_passage_below_a_wide_one_is_not_cut_into_rows() {
+    let passage = |y: f64, letters: usize| -> Vec<Stroke> {
+        (0..4)
+            .flat_map(|k| word(0., y + 1.9 * H * k as f64, letters))
+            .collect()
+    };
+    // Every row of the second passage stops short of where the first one wraps.
+    let wide = passage(0., 22);
+    let narrow = passage(170., 13);
+    let blocks = layout(&board([wide.clone(), narrow.clone()].concat()));
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(owned(block_of(&blocks, &wide[0])), ids(&wide));
+    assert_eq!(owned(block_of(&blocks, &narrow[0])), ids(&narrow));
+}
+
+#[test]
+fn axes_keep_their_labels_and_are_no_fraction_bar() {
+    let note = word(0., 60., 4);
+    // Crossing axes with a curve; ink on both sides of the horizontal one.
+    let mut plot = vec![
+        stem(110., 0., 160.),
+        ink(&[(100., 130.), (260., 128.)]),
+        ink(&[(110., 120.), (150., 60.), (200., 40.), (250., 36.)]),
+    ];
+    // A tick label left of the axis, on the note's row, and two below the other axis.
+    plot.push(letter(96., 60., 8., H));
+    plot.extend([letter(150., 134., 8., H), letter(200., 134., 8., H)]);
+    plot.push(letter(170., 108., 8., H));
+    let mut strokes = note.clone();
+    strokes.extend(plot.clone());
+    let blocks = layout(&board(strokes));
+    assert_eq!(blocks.len(), 2);
+    let drawing = block_of(&blocks, &plot[0]);
+    assert!(!matches!(
+        drawing.kind,
+        InkBlockKind::Text | InkBlockKind::Formula
+    ));
+    assert_eq!(owned(drawing), ids(&plot));
+    assert_eq!(owned(block_of(&blocks, &note[0])), ids(&note));
 }

@@ -276,6 +276,32 @@ enum Role {
     Text,
     Rule,
     Graphic,
+    /// Underlines, insertion marks and row braces: they follow the rows they point at and never
+    /// shape a row themselves.
+    Mark,
+}
+impl Role {
+    fn writing(self) -> bool {
+        matches!(self, Role::Text | Role::Rule)
+    }
+}
+/// A long, roughly horizontal stroke that turns up and down at least three times.
+fn is_wavy(ps: &[Point], raw: Rect, total: f64, h: f64) -> bool {
+    if raw.width < 2. * h || raw.width < 0.75 * total || raw.height > 0.35 * raw.width {
+        return false;
+    }
+    let (mut turns, mut up, mut extreme) = (0, None, ps[0].y);
+    for p in ps {
+        let rising = p.y < extreme;
+        if up == Some(rising) {
+            extreme = p.y
+        } else if (p.y - extreme).abs() >= 0.1 * h {
+            turns += up.is_some() as usize;
+            up = Some(rising);
+            extreme = p.y
+        }
+    }
+    turns >= 3
 }
 #[derive(Clone)]
 struct Line {
@@ -284,8 +310,18 @@ struct Line {
     frac: bool,
     eq: bool,
     kind: InkBlockKind,
-    /// Stray taps kept with this line; they never decide which lines join.
-    taps: Vec<usize>,
+    /// Stray taps, underlines with their notes, and insertions kept with this line; they never
+    /// decide which lines join.
+    extras: Vec<usize>,
+    /// The brace that gathers this line with others; the topmost of them carries its stroke.
+    brace: Option<usize>,
+    carried: Option<usize>,
+}
+impl Line {
+    /// Every stroke the line owns.
+    fn ink(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.strokes.iter().chain(&self.extras).copied()
+    }
 }
 #[derive(Clone)]
 struct Graphic {
@@ -306,6 +342,8 @@ struct Analyzer<'a> {
     eq: Vec<bool>,
     runs: Vec<Vec<usize>>,
     wires: BTreeSet<usize>,
+    /// Slanted strokes drawn from a row to words written beside it afterwards.
+    carets: Vec<usize>,
     glyph: UnionFind,
     gr: Vec<Rect>,
 }
@@ -327,6 +365,7 @@ impl<'a> Analyzer<'a> {
             eq: vec![false; n],
             runs: vec![],
             wires: BTreeSet::new(),
+            carets: vec![],
             glyph: UnionFind::new(n),
         };
         for s in &b.strokes {
@@ -337,7 +376,10 @@ impl<'a> Analyzer<'a> {
             let chord = first.distance(last);
             let straight = total >= h && chord >= 0.93 * total;
             let raw = bounding_rect(&ps);
-            let flat = total >= h && raw.width >= 0.9 * total && raw.height <= 0.2 * raw.width;
+            // The pen often hooks where a bar starts or ends, so its length exceeds its width.
+            let flat = total >= h
+                && ((raw.width >= 0.9 * total && raw.height <= 0.2 * raw.width)
+                    || (raw.width >= 0.8 * total && raw.height <= 0.3 * raw.width));
             let horiz =
                 (straight && (last.y - first.y).abs() <= 0.27 * (last.x - first.x).abs()) || flat;
             let r = s.bounds;
@@ -345,7 +387,9 @@ impl<'a> Analyzer<'a> {
                 || r.height > 2.4 * h
                 || (r.width > 3. * h && r.height > 1.7 * h)
                 || (straight && !horiz && total > 3. * h);
-            a.role.push(if graphic {
+            a.role.push(if is_wavy(&ps, raw, total, h) {
+                Role::Mark
+            } else if graphic {
                 Role::Graphic
             } else if horiz {
                 Role::Rule
@@ -398,60 +442,116 @@ impl<'a> Analyzer<'a> {
     }
     fn find_equals_signs(&mut self) {
         let h = self.h;
-        let grid = self.grid(
-            2. * h,
-            self.indices().filter(|&i| self.role[i] != Role::Graphic),
-        );
+        let grid = self.grid(2. * h, self.indices().filter(|&i| self.role[i].writing()));
+        // Height of a bar, and whether it is drawn cleanly: hooks and very short strokes also occur
+        // inside characters, so a pair with such a bar must stand clear of other ink, and the
+        // newest stroke may still turn out to be part of a character.
+        let bars: Vec<_> = self
+            .indices()
+            .map(|i| {
+                let ps = &self.samples[i];
+                let (a, b) = (ps[0], ps[ps.len() - 1]);
+                let len = self.length[i];
+                let raw = bounding_rect(ps);
+                let clean = len >= 0.2 * h
+                    && a.distance(b) >= 0.7 * len
+                    && (a.y - b.y).abs() <= 0.5 * (a.x - b.x).abs();
+                let rough =
+                    len >= 0.06 * h && raw.width >= 0.6 * len && raw.height <= 0.5 * raw.width;
+                (self.role[i].writing() && (clean || rough))
+                    .then(|| (ps.iter().map(|p| p.y).sum::<f64>() / ps.len() as f64, clean))
+            })
+            .collect();
         for i in 0..self.r.len().saturating_sub(1) {
             let j = i + 1;
-            let bar = |i: usize| {
-                let len = self.length[i];
-                let ps = &self.samples[i];
-                let a = ps[0];
-                let b = ps[ps.len() - 1];
-                (self.role[i] != Role::Graphic
-                    && len >= 0.2 * h
-                    && len <= 2.5 * h
-                    && a.distance(b) >= 0.7 * len
-                    && (a.y - b.y).abs() <= 0.5 * (a.x - b.x).abs())
-                .then(|| ps.iter().map(|p| p.y).sum::<f64>() / ps.len() as f64)
-            };
-            let (Some(y), Some(z)) = (bar(i), bar(j)) else {
+            let (Some((y, tidy)), Some((z, neat))) = (bars[i], bars[j]) else {
                 continue;
             };
             let a = self.r[i];
             let b = self.r[j];
-            let overlap = a.max_x().min(b.max_x()) - a.x.max(b.x);
+            let (left, right) = (a.x.max(b.x), a.max_x().min(b.max_x()));
+            let overlap = right - left;
             let g = (y - z).abs();
+            let (short, long) = (
+                self.length[i].min(self.length[j]),
+                self.length[i].max(self.length[j]),
+            );
             if overlap < 0.5 * a.width.min(b.width)
                 || g < 0.08 * h
-                || g > 0.7 * h
-                || self.length[i].min(self.length[j]) < 0.4 * self.length[i].max(self.length[j])
+                || g > 1.1 * h
+                || short < 0.25 * long
+                || long < 0.2 * h
             {
                 continue;
             }
-            let around = Rect::new(
-                a.x.max(b.x) + 0.1 * overlap,
-                y.min(z) - g,
-                0.8 * overlap,
-                3. * g,
-            );
-            if !grid.query(around).iter().any(|&k| {
-                k != i && k != j && self.samples[k].iter().any(|&p| around.contains_point(p))
-            }) {
+            let inked = |zone: Rect| {
+                grid.query(zone).iter().any(|&k| {
+                    k != i && k != j && self.samples[k].iter().any(|&p| zone.contains_point(p))
+                })
+            };
+            let around = Rect::new(left + 0.1 * overlap, y.min(z) - g, 0.8 * overlap, 3. * g);
+            if inked(around)
+                || !(tidy && neat && short >= 0.4 * long)
+                    && (j + 1 == self.r.len() || inked(a.union(b).inset_by(-0.15 * h, -0.3 * h)))
+            {
+                continue;
+            }
+            // Ink right above the pair tells an underline by its width; ink on both sides of an
+            // uneven pair is a fraction whose denominator starts with a flat top, as in 1/Γ.
+            let (top, bottom) = if y < z { (a, b) } else { (b, a) };
+            let beside = |bar: Rect, y: f64, height: f64| {
+                let zone = Rect::new(bar.x - 0.1 * h, y, bar.width + 0.2 * h, height);
+                grid.query(zone)
+                    .into_iter()
+                    .filter(|&k| k != i && k != j && span(self.r[k]) >= 0.18 * h)
+                    .filter(|&k| self.samples[k].iter().any(|&p| zone.contains_point(p)))
+                    .collect::<Vec<_>>()
+            };
+            let over = beside(top, y.min(z) - 0.5 * h, 0.5 * h);
+            // Too long for an equals sign, the pair may hang a little below its words.
+            let hung = if short >= 2.2 * h {
+                beside(top, y.min(z) - 1.2 * h, 1.2 * h)
+            } else {
+                vec![]
+            };
+            if short >= 1.2 * h
+                && (self.covered(&over, left, right) >= 0.6
+                    || self.covered(&hung, left, right) >= 0.6)
+            {
+                self.role[i] = Role::Mark;
+                self.role[j] = Role::Mark
+            } else if long <= 2.5 * h
+                && g <= 0.7 * h
+                && (short >= 0.6 * long
+                    || over.is_empty()
+                    || beside(bottom, y.max(z), 0.5 * h).is_empty())
+            {
                 self.eq[i] = true;
                 self.eq[j] = true;
                 self.merge(i, j, f64::INFINITY)
             }
         }
     }
+    /// Share of the span `left..right` that the given strokes stretch over, gaps included.
+    fn covered(&self, strokes: &[usize], left: f64, right: f64) -> f64 {
+        let ink = area(strokes.iter().map(|&k| self.r[k]));
+        if ink.is_null() {
+            return 0.;
+        }
+        (ink.max_x().min(right) - ink.x.max(left)) / (right - left).max(1.)
+    }
+    /// Height of a roughly horizontal stroke at `x`, so tilted bars are tested where the ink is.
+    fn level(&self, i: usize, x: f64) -> f64 {
+        self.samples[i]
+            .iter()
+            .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
+            .unwrap()
+            .y
+    }
     // Test both sides of each rule before binding numerator and denominator.
     fn resolve_rules(&mut self) {
         let h = self.h;
-        let grid = self.grid(
-            2. * h,
-            self.indices().filter(|&i| self.role[i] != Role::Graphic),
-        );
+        let grid = self.grid(2. * h, self.indices().filter(|&i| self.role[i].writing()));
         let graphics = self.grid(
             4. * h,
             self.indices().filter(|&i| self.role[i] == Role::Graphic),
@@ -464,7 +564,7 @@ impl<'a> Analyzer<'a> {
         for i in rules {
             let r = self.r[i];
             let near: Vec<_> = grid
-                .query(r.inset_by(-h, -0.8 * h))
+                .query(r.inset_by(-2. * h, -0.8 * h))
                 .into_iter()
                 .filter(|&k| k != i)
                 .collect();
@@ -474,59 +574,123 @@ impl<'a> Analyzer<'a> {
                 .copied()
                 .chain(graphics.query(r.inset_by(-h, -0.8 * h)))
                 .collect();
-            let mut above = vec![];
-            let mut below = vec![];
-            let mut spills = false;
+            let mut sides = [vec![], vec![]];
             for &s in &near {
                 let b = self.r[s];
-                let up = b.max_y() <= r.mid_y() && b.max_y() >= r.y - 0.8 * h;
-                let down = b.y >= r.mid_y() && b.y <= r.max_y() + 0.8 * h;
-                if !(up || down) || b.max_x() < r.x - h || b.x > r.max_x() + h {
-                    continue;
-                }
-                if b.max_x().min(r.max_x() + 0.3 * h) - b.x.max(r.x - 0.3 * h)
-                    >= 0.5 * b.width.max(1.)
-                {
-                    if up {
-                        above.push(s)
-                    } else {
-                        below.push(s)
-                    }
-                } else if b.height >= 0.4 * h {
-                    let mid = b.mid_x();
-                    let (lo, hi) = if mid < r.mid_x() {
-                        (mid, r.x)
-                    } else {
-                        (r.max_x(), mid)
-                    };
-                    spills |= !walls.iter().any(|&k| {
-                        let t = self.r[k];
-                        k != s
-                            && t.mid_x() > lo
-                            && t.mid_x() < hi
-                            && t.y <= r.mid_y() + 0.25 * h
-                            && t.max_y() >= r.mid_y() - 0.25 * h
-                    })
+                let y = self.level(i, b.mid_x().clamp(r.x, r.max_x()));
+                if b.max_y() <= y + 0.08 * h && b.max_y() >= y.min(r.y) - 0.8 * h {
+                    sides[0].push(s)
+                } else if b.y >= y - 0.08 * h && b.y <= y.max(r.max_y()) + 0.8 * h {
+                    sides[1].push(s)
                 }
             }
+            let mut spills = false;
+            for side in &mut sides {
+                side.sort_by(|&a, &b| self.r[a].x.total_cmp(&self.r[b].x));
+                let mut held = vec![];
+                // Strokes written without a gap are one operand, which may overhang the bar a little.
+                let mut rest = &side[..];
+                while !rest.is_empty() {
+                    let mut end = self.r[rest[0]].max_x();
+                    let n = 1 + rest[1..]
+                        .iter()
+                        .take_while(|&&s| {
+                            let joined = self.r[s].x - end <= 0.3 * h;
+                            end = end.max(self.r[s].max_x());
+                            joined
+                        })
+                        .count();
+                    let (chain, after) = rest.split_at(n);
+                    rest = after;
+                    let c = area(chain.iter().map(|&s| self.r[s]));
+                    let shared = c.max_x().min(r.max_x()) - c.x.max(r.x);
+                    if shared >= 0.6 * c.width
+                        && r.x - c.x <= 0.9 * h
+                        && c.max_x() - r.max_x() <= 0.9 * h
+                    {
+                        held.extend(chain);
+                        continue;
+                    }
+                    for &s in chain {
+                        let b = self.r[s];
+                        if b.max_x() < r.x - h || b.x > r.max_x() + h {
+                            continue;
+                        }
+                        if b.max_x().min(r.max_x() + 0.3 * h) - b.x.max(r.x - 0.3 * h)
+                            >= 0.5 * b.width.max(1.)
+                        {
+                            held.push(s)
+                        } else if b.height >= 0.4 * h {
+                            let mid = b.mid_x();
+                            let (lo, hi) = if mid < r.mid_x() {
+                                (mid, r.x)
+                            } else {
+                                (r.max_x(), mid)
+                            };
+                            spills |= !walls.iter().any(|&k| {
+                                let t = self.r[k];
+                                k != s
+                                    && t.mid_x() > lo
+                                    && t.mid_x() < hi
+                                    && t.y <= r.mid_y() + 0.25 * h
+                                    && t.max_y() >= r.mid_y() - 0.25 * h
+                            })
+                        }
+                    }
+                }
+                *side = held
+            }
+            let [above, below] = sides;
+            // An underline may also hang a little lower, where only a dash would have ink beside it.
+            let hangs = || {
+                let zone = Rect::new(r.x, r.y - 1.2 * h, r.width, 1.2 * h);
+                let over: Vec<_> = grid
+                    .query(zone)
+                    .into_iter()
+                    .filter(|&k| k != i && self.r[k].mid_y() < r.y && self.r[k].max_y() >= zone.y)
+                    .collect();
+                self.covered(&over, r.x, r.max_x()) >= 0.6
+                    && !walls.iter().any(|&k| {
+                        let t = self.r[k];
+                        gap(t, r) <= 0.6 * h
+                            && (t.max_x() <= r.x || t.x >= r.max_x())
+                            && t.y < r.max_y()
+                            && t.max_y() > r.y
+                    })
+            };
+            let operands = area(above.iter().chain(&below).map(|&s| self.r[s]));
             let substantial =
                 |i: &usize| self.role[*i] == Role::Text && span(self.r[*i]) >= 0.18 * h;
+            // A long line that ends at a drawing, or that a drawing crosses, is part of it.
+            let ends = [self.samples[i][0], *self.samples[i].last().unwrap()];
             if self.length[i] > 3. * h
                 && graphics
                     .query(r.inset_by(-0.4 * h, -0.4 * h))
                     .iter()
                     .any(|&j| {
-                        [self.samples[i][0], *self.samples[i].last().unwrap()]
-                            .iter()
-                            .any(|end| self.samples[j].iter().any(|p| p.distance(*end) < 0.4 * h))
+                        let joins = |p: &Point| ends.iter().any(|end| p.distance(*end) < 0.4 * h);
+                        let crosses = |w: &[Point]| {
+                            let side = |p: Point| p.y - self.level(i, p.x);
+                            let x = (w[0].x + w[1].x) / 2.;
+                            x > r.x + 0.4 * h
+                                && x < r.max_x() - 0.4 * h
+                                && side(w[0]) * side(w[1]) < 0.
+                        };
+                        self.samples[j].iter().any(joins) || self.samples[j].windows(2).any(crosses)
                     })
             {
                 self.role[i] = Role::Graphic
-            } else if !spills && above.iter().any(substantial) && below.iter().any(substantial) {
+            } else if !spills
+                && above.iter().any(substantial)
+                && below.iter().any(substantial)
+                && operands.width >= 0.5 * r.width
+            {
                 self.frac[i] = true;
                 for s in above.into_iter().chain(below) {
                     self.merge(i, s, f64::INFINITY)
                 }
+            } else if self.length[i] >= 2.2 * h && hangs() {
+                self.role[i] = Role::Mark
             } else if !above.is_empty() {
                 for s in above {
                     self.merge(i, s, f64::INFINITY)
@@ -646,76 +810,118 @@ impl<'a> Analyzer<'a> {
             }
         }
         let matrix: BTreeSet<_> = self.runs.iter().flatten().copied().collect();
-        let mut rescued = vec![];
-        for i in graphics {
-            let r = self.r[i];
-            let ps = &self.samples[i];
-            if matrix.contains(&i)
-                || r.height <= 2.4 * h
-                || r.width > 1.2 * r.height
-                || ps[0].distance(*ps.last().unwrap()) <= 0.6 * h
-            {
-                continue;
-            }
-            let near: Vec<_> = grid
-                .query(r.inset_by(-1.5 * h, -0.5 * h))
-                .into_iter()
-                .filter(|&j| j != i)
-                .collect();
-            if near.iter().any(|&j| {
-                self.role[j] == Role::Graphic
-                    && gap(r, self.r[j]) <= 0.5 * h
-                    && self.distance(&[i], &[j]) <= 0.5 * h
-            }) {
-                continue;
-            }
-            let ns: Vec<_> = near
-                .into_iter()
-                .filter(|&j| {
-                    let t = self.r[j];
-                    self.role[j] != Role::Graphic
-                        && r.max_y().min(t.max_y()) - r.y.max(t.y) >= 0.5 * t.height
-                        && gap(r, t) <= 1.5 * h
-                })
-                .collect();
-            // Strokes already bound into one glyph, such as a fraction's numerator, bar and
-            // denominator, count as one row, not three.
-            let ys = ns
+        let mut open: Vec<_> = graphics
+            .into_iter()
+            .filter(|&i| {
+                let r = self.r[i];
+                let ps = &self.samples[i];
+                !matrix.contains(&i)
+                    && r.height > 2.4 * h
+                    && r.width <= 1.2 * r.height
+                    && ps[0].distance(*ps.last().unwrap()) > 0.6 * h
+                    && self.stands_in_row(i, &grid)
+            })
+            .collect();
+        // Tall letters and operators may touch each other, as in "ff" or "[∫". One that touches
+        // any other drawing belongs to that drawing, and so does whatever leans on it.
+        loop {
+            let kept: Vec<_> = open
                 .iter()
-                .map(|&j| self.gr[self.glyph.root(j)])
-                .filter(|t| {
-                    t.height >= 0.6 * h
-                        && !((t.mid_y() - r.mid_y()).abs() > 0.25 * r.height
-                            && t.height < 0.9 * h
-                            && t.width < 1.2 * h)
+                .copied()
+                .filter(|&i| {
+                    !grid
+                        .query(self.r[i].inset_by(-0.5 * h, -0.5 * h))
+                        .into_iter()
+                        .any(|j| {
+                            self.role[j] == Role::Graphic
+                                && !open.contains(&j)
+                                && gap(self.r[i], self.r[j]) <= 0.5 * h
+                                && self.distance(&[i], &[j]) <= 0.5 * h
+                        })
                 })
-                .map(|t| t.mid_y());
-            if ys.clone().fold(f64::NEG_INFINITY, f64::max) - ys.fold(f64::INFINITY, f64::min)
-                > 2. * h
-            {
-                continue;
+                .collect();
+            if kept.len() == open.len() {
+                break;
             }
-            if ns
+            open = kept
+        }
+        for i in open {
+            self.role[i] = Role::Text;
+            self.operator[i] = self.swings(i)
+        }
+        // A lone slanted stroke with words written right after it, beside it, marks an insertion.
+        for i in 0..self.r.len().saturating_sub(1) {
+            let (r, t) = (self.r[i], self.r[i + 1]);
+            if self.role[i] == Role::Graphic
+                && self.role[i + 1].writing()
+                && self.straight[i]
+                && r.height <= 6. * h
+                && r.width >= 0.15 * r.height
+                && t.mid_x() > r.mid_x()
+                && t.mid_y() > r.y
+                && t.mid_y() < r.max_y()
+                && t.x - r.max_x() <= h
+                && !grid
+                    .query(r.inset_by(-0.5 * h, -0.5 * h))
+                    .into_iter()
+                    .any(|j| {
+                        j != i
+                            && self.role[j] == Role::Graphic
+                            && self.distance(&[i], &[j]) <= 0.5 * h
+                    })
+            {
+                self.role[i] = Role::Mark;
+                self.carets.push(i)
+            }
+        }
+    }
+    /// Whether a tall stroke has writing at its middle that forms one row, limits aside.
+    fn stands_in_row(&self, i: usize, grid: &Grid) -> bool {
+        let h = self.h;
+        let r = self.r[i];
+        let ns: Vec<_> = grid
+            .query(r.inset_by(-1.5 * h, -0.5 * h))
+            .into_iter()
+            .filter(|&j| {
+                let t = self.r[j];
+                j != i
+                    && self.role[j].writing()
+                    && r.max_y().min(t.max_y()) - r.y.max(t.y) >= 0.5 * t.height
+                    && gap(r, t) <= 1.5 * h
+            })
+            .collect();
+        // Strokes already bound into one glyph, such as a fraction's numerator, bar and
+        // denominator, count as one row, not three.
+        let ys = ns
+            .iter()
+            .map(|&j| self.gr[self.glyph.root(j)])
+            .filter(|t| {
+                let outer = (t.mid_y() - r.mid_y()).abs() > 0.25 * r.height;
+                let limit = (t.height < 0.9 * h && t.width < 1.2 * h)
+                    || (t.height < 1.3 * h && t.width < 3. * h && t.mid_x() >= r.mid_x());
+                t.height >= 0.6 * h && !(outer && limit)
+            })
+            .map(|t| t.mid_y());
+        ys.clone().fold(f64::NEG_INFINITY, f64::max) - ys.fold(f64::INFINITY, f64::min) <= 2. * h
+            && ns
                 .iter()
                 .any(|&j| (self.r[j].mid_y() - r.mid_y()).abs() <= h.max(0.35 * r.height))
-            {
-                rescued.push(i);
-                self.operator[i] = r.height > 3. * h
-                    || !ns
-                        .iter()
-                        .any(|&j| r.intersects(self.r[j]) && self.distance(&[i], &[j]) < 0.2 * h)
-            }
-        }
-        for i in rescued {
-            self.role[i] = Role::Text
-        }
+    }
+    /// An integral sign hooks one way at the top and the other way at the bottom, so it runs on
+    /// both sides of the line between its ends. Tails of f and y, brackets and slashes do not.
+    fn swings(&self, i: usize) -> bool {
+        let ps = &self.samples[i];
+        let (a, b) = (ps[0], ps[ps.len() - 1]);
+        let chord = a.distance(b).max(1.);
+        let sides = ps
+            .iter()
+            .map(|p| ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / chord);
+        let limit = 0.04 * self.r[i].height;
+        sides.clone().fold(0., f64::max) >= limit && sides.fold(0., f64::min) <= -limit
     }
     fn build_glyphs(&mut self) {
         let h = self.h;
-        let text: Vec<_> = self
-            .indices()
-            .filter(|&i| self.role[i] != Role::Graphic)
-            .collect();
+        let text: Vec<_> = self.indices().filter(|&i| self.role[i].writing()).collect();
         for w in text.windows(2) {
             if gap(self.r[w[0]], self.r[w[1]]) <= 0.45 * h {
                 self.merge(w[0], w[1], 1.6 * h)
@@ -767,7 +973,7 @@ impl<'a> Analyzer<'a> {
         let h = self.h;
         let members = self
             .glyph
-            .groups(self.indices().filter(|&i| self.role[i] != Role::Graphic));
+            .groups(self.indices().filter(|&i| self.role[i].writing()));
         let rs: Vec<_> = members
             .iter()
             .map(|m| self.gr[self.glyph.root(m[0])])
@@ -842,7 +1048,13 @@ impl<'a> Analyzer<'a> {
                 if overlap >= 0.4 * a.height.min(b.height).max(1.)
                     && gx <= 5. * h
                     && (a.mid_y() - b.mid_y()).abs() <= 0.75 * a.height.max(b.height)
-                    && (gx <= 3. * h || (!touches(i) && !touches(j)))
+                    && (gx <= 1.5 * h
+                        || match (touches(i), touches(j)) {
+                            (false, false) => true,
+                            (true, true) => gx <= 3. * h,
+                            // Tick labels belong to their axis, not to the row beside it.
+                            _ => false,
+                        })
                     && !(if a.x < b.x {
                         blocked(a, b)
                     } else {
@@ -863,15 +1075,26 @@ impl<'a> Analyzer<'a> {
             if span(r) > 1.5 * h {
                 continue;
             }
-            if let Some((j, _)) = gr
+            let row = gr
                 .iter()
                 .enumerate()
                 .filter(|(j, t)| *j != i && span(**t) > 1.5 * h)
                 .map(|(j, &t)| (j, gap(r, t)))
                 .filter(|v| v.1 <= 0.5 * h)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-            {
-                fragments.union(i, j)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((j, near)) = row {
+                // A label closer to a drawing than to the row is left for the drawing.
+                let ink: Vec<_> = groups[i]
+                    .iter()
+                    .flat_map(|&k| members[k].iter().copied())
+                    .collect();
+                if !graphics
+                    .query(r.inset_by(-near, -near))
+                    .iter()
+                    .any(|&g| self.distance(&ink, &[g]) < near)
+                {
+                    fragments.union(i, j)
+                }
             }
         }
         fragments
@@ -887,26 +1110,231 @@ impl<'a> Analyzer<'a> {
                 strokes.sort_unstable();
                 let frac = strokes.iter().any(|&i| self.frac[i]);
                 let eq = strokes.iter().any(|&i| self.eq[i]);
-                let kind = self
-                    .label(&strokes)
-                    .filter(|k| k.writing())
-                    .unwrap_or_else(|| {
-                        if frac || eq || strokes.iter().any(|&i| self.operator[i]) {
-                            Formula
-                        } else {
-                            Text
-                        }
-                    });
+                let kind = if frac || eq || strokes.iter().any(|&i| self.operator[i]) {
+                    Formula
+                } else {
+                    Text
+                };
                 Line {
                     strokes,
                     r,
                     frac,
                     eq,
                     kind,
-                    taps: vec![],
+                    extras: vec![],
+                    brace: None,
+                    carried: None,
                 }
             })
             .collect()
+    }
+    /// Gives underlines, insertions and braces to the rows they point at. A mark without such a
+    /// row is an ordinary drawing.
+    fn attach_marks(&mut self, lines: &mut Vec<Line>) {
+        let marks: Vec<_> = self
+            .indices()
+            .filter(|&i| self.role[i] == Role::Mark)
+            .collect();
+        for i in marks {
+            let owned = if self.carets.contains(&i) {
+                self.attach_caret(i, lines)
+            } else {
+                self.attach_underline(i, lines)
+            };
+            if !owned {
+                self.role[i] = Role::Graphic
+            }
+        }
+        self.attach_insertions(lines);
+        lines.retain(|l| !l.strokes.is_empty());
+        self.attach_braces(lines)
+    }
+    /// Moves line `from` into line `to` without changing the row geometry of `to`.
+    fn tuck(lines: &mut [Line], from: usize, to: usize) {
+        let mut ink = std::mem::take(&mut lines[from].strokes);
+        ink.append(&mut lines[from].extras);
+        lines[to].extras.extend(ink)
+    }
+    fn attach_underline(&self, i: usize, lines: &mut [Line]) -> bool {
+        let h = self.h;
+        let m = self.r[i];
+        let y = |r: Rect| self.level(i, r.mid_x().clamp(m.x, m.max_x()));
+        let zone = Rect::new(m.x, m.y - 2. * h, m.width, m.height + 2. * h);
+        let owner = (0..lines.len())
+            .filter(|&k| lines[k].r.intersects(zone))
+            .filter_map(|k| {
+                let over: Vec<_> = lines[k]
+                    .strokes
+                    .iter()
+                    .copied()
+                    .filter(|&s| {
+                        let r = self.r[s];
+                        r.mid_y() < y(r) && y(r) - r.max_y() <= 2. * h
+                    })
+                    .collect();
+                let near = over.iter().map(|&s| y(self.r[s]) - self.r[s].max_y());
+                let near = near.fold(f64::INFINITY, f64::min);
+                (near <= 1.2 * h && self.covered(&over, m.x, m.max_x()) >= 0.4).then_some((k, near))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((owner, _)) = owner else {
+            return false;
+        };
+        lines[owner].extras.push(i);
+        // A short note right under the underline names the underlined part.
+        for k in 0..lines.len() {
+            let r = lines[k].r;
+            if k != owner
+                && !lines[k].strokes.is_empty()
+                && r.y >= y(r) - 0.3 * h
+                && r.y <= y(r) + 1.2 * h
+                && r.width <= m.width + h
+                && r.max_x().min(m.max_x()) - r.x.max(m.x) >= 0.5 * r.width.min(m.width)
+                && self.leading_equals(&lines[k]).is_none()
+            {
+                Self::tuck(lines, k, owner)
+            }
+        }
+        true
+    }
+    /// The line, other than `text`, that a mark written later reaches with one of its ends.
+    fn pointed_row(&self, mark: usize, text: usize, lines: &[Line]) -> Option<usize> {
+        let h = self.h;
+        let words = lines[text].r;
+        let ps = &self.samples[mark];
+        [ps[0], ps[ps.len() - 1]]
+            .into_iter()
+            .flat_map(|p| {
+                lines
+                    .iter()
+                    .enumerate()
+                    .filter(move |(k, l)| {
+                        *k != text
+                            && !l.strokes.is_empty()
+                            && l.r.width >= words.width
+                            && p.y >= l.r.y - 0.3 * h
+                            && p.y <= l.r.max_y() + 0.3 * h
+                            && !(words.mid_y() > l.r.y && words.mid_y() < l.r.max_y())
+                    })
+                    .filter_map(move |(k, l)| {
+                        let beside = |r: Rect| (r.x - p.x).max(p.x - r.max_x()).max(0.);
+                        let near = l.strokes.iter().filter(|&&s| beside(self.r[s]) <= 3. * h);
+                        let gap = near.clone().map(|&s| beside(self.r[s]));
+                        let gap = gap.fold(f64::INFINITY, f64::min);
+                        (gap <= 1.5 * h && near.clone().all(|&s| s < mark)).then_some((k, gap))
+                    })
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|v| v.0)
+    }
+    fn attach_caret(&self, i: usize, lines: &mut [Line]) -> bool {
+        let Some(text) = lines.iter().position(|l| l.strokes.contains(&(i + 1))) else {
+            return false;
+        };
+        let Some(row) = self.pointed_row(i, text, lines) else {
+            return false;
+        };
+        lines[row].extras.push(i);
+        Self::tuck(lines, text, row);
+        true
+    }
+    /// The same when the mark is short enough to have been read as the first letter of its words.
+    fn attach_insertions(&self, lines: &mut [Line]) {
+        for k in 0..lines.len() {
+            if lines[k].strokes.len() < 2 || lines[k].r.width > 12. * self.h {
+                continue;
+            }
+            let &mark = lines[k]
+                .strokes
+                .iter()
+                .min_by(|&&i, &&j| self.r[i].x.total_cmp(&self.r[j].x))
+                .unwrap();
+            let r = self.r[mark];
+            let ps = &self.samples[mark];
+            let (a, b) = (ps[0], ps[ps.len() - 1]);
+            let middle = ps[ps.len() / 2];
+            let tallest = lines[k]
+                .strokes
+                .iter()
+                .filter(|&&i| i != mark)
+                .map(|&i| self.r[i].height)
+                .fold(0., f64::max);
+            // An opening bracket bulges to the left; a slash or a caret does not.
+            if r.height >= 1.8 * self.h
+                && r.height >= tallest
+                && r.width <= 0.7 * r.height
+                && (a.y - b.y).abs() >= 0.8 * r.height
+                && middle.x >= (a.x + b.x) / 2. - 0.05 * r.height
+                && lines[k].strokes.iter().all(|&i| i >= mark)
+            {
+                if let Some(row) = self.pointed_row(mark, k, lines) {
+                    Self::tuck(lines, k, row)
+                }
+            }
+        }
+    }
+    /// Whether a stroke is a tall `{`: its tip points left, away from two straighter arms.
+    fn is_brace(&self, i: usize) -> bool {
+        let ps = &self.samples[i];
+        let r = self.r[i];
+        let tip = (0..ps.len())
+            .min_by(|&a, &b| ps[a].x.total_cmp(&ps[b].x))
+            .unwrap();
+        let arm = |arm: &[Point], end: Point| {
+            let y = (ps[tip].y + end.y) / 2.;
+            let half = arm
+                .iter()
+                .min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs()))
+                .unwrap();
+            let reach = end.x - ps[tip].x;
+            (end.y - ps[tip].y).abs() >= 0.15 * r.height
+                && reach >= 0.15 * self.h
+                && half.x - ps[tip].x >= 0.4 * reach
+        };
+        self.role[i] == Role::Graphic
+            && r.height >= 3. * self.h
+            && r.width <= 0.35 * r.height
+            && arm(&ps[..=tip], ps[0])
+            && arm(&ps[tip..], ps[ps.len() - 1])
+    }
+    /// The rows a brace opens towards are one block, whatever their gaps and indents.
+    fn attach_braces(&mut self, lines: &mut [Line]) {
+        let h = self.h;
+        for i in self.indices() {
+            if !self.is_brace(i) {
+                continue;
+            }
+            let r = self.r[i];
+            let mut rows: Vec<_> = (0..lines.len())
+                .filter(|&k| {
+                    let l = &lines[k];
+                    l.brace.is_none()
+                        && l.r.mid_y() >= r.y - 0.5 * h
+                        && l.r.mid_y() <= r.max_y() + 0.5 * h
+                        && l.r.x >= r.x
+                        && l.r.x <= r.max_x() + 4. * h
+                })
+                .collect();
+            if rows.len() < 2 {
+                continue;
+            }
+            rows.sort_by(|&a, &b| lines[a].r.y.total_cmp(&lines[b].r.y));
+            self.role[i] = Role::Mark;
+            lines[rows[0]].carried = Some(i);
+            for k in rows {
+                lines[k].brace = Some(i)
+            }
+        }
+    }
+    fn leading_equals(&self, l: &Line) -> Option<Rect> {
+        if !l.eq {
+            return None;
+        }
+        let &first = l
+            .strokes
+            .iter()
+            .min_by(|&&i, &&j| self.r[i].x.total_cmp(&self.r[j].x))?;
+        self.eq[first].then_some(self.r[first])
     }
     fn label(&self, strokes: &[usize]) -> Option<InkBlockKind> {
         if self.b.labels.is_empty() {
@@ -954,9 +1382,10 @@ impl<'a> Analyzer<'a> {
             });
             let owner = inside.or_else(|| {
                 if r.width <= 8. * self.h {
+                    // A single letter or digit is a label from a little further away.
+                    let reach = if span(r) <= 1.5 * self.h { 0.7 } else { 0.4 } * self.h;
                     graphics.iter().position(|g| {
-                        gap(r, g.r) <= 0.4 * self.h
-                            && self.distance(&l.strokes, &g.strokes) <= 0.4 * self.h
+                        gap(r, g.r) <= reach && self.distance(&l.strokes, &g.strokes) <= reach
                     })
                 } else {
                     None
@@ -973,6 +1402,7 @@ impl<'a> Analyzer<'a> {
     fn attach_taps(&self, lines: &mut Vec<Line>, graphics: &mut [Graphic]) {
         let (taps, rest): (Vec<_>, Vec<_>) = std::mem::take(lines).into_iter().partition(|l| {
             l.strokes.len() == 1
+                && l.extras.is_empty()
                 && l.strokes[0] + 1 != self.r.len()
                 && span(l.r) < 0.12 * self.h
                 && !self.b.images.iter().any(|im| im.frame.intersects(l.r))
@@ -992,7 +1422,7 @@ impl<'a> Analyzer<'a> {
                 .min_by(|&a, &b| gap(rs[a], t.r).total_cmp(&gap(rs[b], t.r)))
                 .unwrap();
             if i < lines.len() {
-                lines[i].taps.extend(t.strokes)
+                lines[i].extras.extend(t.strokes)
             } else {
                 graphics[i - lines.len()].labels.push(t)
             }
@@ -1024,33 +1454,32 @@ impl<'a> Analyzer<'a> {
         (1.7 * typical).max(0.8 * h).min(1.5 * h)
     }
     fn paragraphs(&self, lines: &[Line], gap: f64) -> Vec<InkBlock> {
-        // Consecutive rows that both start with an aligned equals sign continue a derivation.
-        let leading_equals: Vec<_> = lines
+        // Limits and fractions fill the space between rows, so a small gap beside a display
+        // formula does not make a paragraph.
+        let display: Vec<_> = lines
             .iter()
-            .map(|l| {
-                if l.kind != Formula || !l.eq {
-                    return None;
-                }
-                let &first = l
-                    .strokes
-                    .iter()
-                    .min_by(|&&i, &&j| self.r[i].x.total_cmp(&self.r[j].x))?;
-                self.eq[first].then_some(self.r[first])
-            })
+            .map(|l| l.frac || l.strokes.iter().any(|&i| self.operator[i]))
             .collect();
         let mut uf = UnionFind::new(lines.len());
         for (i, a) in lines.iter().enumerate() {
             for (j, b) in lines.iter().enumerate() {
-                if b.r.mid_y() <= a.r.mid_y() || !horizontal_overlap(a.r, b.r) {
+                if a.brace.is_some() || b.brace.is_some() {
+                    if i < j && a.brace == b.brace {
+                        uf.union(i, j)
+                    }
+                    continue;
+                }
+                if b.r.mid_y() <= a.r.mid_y()
+                    || display[i]
+                    || display[j]
+                    || !horizontal_overlap(a.r, b.r)
+                    || self.ends_paragraph(lines, a, b)
+                {
                     continue;
                 }
                 let vertical_gap = b.r.y - a.r.max_y();
                 let close = if (a.r.x - b.r.x).abs() <= self.h {
                     vertical_gap <= gap
-                        || (vertical_gap <= 2. * self.h
-                            && leading_equals[i]
-                                .zip(leading_equals[j])
-                                .is_some_and(|(x, y)| horizontal_overlap(x, y)))
                 } else {
                     // Raised ink beside the line above cannot bridge two indented rows.
                     let limit = gap.min(0.8 * self.h);
@@ -1061,17 +1490,35 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        for (i, j) in self
+            .continuations(lines)
+            .into_iter()
+            .chain(self.prose(lines))
+        {
+            uf.union(i, j)
+        }
         let mut out = vec![];
         for mut group in uf.groups(0..lines.len()) {
             group.sort_by(|&a, &b| lines[a].r.y.total_cmp(&lines[b].r.y));
-            for run in group.chunk_by(|&a, &b| lines[a].kind == lines[b].kind) {
+            let braced = lines[group[0]].brace.is_some();
+            for run in group.chunk_by(|&a, &b| braced || lines[a].kind == lines[b].kind) {
+                let carried = run.iter().filter_map(|&k| lines[k].carried);
                 let strokes = run
                     .iter()
-                    .flat_map(|&k| lines[k].strokes.iter().chain(&lines[k].taps).copied())
+                    .flat_map(|&k| lines[k].ink())
+                    .chain(carried.clone())
                     .collect();
                 out.push(InkBlock {
-                    kind: lines[run[0]].kind,
-                    bounds: area(run.iter().map(|&k| self.shown(&lines[k]))),
+                    kind: if run.iter().any(|&k| lines[k].kind == Formula) {
+                        Formula
+                    } else {
+                        Text
+                    },
+                    bounds: area(
+                        run.iter()
+                            .map(|&k| self.shown(&lines[k]))
+                            .chain(carried.map(|i| self.r[i])),
+                    ),
                     stroke_ids: self.ids(strokes),
                     image_ids: vec![],
                     children: vec![],
@@ -1080,6 +1527,111 @@ impl<'a> Analyzer<'a> {
             }
         }
         out
+    }
+    /// A row that starts with an equals sign goes on with the formula right above it.
+    fn continuations(&self, lines: &[Line]) -> Vec<(usize, usize)> {
+        let h = self.h;
+        let mut joins = vec![];
+        for (j, b) in lines.iter().enumerate() {
+            let Some(eq) = self.leading_equals(b).filter(|_| b.kind == Formula) else {
+                continue;
+            };
+            let above = (0..lines.len())
+                .filter(|&i| {
+                    let a = &lines[i];
+                    a.r.mid_y() < b.r.mid_y()
+                        && eq.mid_x() >= a.r.x - h
+                        && eq.mid_x() <= a.r.max_x() + h
+                })
+                .max_by(|&i, &k| lines[i].r.max_y().total_cmp(&lines[k].r.max_y()));
+            if let Some(i) = above {
+                if lines[i].kind == Formula
+                    && lines[i].brace == b.brace
+                    && b.r.y - lines[i].r.max_y() <= 2. * h
+                {
+                    joins.push((i, j))
+                }
+            }
+        }
+        joins
+    }
+    /// Whether a row is long enough to be running text rather than a note.
+    fn runs_long(&self, l: &Line) -> bool {
+        l.kind == Text && l.brace.is_none() && l.strokes.len() >= 10 && l.r.width >= 10. * self.h
+    }
+    /// Where the running text around `l` wraps: at least three rows on one margin end together.
+    /// Rows further away belong to other passages and may be set to another width.
+    fn wrap_edge(&self, lines: &[Line], l: &Line) -> Option<f64> {
+        let ends: Vec<_> = lines
+            .iter()
+            .filter(|t| {
+                (t.r.x - l.r.x).abs() <= 4. * self.h
+                    && (t.r.mid_y() - l.r.mid_y()).abs() <= 30. * self.h
+                    && self.runs_long(t)
+            })
+            .map(|t| t.r.max_x())
+            .collect();
+        let together = |x: f64| {
+            let near = ends.iter().filter(|&&y| y <= x && y >= x - 1.5 * self.h);
+            near.count() >= 3
+        };
+        ends.iter()
+            .copied()
+            .filter(|&x| together(x))
+            .reduce(f64::max)
+    }
+    /// Whether running text stops at `a` with room to spare, while `b` below it uses that room.
+    fn ends_paragraph(&self, lines: &[Line], a: &Line, b: &Line) -> bool {
+        let short = |x: f64| a.r.max_x() < x - 6. * self.h;
+        short(b.r.max_x()) && self.runs_long(a) && self.wrap_edge(lines, a).is_some_and(short)
+    }
+    /// Rows of running text that belong together although long tails or loose margins hide it:
+    /// evenly pitched rows on one margin, and a row that fills the text width with the row its
+    /// last sentence runs on to.
+    fn prose(&self, lines: &[Line]) -> Vec<(usize, usize)> {
+        let h = self.h;
+        let long = |l: &Line| self.runs_long(l);
+        let middle = |l: &Line| median(l.strokes.iter().map(|&i| self.r[i].mid_y()).collect());
+        let pairs: Vec<_> = (0..lines.len())
+            .filter(|&i| long(&lines[i]))
+            .filter_map(|i| {
+                let a = &lines[i];
+                let j = (0..lines.len())
+                    .filter(|&j| {
+                        let b = &lines[j];
+                        b.r.mid_y() > a.r.mid_y() && horizontal_overlap(a.r, b.r)
+                    })
+                    .min_by(|&j, &k| lines[j].r.y.total_cmp(&lines[k].r.y))?;
+                let b = &lines[j];
+                (b.kind == Text && b.brace.is_none() && b.r.y - a.r.max_y() <= 2. * h)
+                    .then(|| (i, j, middle(b) - middle(a)))
+            })
+            .collect();
+        let on_margin = |i: usize, j: usize| (lines[i].r.x - lines[j].r.x).abs() <= h;
+        let pitches: Vec<_> = pairs
+            .iter()
+            .filter(|&&(i, j, _)| long(&lines[j]) && on_margin(i, j))
+            .map(|p| p.2)
+            .collect();
+        let pitch = if pitches.len() < 3 {
+            0.
+        } else {
+            median(pitches)
+        };
+        pairs
+            .into_iter()
+            .filter(|&(i, j, step)| {
+                if self.ends_paragraph(lines, &lines[i], &lines[j]) {
+                    return false;
+                }
+                let edge = self.wrap_edge(lines, &lines[i]);
+                let end = lines[i].r.max_x();
+                (on_margin(i, j) && step <= 1.25 * pitch && lines[j].r.y - lines[i].r.max_y() <= h)
+                    || (edge.is_some_and(|x| end >= x - 2. * h)
+                        && (lines[i].r.x - lines[j].r.x).abs() <= 2.5 * h)
+            })
+            .map(|(i, j, _)| (i, j))
+            .collect()
     }
     fn ids(&self, mut strokes: Vec<usize>) -> Vec<Id> {
         strokes.sort_unstable();
@@ -1105,14 +1657,14 @@ impl<'a> Analyzer<'a> {
             lower.y - upper.max_y()
         }
     }
-    /// Bounds with attached taps, so a block still frames every stroke it owns.
+    /// Bounds with everything kept with the line, so a block frames every stroke it owns.
     fn shown(&self, l: &Line) -> Rect {
-        l.taps.iter().fold(l.r, |r, &i| r.union(self.r[i]))
+        l.extras.iter().fold(l.r, |r, &i| r.union(self.r[i]))
     }
     fn ink_line(&self, l: &Line) -> InkLine {
         InkLine {
             bounds: self.shown(l),
-            stroke_ids: self.ids(l.strokes.iter().chain(&l.taps).copied().collect()),
+            stroke_ids: self.ids(l.ink().collect()),
             kind: l.kind,
             has_fraction: l.frac,
             has_equals: l.eq,
@@ -1143,8 +1695,13 @@ impl<'a> Analyzer<'a> {
     }
     fn drawing_block(&self, g: &Graphic) -> InkBlock {
         let mut all = g.strokes.clone();
-        all.extend(g.labels.iter().flat_map(|l| l.strokes.iter().copied()));
-        let r = g.labels.iter().fold(g.r, |r, l| r.union(l.r));
+        all.extend(g.labels.iter().flat_map(|l| l.ink().chain(l.carried)));
+        let carried = g.labels.iter().filter_map(|l| l.carried);
+        let r = area(
+            std::iter::once(g.r)
+                .chain(g.labels.iter().map(|l| self.shown(l)))
+                .chain(carried.map(|i| self.r[i])),
+        );
         let mut lines = vec![];
         let kind = if let Some(k) = self.label(&all).filter(|k| !matches!(k, Image | Figure)) {
             k
@@ -1313,9 +1870,23 @@ impl<'a> Analyzer<'a> {
         self.resolve_networks();
         self.resolve_tall_operators();
         self.build_glyphs();
+        let mut lines = self.lines();
+        self.attach_marks(&mut lines);
         let mut drawings = self.drawings();
-        let mut free = self.absorb(self.lines(), &mut drawings);
+        let mut free = self.absorb(lines, &mut drawings);
         self.attach_taps(&mut free, &mut drawings);
+        for l in free
+            .iter_mut()
+            .chain(drawings.iter_mut().flat_map(|d| &mut d.labels))
+        {
+            // Labels name every stroke the line shows, extras included.
+            if let Some(k) = self
+                .label(&l.ink().collect::<Vec<_>>())
+                .filter(|k| k.writing())
+            {
+                l.kind = k
+            }
+        }
         let images = &self.b.images;
         let mut pictures = UnionFind::new(images.len());
         for (i, a) in images.iter().enumerate() {
