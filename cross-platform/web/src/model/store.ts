@@ -197,6 +197,11 @@ export class AppStore {
    * tagged with an older epoch are dropped.
    */
   documentEpoch = 0;
+  /**
+   * Counts opened / created documents. Unlike `documentEpoch` it stays the same when the canvas is
+   * cleared, so it tells "another document" from "the same one, saved under another path".
+   */
+  documentSerial = 0;
   selection: ReadonlySet<string> = new Set();
   tool: ToolId = 'pen';
   prefs: Preferences;
@@ -776,6 +781,7 @@ export class AppStore {
     this.notes = notes ?? [];
     this.context = context ?? null;
     this.documentEpoch += 1;
+    this.documentSerial += 1;
     this.selection = new Set();
     this.history.clear();
     this.docName = name;
@@ -800,6 +806,7 @@ export class AppStore {
     this.notes = [];
     this.context = null;
     this.documentEpoch += 1;
+    this.documentSerial += 1;
     this.selection = new Set();
     this.history.clear();
     this.docName = null;

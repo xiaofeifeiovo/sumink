@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BoardContextRecord } from '../wasm/contract';
 import type { ReferenceFileDto, ReferenceScanResult } from '../platform/types';
 import type { PdfMetadata } from './pdfLoader';
@@ -17,6 +18,7 @@ import {
 } from './referenceStore';
 
 const enc = (s: string) => new TextEncoder().encode(s);
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 interface FakeFile {
   bytes: Uint8Array;
@@ -26,8 +28,7 @@ interface FakeFile {
 /** A scripted desktop file system: absolute paths → files; folders are path prefixes. */
 function fakeDesktop(initial: Record<string, string>) {
   const files = new Map<string, FakeFile>();
-  let shaCounter = 0;
-  const write = (path: string, text: string) => files.set(path, { bytes: enc(text), sha256: `sha-${++shaCounter}` });
+  const write = (path: string, text: string) => files.set(path, { bytes: enc(text), sha256: sha(text) });
   Object.entries(initial).forEach(([p, t]) => write(p, t));
   const reads: string[] = [];
   const pickQueue: ReferenceScanResult[] = [];
@@ -249,7 +250,7 @@ describe('folders, search and L1 evidence', () => {
     fs.files.delete('/course/notes/ex.txt');
     fs.write('/course/appendix.md', '# 附录');
     const result = await store.refreshFolders();
-    expect(result).toEqual({ supported: true, added: 1, removed: 1, changed: 1 });
+    expect(result).toEqual({ supported: true, added: 1, removed: 1, changed: 1, unavailable: [] });
     expect(store.snapshot().items.map((i) => [i.id, i.relativePath])).toEqual([
       ['ref_1', 'notes/ch1.md'],
       ['ref_3', 'paper.pdf'],
@@ -277,6 +278,15 @@ describe('folders, search and L1 evidence', () => {
     expect(md.sources).toEqual([{ refId: 'ref_1', name: 'ch1.md', kind: 'text', line: 1 }]);
     expect(md.parts[0]).toMatchObject({ type: 'text' });
     expect((md.parts[0] as { text: string }).text).toContain('Cauchy');
+
+    // The reader panel writes `L<line>`: the passage being read is sent, not the top of the file.
+    fs.write('/course/long.md', Array.from({ length: 400 }, (_, i) => `第 ${i + 1} 行：一些足够长的正文内容。`).join('\n'));
+    await store.refreshFolders();
+    const long = store.snapshot().items.find((i) => i.name === 'long.md')!;
+    store.setActiveView(long.id, undefined, 'L300');
+    const deep = await store.buildL1Evidence({ preferActiveView: true });
+    expect((deep.parts[0] as { text: string }).text).toContain('第 300 行');
+    expect((deep.parts[0] as { text: string }).text).not.toContain('第 1 行：');
 
     // Panel closed: the theorem number picks page 2 (not "Theorem 3.21").
     store.setPanelState({ open: false });
@@ -361,7 +371,7 @@ describe('authorization boundary', () => {
           kind: 'pdf',
           sourceKind: 'file',
           path: 'paper.pdf',
-          sha256: 'sha-1',
+          sha256: sha('PAPER'),
           size: 5,
           pageCount: 3,
           charCount: expect.any(Number),
@@ -474,6 +484,237 @@ describe('state management', () => {
     expect(await store.loadText('ref_1')).toBe('# 浏览器副本');
     await expect(store.loadText('ref_2')).rejects.toBeInstanceOf(ReferenceAccessError);
     expect(store.item('ref_2')).toMatchObject({ missing: true, loadState: 'error' });
-    expect(await store.refreshFolders()).toEqual({ supported: false, added: 0, removed: 0, changed: 0 });
+    expect(await store.refreshFolders()).toEqual({ supported: false, added: 0, removed: 0, changed: 0, unavailable: [] });
   });
+});
+
+describe('switching boards', () => {
+  const board = (name: string): BoardContextRecord => ({
+    roots: [{ id: 'root_1', kind: 'file', name, path: `/w/${name}` }],
+    items: [{ id: 'ref_1', name, kind: 'markdown', sourceKind: 'file', path: `/w/${name}`, sha256: 'x' }],
+  });
+  const gate = () => {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => (open = resolve));
+    return { promise, open };
+  };
+  function authorized(...paths: string[]) {
+    const registry = new MemoryAuthorizationRegistry();
+    registry.add(paths);
+    return registry;
+  }
+
+  it('a slow load of the previous board never lands in the next one', async () => {
+    const fs = fakeDesktop({ '/w/A.md': '# A' });
+    const slow = gate();
+    const resolve = fs.platform.resolveReferencePath;
+    fs.platform.resolveReferencePath = async (...args) => (await slow.promise, resolve(...args));
+    const store = makeStore(fs);
+    const first = store.loadContext(board('A.md'), '/w/A.sumink');
+    await store.loadContext(null, '/w/B.sumink');
+    slow.open();
+    await first;
+    expect(store.snapshot()).toMatchObject({ boardPath: '/w/B.sumink', items: [], roots: [] });
+  });
+
+  it('a file still being read for the previous board never fills the same refId of the next one', async () => {
+    const fs = fakeDesktop({ '/w/A.md': '# 甲', '/w/B.md': '# 乙' });
+    const slow = gate();
+    const read = fs.platform.readReferenceBytes;
+    fs.platform.readReferenceBytes = async (source) => {
+      if (source.path === '/w/A.md') await slow.promise;
+      return read(source);
+    };
+    const store = makeStore(fs, undefined, authorized('/w'));
+    await store.loadContext(board('A.md'), '/w/A.sumink');
+    const bytes = store.loadBytes('ref_1');
+    const text = store.loadText('ref_1');
+    await store.loadContext(board('B.md'), '/w/B.sumink');
+    slow.open();
+    await Promise.all([bytes, text]);
+    expect(store.item('ref_1')).toMatchObject({ name: 'B.md', loadState: 'idle', sha256: 'x' });
+    expect(store.item('ref_1')!.outline).toBeUndefined();
+    expect(await store.loadText('ref_1')).toBe('# 乙');
+    expect(new TextDecoder().decode((await store.loadBytes('ref_1')).bytes)).toBe('# 乙');
+  });
+
+  it('a folder still being scanned for the previous board is not attached to the next one', async () => {
+    const fs = fakeDesktop({ '/c/x.md': 'x' });
+    const slow = gate();
+    const scan = fs.platform.scanReferenceSources;
+    fs.platform.scanReferenceSources = async (roots) => (await slow.promise, scan(roots));
+    const store = makeStore(fs);
+    const attaching = [store.attachFolder({ path: '/c', name: 'c' }), store.attachPaths(['/c'])];
+    await store.loadContext(null, '/w/B.sumink');
+    slow.open();
+    expect(await Promise.all(attaching)).toEqual([[], []]);
+    expect(store.snapshot()).toMatchObject({ items: [], roots: [] });
+  });
+
+  it('全部移除 keeps the board path: files attached later are saved relative to the board', async () => {
+    const fs = fakeDesktop({ '/w/refs/A.md': '# A' });
+    const store = makeStore(fs);
+    await store.loadContext(null, '/w/board.sumink');
+    store.clear();
+    let notified = 0;
+    store.subscribe(() => (notified = store.toContextRecord()?.items?.[0].path === 'refs/A.md' ? notified + 1 : notified));
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/refs/A.md']));
+    expect(store.toContextRecord()!.items![0].path).toBe('refs/A.md');
+    // Subscribers (the board's saved context) hear about the relative path without another change.
+    expect(notified).toBe(1);
+  });
+});
+
+describe('several folders', () => {
+  it('reopened items keep their folder, so refreshing does not attach them twice', async () => {
+    const fs = fakeDesktop({ '/w/x/a.md': 'xa', '/w/y/a.md': 'ya', '/w/x/sub/b.md': 'xb' });
+    const registry = new MemoryAuthorizationRegistry();
+    const first = makeStore(fs, undefined, registry);
+    await first.loadContext(null, '/w/board.sumink');
+    await first.attachFolder({ path: '/w/x/sub', name: 'sub' });
+    await first.attachFolder({ path: '/w/x', name: 'x' });
+    await first.attachFolder({ path: '/w/y', name: 'y' });
+    const membership = (s: ReferenceStore) => s.snapshot().items.map((i) => [i.id, i.localPath, i.rootId]);
+    const attached = membership(first);
+    expect(attached).toEqual([
+      ['ref_1', '/w/x/sub/b.md', 'root_1'],
+      ['ref_2', '/w/x/a.md', 'root_2'],
+      ['ref_3', '/w/y/a.md', 'root_3'],
+    ]);
+    const saved = first.toContextRecord()!;
+    expect(saved.items!.map((i) => i.path)).toEqual(['x/sub/b.md', 'x/a.md', 'y/a.md']);
+
+    const reopened = makeStore(fs, undefined, registry);
+    await reopened.loadContext(saved, '/w/board.sumink');
+    expect(membership(reopened)).toEqual(attached);
+
+    // The whole folder moved: recorded folder paths are stale, their names still tell them apart.
+    const moved = fakeDesktop({ '/new/x/a.md': 'xa', '/new/y/a.md': 'ya', '/new/x/sub/b.md': 'xb' });
+    const elsewhere = makeStore(moved);
+    await elsewhere.loadContext(saved, '/new/board.sumink');
+    expect(membership(elsewhere).map(([, path, root]) => [path, root])).toEqual([
+      ['/new/x/sub/b.md', 'root_1'],
+      ['/new/x/a.md', 'root_2'],
+      ['/new/y/a.md', 'root_3'],
+    ]);
+  });
+
+  it('refreshing two reopened folders finds nothing new', async () => {
+    const fs = fakeDesktop({ '/w/x/a.md': 'xa', '/w/y/a.md': 'ya' });
+    const registry = new MemoryAuthorizationRegistry();
+    const first = makeStore(fs, undefined, registry);
+    await first.loadContext(null, '/w/board.sumink');
+    await first.attachFolder({ path: '/w/x', name: 'x' });
+    await first.attachFolder({ path: '/w/y', name: 'y' });
+    const reopened = makeStore(fs, undefined, registry);
+    await reopened.loadContext(first.toContextRecord(), '/w/board.sumink');
+    expect(await reopened.refreshFolders()).toEqual({ supported: true, added: 0, removed: 0, changed: 0, unavailable: [] });
+    expect(reopened.snapshot().items.map((i) => i.id)).toEqual(['ref_1', 'ref_2']);
+  });
+
+  it('keeps the items of a folder that cannot be read, and restores them when it is back', async () => {
+    const fs = fakeDesktop({ '/ext/papers/a.md': 'a', '/ext/papers/b.md': 'b', '/w/y/c.md': 'c' });
+    const store = makeStore(fs);
+    await store.attachFolder({ path: '/ext/papers', name: 'papers' });
+    await store.attachFolder({ path: '/w/y', name: 'y' });
+    const scan = fs.platform.scanReferenceSources;
+    fs.platform.scanReferenceSources = async (roots) => (roots[0].startsWith('/ext') ? { files: [], truncated: false, skippedCount: 1, skipped: [...roots] } : scan(roots));
+    fs.files.delete('/w/y/c.md');
+    expect(await store.refreshFolders()).toEqual({ supported: true, added: 0, removed: 1, changed: 0, unavailable: ['papers'] });
+    expect(store.snapshot().items.map((i) => [i.id, i.missing])).toEqual([
+      ['ref_1', true],
+      ['ref_2', true],
+    ]);
+    fs.platform.scanReferenceSources = scan;
+    expect(await store.refreshFolders()).toMatchObject({ added: 0, removed: 0, unavailable: [] });
+    expect(store.snapshot().items.map((i) => [i.id, i.missing])).toEqual([
+      ['ref_1', false],
+      ['ref_2', false],
+    ]);
+  });
+
+  it('a scan cut off at the file limit, or with an unreadable subfolder, removes nothing it did not see', async () => {
+    const fs = fakeDesktop({ '/c/a.md': 'a', '/c/sub/b.md': 'b', '/c/z.md': 'z' });
+    const store = makeStore(fs);
+    await store.attachFolder({ path: '/c', name: 'c' });
+    const files = [fs.dto('/c/a.md', '/c')];
+    fs.platform.scanReferenceSources = async () => ({ files, truncated: true, skippedCount: 1, skipped: ['/c/sub/b.md'] });
+    expect(await store.refreshFolders()).toMatchObject({ removed: 0, unavailable: [] });
+    expect(store.snapshot().items.every((i) => !i.missing)).toBe(true);
+
+    fs.platform.scanReferenceSources = async () => ({ files, truncated: false, skippedCount: 1, skipped: ['/c/sub'] });
+    expect(await store.refreshFolders()).toMatchObject({ removed: 1, unavailable: [] });
+    expect(store.snapshot().items.map((i) => [i.relativePath, i.missing])).toEqual([
+      ['a.md', false],
+      ['sub/b.md', true],
+    ]);
+  });
+});
+
+describe('files changed on disk', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const recorded = (text: string): BoardContextRecord => ({
+    roots: [{ id: 'root_1', kind: 'file', name: 'p.pdf', path: '/w/p.pdf' }],
+    items: [{ id: 'ref_1', name: 'p.pdf', kind: 'pdf', sourceKind: 'file', path: '/w/p.pdf', sha256: sha(text), pageCount: 1, outline: [{ title: '旧目录', page: 1 }] }],
+  });
+  const registry = () => {
+    const r = new MemoryAuthorizationRegistry();
+    r.add(['/w']);
+    return r;
+  };
+
+  it('caches rendered pages under the content actually read, not under the recorded hash', async () => {
+    const fs = fakeDesktop({ '/w/p.pdf': 'PAPER' });
+    const pdf = fakePdf({ PAPER: paperMeta });
+    const store = makeStore(fs, pdf, registry());
+    await store.loadContext(recorded('OLD VERSION'), '/w/b.sumink');
+    await store.buildL0Context();
+    expect(store.item('ref_1')).toMatchObject({ sha256: sha('PAPER'), pageCount: 3, loadState: 'ready' });
+    await store.renderPdfPage('ref_1', 2);
+    expect(pdf.renders).toEqual([{ sha: sha('PAPER'), page: 2 }]);
+    expect((await store.loadBytes('ref_1')).key).toBe(sha('PAPER'));
+  });
+
+  it('refreshing reads the outline of an edited file again', async () => {
+    const fs = fakeDesktop({ '/c/a.md': '# 旧' });
+    const store = makeStore(fs);
+    await store.attachFolder({ path: '/c', name: 'c' });
+    expect((await store.buildL0Context()).text).toContain('旧');
+    fs.write('/c/a.md', '# 新');
+    await store.refreshFolders();
+    const l0 = await store.buildL0Context();
+    expect(l0.text).toContain('新');
+    expect(l0.text).not.toContain('旧');
+  });
+
+  it('still tells versions apart without Web Crypto', async () => {
+    vi.stubGlobal('crypto', {});
+    const fs = fakeDesktop({ '/w/p.pdf': 'PAPER' });
+    const store = makeStore(fs, undefined, registry());
+    await store.loadContext(recorded('OLD VERSION'), '/w/b.sumink');
+    const { key } = await store.loadBytes('ref_1');
+    expect(key).toMatch(/^fnv-/);
+    fs.write('/w/p.pdf', 'PAPES');
+    await store.refreshFolders();
+    expect((await store.loadBytes('ref_1')).key).not.toBe(key);
+  });
+});
+
+it('loads a long reference list a few files at a time', async () => {
+  const fs = fakeDesktop(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`/c/${i}.md`, `# ${i}`])));
+  const read = fs.platform.readReferenceBytes;
+  let active = 0;
+  let peak = 0;
+  fs.platform.readReferenceBytes = async (source) => {
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    active--;
+    return read(source);
+  };
+  const store = makeStore(fs);
+  await store.attachFolder({ path: '/c', name: 'c' });
+  const l0 = await store.buildL0Context();
+  expect(l0.refs.every((r) => r.outline.length === 1)).toBe(true);
+  expect(peak).toBe(3);
 });

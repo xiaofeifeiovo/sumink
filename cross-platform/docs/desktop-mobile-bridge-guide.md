@@ -100,7 +100,7 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
   2. **默认零权限**：未传入 `sandboxDir` 时，会话工作目录（`cwd`）隔离在 `$TMPDIR/Sumink-ACP`，收到任何 `session/request_permission` 请求一律自动拒绝；
   3. **桌面 L2 按需只读沙箱**：仅当桌面端开启 L2 参考资料工具且当前文稿挂载了已授权参考文件时，前端调用 `prepare_acp_sandbox` 将白名单文件以只读权限原子复制到 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/`（上限 `150 MB` 并生成 `manifest.json`），将规范路径作为 `sandboxDir` 传给 `sumink-acp`；
   4. **强路径校验与白名单放行**：`sumink-acp` 先验证 `sandboxDir` 规范化后严格位于 `$TMPDIR/Sumink-ACP/docs/` 之下；在 `session/request_permission` 中，仅当该 `sessionId` 绑定了沙箱、且 `toolCall.kind ∈ {read, search, glob, grep}`、且 `locations[]` 非空并每条路径均不含 `..` 且规范化后严格落在 `sandboxDir` 内部（且不等于沙箱根本身）时才返回 `allow_once`，其余写文件、删文件、终端执行或越界路径**一律拒绝**；
-  5. **即时吊销与退出清理**：切换文档、清空参考资料、关闭 L2 开关或应用退出时立即调用 `cleanup_acp_sandbox` / `cleanup_all_sandboxes_in` 销毁沙箱并关闭活跃检查会话；Agent 绝不接触原参考文件，所有 `.md` 与 `.sumink` 文件写入均由 Sumink 自身完成。
+  5. **即时吊销与退出清理**：切换文档、清空参考资料、关闭 L2 开关或应用退出时立即调用 `cleanup_acp_sandbox` / `cleanup_all_sandboxes_in` 停掉绑定该沙箱的 Agent 进程、销毁沙箱并关闭活跃检查会话；Agent 绝不接触原参考文件，所有 `.md` 与 `.sumink` 文件写入均由 Sumink 自身完成。
 
 ### 1.5 零信任外部路径与本机授权记忆
 

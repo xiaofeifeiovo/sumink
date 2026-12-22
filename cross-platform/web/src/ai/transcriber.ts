@@ -49,6 +49,7 @@ import {
 import {
   CancelledError,
   pngPart,
+  raceAbort,
   textPart,
   type AIModule,
   type AutoCheckService,
@@ -405,8 +406,7 @@ export class AITranscriber implements AutoCheckService {
     const parts: PromptPart[] = [textPart(settings.documentPrompt)];
     const reference = options.reference;
     if (reference?.hasItems()) {
-      const l0 = await reference.buildL0Context();
-      checkAborted(options.signal);
+      const l0 = await raceAbort(reference.buildL0Context(), options.signal);
       if (l0.text.trim()) {
         const { manifestText, inlineExcerpt } = splitL0(l0);
         parts.push(textPart(buildReferenceContextPrompt({ manifestText, inlineExcerpt, allowTools: false, isAcp: false, mode: 'document' })));

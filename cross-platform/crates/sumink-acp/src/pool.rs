@@ -22,6 +22,14 @@ impl Slot {
             agent.shutdown();
         }
     }
+    /// A request cut short because its agent was stopped on purpose is cancelled, not a crash.
+    fn failure(&self, error: AcpError) -> AcpError {
+        if self.stop.is_cancelled() {
+            AcpError::Cancelled
+        } else {
+            error
+        }
+    }
 }
 #[derive(Default)]
 struct Registry {
@@ -29,10 +37,13 @@ struct Registry {
     conversations: HashMap<String, (Arc<Slot>, Arc<AcpSession>)>,
 }
 impl Registry {
-    fn clean(&mut self, keep: impl Fn(&Target, &Slot) -> bool) -> Vec<Arc<AcpAgent>> {
+    fn clean(
+        &mut self,
+        keep: impl Fn(&Target, Option<&Path>, &Slot) -> bool,
+    ) -> Vec<Arc<AcpAgent>> {
         let mut retired = Vec::new();
-        self.agents.retain(|(target, _), slot| {
-            if keep(target, slot) {
+        self.agents.retain(|(target, sandbox), slot| {
+            if keep(target, sandbox.as_deref(), slot) {
                 true
             } else {
                 slot.stop();
@@ -70,7 +81,7 @@ impl AcpPool {
         let key = Target::try_from(&req)?;
         let slot = {
             let mut state = self.registry.lock().unwrap();
-            state.clean(|_, s| s.agent.get().is_none_or(|a| a.alive()));
+            state.clean(|_, _, s| s.agent.get().is_none_or(|a| a.alive()));
             state
                 .agents
                 .entry((key.clone(), sandbox.map(Path::to_path_buf)))
@@ -105,7 +116,8 @@ impl AcpPool {
         let (slot, agent) = self.agent(target, sandbox.as_deref()).await?;
         let session = agent
             .open_session_in(model, thought_level, sandbox.as_deref())
-            .await?;
+            .await
+            .map_err(|e| slot.failure(e))?;
         Ok((slot, session))
     }
     pub async fn send(&self, req: AcpSendRequest) -> Result<String, AcpError> {
@@ -113,7 +125,7 @@ impl AcpPool {
             command: req.command,
             arguments: req.arguments,
         };
-        let (_, session) = self
+        let (slot, session) = self
             .session(
                 target,
                 &req.model,
@@ -121,7 +133,10 @@ impl AcpPool {
                 req.sandbox_dir.as_deref(),
             )
             .await?;
-        session.turn(req.parts, CancellationToken::new()).await
+        session
+            .turn(req.parts, CancellationToken::new())
+            .await
+            .map_err(|e| slot.failure(e))
     }
     pub async fn open_conversation(
         &self,
@@ -184,7 +199,30 @@ impl AcpPool {
             .iter()
             .filter_map(|r| Target::try_from(r).ok())
             .collect();
-        let retired = self.registry.lock().unwrap().clean(|k, _| keep.contains(k));
+        let retired = self
+            .registry
+            .lock()
+            .unwrap()
+            .clean(|k, _, _| keep.contains(k));
+        for agent in retired {
+            agent.wait_stopped().await;
+        }
+    }
+    /// Stops every agent working in a sandbox at or below `dir` and waits for the processes to
+    /// exit. Call it before deleting `dir`: each sandbox has agents of its own, which nothing else
+    /// would ever stop, and Windows refuses to delete a folder a process works in.
+    pub async fn release_sandboxes(&self, dir: &Path) {
+        // Pool keys are canonical; `dir` itself may be gone already, its parent usually is not.
+        let canonical = dir.canonicalize().ok().or_else(|| {
+            let parent = dir.parent()?.canonicalize().ok()?;
+            Some(parent.join(dir.file_name()?))
+        });
+        let dir = canonical.as_deref().unwrap_or(dir);
+        let retired = self
+            .registry
+            .lock()
+            .unwrap()
+            .clean(|_, sandbox, _| !sandbox.is_some_and(|s| s.starts_with(dir)));
         for agent in retired {
             agent.wait_stopped().await;
         }

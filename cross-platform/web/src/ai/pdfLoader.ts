@@ -4,7 +4,8 @@
  * from the app's own build (`vite.config.ts` copies them to `pdfjs/…`), never from a CDN, so the
  * reader keeps working offline (PWA) and inside Tauri.
  *
- * - Documents are reused per SHA-256 (`loadPdfDocument` / `disposePdfDocument`), small LRU.
+ * - Documents are shared per content key (`acquirePdfDocument`), a small LRU of idle ones is kept.
+ *   A document in use is never destroyed: pdf.js requests pending on it would never settle.
  * - `extractPdfMetadata` gives page count, a flattened outline and per-page text (memory cache).
  * - `renderPdfPagePng` renders a whole page or a normalized crop to PNG base64 for AI evidence,
  *   cached in memory and in IndexedDB (`pdfRenders`). Without a canvas (Node tests) it throws
@@ -101,7 +102,14 @@ export function loadPdfJs(): Promise<PdfJs> {
 
 // MARK: - Documents
 
-const documents = new Map<string, Promise<PDFDocumentProxy>>();
+interface OpenDocument {
+  promise: Promise<PDFDocumentProxy>;
+  /** Leases not released yet; only a document without any may be destroyed. */
+  uses: number;
+}
+
+/** Least recently used first. */
+const documents = new Map<string, OpenDocument>();
 
 async function openDocument(bytes: Uint8Array): Promise<PDFDocumentProxy> {
   const pdfjs = await loadPdfJs();
@@ -119,41 +127,58 @@ async function openDocument(bytes: Uint8Array): Promise<PDFDocumentProxy> {
   return task.promise;
 }
 
-/**
- * Opens `bytes` as a PDF. With `sha256` the document object is shared (and kept in a small LRU);
- * without it the caller owns the document and should `destroy()` it.
- */
-export function loadPdfDocument(bytes: Uint8Array, sha256?: string): Promise<PDFDocumentProxy> {
-  if (!sha256) return openDocument(bytes);
-  const hit = documents.get(sha256);
-  if (hit) {
-    // Refresh LRU position.
-    documents.delete(sha256);
-    documents.set(sha256, hit);
-    return hit;
-  }
-  const opening = openDocument(bytes);
-  documents.set(sha256, opening);
-  opening.catch(() => {
-    if (documents.get(sha256) === opening) documents.delete(sha256);
-  });
-  while (documents.size > MAX_OPEN_DOCUMENTS) {
-    const oldest = documents.keys().next().value as string;
-    void disposePdfDocument(oldest);
-  }
-  return opening;
+/** A document in use. `release()` it (once is enough, more is harmless) when done. */
+export interface PdfLease {
+  doc: PDFDocumentProxy;
+  release(): void;
 }
 
-/** Destroys the shared document for `sha256` (no-op when not loaded). */
-export async function disposePdfDocument(sha256: string): Promise<void> {
-  const doc = documents.get(sha256);
-  if (!doc) return;
-  documents.delete(sha256);
+/** Opens `bytes` (or shares the open document of the same `key`, the identity of its content). */
+export async function acquirePdfDocument(bytes: Uint8Array, key: string): Promise<PdfLease> {
+  const entry: OpenDocument = documents.get(key) ?? { promise: openDocument(bytes), uses: 0 };
+  // (Re)inserted last: most recently used.
+  documents.delete(key);
+  documents.set(key, entry);
+  entry.uses += 1;
+  closeIdleDocuments();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    entry.uses -= 1;
+    closeIdleDocuments();
+  };
   try {
-    await (await doc).loadingTask.destroy();
-  } catch {
-    // Failed loads have nothing to destroy.
+    return { doc: await entry.promise, release };
+  } catch (error) {
+    if (documents.get(key) === entry) documents.delete(key);
+    release();
+    throw error;
   }
+}
+
+/** Runs `work` on the document and releases it afterwards. */
+async function withPdfDocument<T>(bytes: Uint8Array, key: string, work: (doc: PDFDocumentProxy) => Promise<T>): Promise<T> {
+  const lease = await acquirePdfDocument(bytes, key);
+  try {
+    return await work(lease.doc);
+  } finally {
+    lease.release();
+  }
+}
+
+/** Destroys the longest unused idle documents past the cap (more may be open while all are in use). */
+function closeIdleDocuments(): void {
+  for (const [key, entry] of documents) {
+    if (documents.size <= MAX_OPEN_DOCUMENTS) return;
+    if (entry.uses === 0) destroyDocument(key, entry);
+  }
+}
+
+function destroyDocument(key: string, entry: OpenDocument): Promise<void> {
+  documents.delete(key);
+  // Failed loads have nothing to destroy.
+  return entry.promise.then((doc) => doc.loadingTask.destroy()).catch(() => undefined);
 }
 
 // MARK: - Metadata
@@ -216,8 +241,7 @@ async function pageText(page: PDFPageProxy): Promise<string> {
 export function extractPdfMetadata(bytes: Uint8Array, sha256: string): Promise<PdfMetadata> {
   const hit = metadataCache.get(sha256);
   if (hit) return hit;
-  const work = (async () => {
-    const doc = await loadPdfDocument(bytes, sha256);
+  const work = withPdfDocument(bytes, sha256, async (doc) => {
     const pageCount = doc.numPages;
     const outline = await flattenOutline(doc);
     const pageTexts: string[] = [];
@@ -231,7 +255,7 @@ export function extractPdfMetadata(bytes: Uint8Array, sha256: string): Promise<P
       }
     }
     return { pageCount, outline, pageTexts };
-  })();
+  });
   metadataCache.set(sha256, work);
   work.catch(() => {
     if (metadataCache.get(sha256) === work) metadataCache.delete(sha256);
@@ -280,7 +304,8 @@ const pngMemory = new Map<string, PdfPng>();
 const pngKey = (sha256: string, page: number, options: PdfPngOptions): string => {
   const c = options.cropNormalized;
   const crop = c ? [c.x, c.y, c.width, c.height].map((v) => v.toFixed(4)).join(',') : 'full';
-  return `${sha256}:${page}:${options.maxLongSide ?? DEFAULT_LONG_SIDE}:${crop}`;
+  // `v2`: earlier entries may hold a page of an older version of the file under this SHA-256.
+  return `v2:${sha256}:${page}:${options.maxLongSide ?? DEFAULT_LONG_SIDE}:${crop}`;
 };
 
 function rememberPng(key: string, png: PdfPng): void {
@@ -377,7 +402,13 @@ export async function renderPdfPagePng(bytes: Uint8Array, sha256: string, pageNu
   }
   if (typeof OffscreenCanvas === 'undefined' && typeof document === 'undefined') throw new PdfRenderUnavailableError();
 
-  const doc = await loadPdfDocument(bytes, sha256);
+  const png = await withPdfDocument(bytes, sha256, (doc) => drawPagePng(doc, pageNumber, options));
+  rememberPng(key, png);
+  void storePng(key, png);
+  return png;
+}
+
+async function drawPagePng(doc: PDFDocumentProxy, pageNumber: number, options: PdfPngOptions): Promise<PdfPng> {
   if (pageNumber < 1 || pageNumber > doc.numPages) throw new RangeError(`页码超出范围（共 ${doc.numPages} 页）`);
   const page = await doc.getPage(pageNumber);
   const base = page.getViewport({ scale: 1 });
@@ -400,15 +431,12 @@ export async function renderPdfPagePng(bytes: Uint8Array, sha256: string, pageNu
   const transform = [1, 0, 0, 1, -cx * viewport.width, -cy * viewport.height];
   await page.render({ canvas: null, canvasContext: context, viewport, transform }).promise;
   page.cleanup();
-  const png: PdfPng = { base64: await canvasPngBase64(canvas), width, height };
-  rememberPng(key, png);
-  void storePng(key, png);
-  return png;
+  return { base64: await canvasPngBase64(canvas), width, height };
 }
 
 /** @internal Test hook: forget every cached document, metadata and PNG. */
 export async function resetPdfCachesForTests(): Promise<void> {
   pngMemory.clear();
   metadataCache.clear();
-  await Promise.all([...documents.keys()].map((sha) => disposePdfDocument(sha)));
+  await Promise.all([...documents].map(([key, entry]) => destroyDocument(key, entry)));
 }

@@ -24,7 +24,7 @@ cargo check -p sumink-wasm --target wasm32-unknown-unknown
 cd cross-platform/web
 npm run build:wasm           # 编译 crates/sumink-wasm -> web/src/wasm/pkg（全新检出或改 Rust core/wasm 后必跑）
 npm run typecheck            # TypeScript 类型检查
-npm test                     # Vitest 全量测试（24 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
+npm test                     # Vitest 全量测试（26 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
 npm run build                # tsc + vite build -> web/dist
 npm run dev                  # 本地 Web / PWA 开发服务器
 ```
@@ -120,7 +120,7 @@ gh run watch "$run_id" --exit-status &&
   - `latex_mathml.rs` / `latex_symbols.rs` / `grapheme.rs`：零依赖 LaTeX → 原生 MathML 转换器（供自动检查详情、局部提问、画布便签、公式预览与 Markdown 参考面板渲染公式）。
   - `pdf.rs`：纯 Rust 矢量 PDF 1.4 生成器（A4 纵向，底层贴图 + 矢量笔迹 + 前景 `overlayImages` 便签层；`overlayImages` 参与分页排版且支持纯便签画板导出，WASM 与桌面原生共用）。
 - `sumink-wasm`：`wasm-bindgen` 桥接层，向前端暴露冻结契约 `InkEngineApi`（`web/src/wasm/contract.ts`，含 `decodeSuminkJson` / `encodeSuminkJson`，产物位于 `web/src/wasm/pkg/sumink_wasm.*`）。
-- `sumink-acp`：纯 Rust 通用 ACP 客户端（stdio JSON-RPC、Antigravity / Claude Code / Codex 预设探测、按 `(Target, sandbox)` 隔离的进程池、`npx` 防静默下载、零文件/终端默认权限拒绝与 `$TMPDIR/Sumink-ACP/docs/` 每会话只读白名单校验）。
+- `sumink-acp`：纯 Rust 通用 ACP 客户端（stdio JSON-RPC、Antigravity / Claude Code / Codex 预设探测、按 `(Target, sandbox)` 隔离的进程池（删除沙箱前先 `release_sandboxes` 停掉其中的 agent）、`npx` 防静默下载、零文件/终端默认权限拒绝与 `$TMPDIR/Sumink-ACP/docs/` 每会话只读白名单校验）。
 - `sumink-bridge`：Local Companion Bridge 受鉴权 REST 服务与独立 CLI（默认 `127.0.0.1:18420`，`--lan` 启用局域网与 Bearer Token 鉴权），转发桌面 ACP（强制剥离远程 `sandboxDir`）与免 CORS OpenAI 请求。
 
 ### 2. Web / PWA 前端（`cross-platform/web/src/`）
@@ -135,12 +135,17 @@ gh run watch "$run_id" --exit-status &&
 - `model/`：画板快照撤销栈（`history.ts`）、状态管理（`store.ts`，含不进撤销栈的 `asks` / `notes` / `context` / `autoCheck`）、文件读写与 `.sumink`/`.inkboard` 兼容（`fileIO.ts`）、工具与偏好持久化（`tools.ts` / `preferences.ts`）、IndexedDB 离线文档存储（`storage.ts`）；配合 `canvas/noteRasterizer.ts` 为导出 PDF / 整板 PNG 提供 WebKit 双级兜底便签光栅化（SVG `<foreignObject>` → 纯 Canvas 2D 降级，仅注入临时导出快照而不写回 `images`）。
 - 自动保存（`model/store.ts` + `App.tsx`），改动文档读写时须保持：
   - `hasBoundFile` 为真（桌面端有 `filePath`，或浏览器持有带 `createWritable` 的文件句柄）时，编辑经约 600 ms 防抖写回原文件，同时更新 IndexedDB 副本；否则只写 IndexedDB，`fileDirty` 保持为真。文件写入函数由 `App.tsx` 通过 `setAutoSaveFile` 注入，不得弹出对话框或触发下载，写入失败必须抛错。
-  - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。
+  - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。判断「是不是另一份文稿」用 `documentSerial`（只在新建 / 打开时递增；清空画板只递增 `documentEpoch`）。
   - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入）前先 `await confirmDiscard()`。
   - 状态栏文案由 `ui/StatusBar.tsx` 的 `saveIndicator` 决定：「已自动保存」只用于内容已写入文件或没有待保存内容，仅存于缓存的未绑定画板显示「草稿已暂存」。浏览器文件句柄不持久化，刷新页面后画板恢复为未绑定状态。
+- 参考资料（`ai/referenceStore.ts` + `ai/controller.ts`），改动时须保持：
+  - `refId` 在每份文稿里都从 `ref_1` 开始。`await` 之后写状态或缓存前，先确认列表没有被替换（`generation` / `contentGuard`）；控制器只在 `referenceDocument === store.documentSerial` 时把列表写回 `store.context`，否则会覆盖新文稿的参考资料并自动保存。
+  - 缓存键取自实际读到的字节，不用文稿里记录的 SHA-256（文件可能已在磁盘上改动）。
+  - 刷新文件夹时，只有扫描能证明文件已不存在才移除条目；目录读不到时保留并标记缺失，扫描被上限截断时保持原样。
+  - PDF 文档经 `acquirePdfDocument` 取得并在用完后 `release()`；使用中的文档不得销毁，否则 pdf.js 的请求永远不会返回。
 - `ai/`：五大独立 AI 模块（`AI_MODULES`: `ask` 局部提问、`formula` 选区转 LaTeX、`document` 全局转换、`segmentation` 分块识别、`check` 自动检查），涵盖配置与路由（`settings.ts` / `openai.ts` / `acp.ts` / `bridgeClient.ts`）、离屏渲染（`render.ts`）、局部提问并发调度（`askManager.ts`）、参考资料 L0/L1/L2 存储与 PDF 懒加载（`referenceStore.ts` / `pdfLoader.ts`，依赖本地打包的 `pdfjs-dist`）、OpenAI 有界只读工具循环（`toolHarness.ts`，内置 `list_refs`/`get_outline`/`search_text`/`read_text_slice`/`render_pdf_page` 5 工具，服务拒绝 `tools` 时自动降级）、转写与自动检查调度（`transcriber.ts` / `autoChecker.ts` / `writingTracker.ts` / `controller.ts`；贴图不是检查单元，由 `pictureParts` 每个对话附带一次当前页的完整贴图，开关 `pictureContextForCheck` 默认开，换页后不沿用）。
 - `platform/`：平台适配器（`webAdapter.ts` / `tauriAdapter.ts` / `idb.ts` / `referenceCache.ts` / `webReferences.ts`），统一文件存取、参考资料读写与沙箱、原生拖放、系统钥匙串、原生菜单事件、剪贴板、OpenAI 代理、ACP 与 Bridge 调用。所有复制按钮都走 `writeClipboardText`（有 `AiController` 时用 `ai.copyText`，自带成功 / 失败提示），不要直接调用 `navigator.clipboard`：Tauri WebView 可能拒绝它。Tauri 端调用原生 `clipboard_write_text`，失败再回退到浏览器实现；浏览器端先用 Clipboard API，再回退 `execCommand('copy')`。
-- `ui/`：`.app-shell` / `.canvas-workspace` 分屏布局（弹窗以画布工作区边界夹取、不遮盖参考面板；面板切换/调宽时同步刷新 `input.measure()`）、工具栏分体下拉按钮、防误触开关、选区操作胶囊与淡紫匀速流光层（`AskLayer.tsx`）、轻提问框与回答浮窗（`AskComposer.tsx` / `AskPopover.tsx`）、问答记录（`AskHistoryPanel.tsx`）、画布便签层（`NotesLayer.tsx`）、公式 MathML 预览气泡（`LatexPreviewPopover.tsx`）、左/右可切换且可调宽折叠的参考资料分屏面板与胶囊（`ReferencePanel.tsx` / `ReferenceCapsule.tsx`）、基于 `markdown-it`（禁用 raw HTML）+ 原生 MathML 的安全排版（`markdownMath.ts`）、设置弹窗、自动检查详情、中文文案契约（`copyTypes.ts` / `copy.ts`）。
+- `ui/`：`.app-shell` / `.canvas-workspace` 分屏布局（弹窗以画布工作区边界夹取、不遮盖参考面板；面板切换/调宽时同步刷新 `input.measure()`）、工具栏分体下拉按钮、防误触开关、选区操作胶囊与淡紫匀速流光层（`AskLayer.tsx`）、轻提问框与回答浮窗（`AskComposer.tsx` / `AskPopover.tsx`）、问答记录（`AskHistoryPanel.tsx`）、画布便签层（`NotesLayer.tsx`）、公式 MathML 预览气泡（`LatexPreviewPopover.tsx`）、左/右可切换且可调宽折叠的参考资料分屏面板与胶囊（`ReferencePanel.tsx` / `ReferenceCapsule.tsx`）、基于 `markdown-it`（禁用 raw HTML）+ 原生 MathML 的安全排版（`markdownMath.ts`；只显示内嵌 `data:` 图片，外部图片一律渲染成链接，避免自动向外发请求）、设置弹窗、自动检查详情、中文文案契约（`copyTypes.ts` / `copy.ts`）。文本框里处理 Enter / Esc 前先用 `keyboard.ts` 的 `isImeKeyEvent` 排除输入法按键（WebKit 下 `isComposing` 不可靠）。
 
 ### 3. Tauri v2 壳层（`cross-platform/apps/tauri/`）
 

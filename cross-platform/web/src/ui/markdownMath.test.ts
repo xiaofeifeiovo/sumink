@@ -34,6 +34,27 @@ describe('renderMarkdownMath: safety', () => {
   });
 });
 
+describe('renderMarkdownMath: images', () => {
+  const { fn } = recorder();
+
+  it('never loads a remote image by itself: it becomes a link', () => {
+    const html = renderMarkdownMath('![图 <1>](https://example.com/a.png?q="x") ![](http://b.test/c.png)', fn);
+    expect(html).not.toContain('<img');
+    expect(html).toContain('<a href="https://example.com/a.png?q=%22x%22" target="_blank" rel="noopener noreferrer">🖼 图 &lt;1&gt;</a>');
+    expect(html).toContain('>🖼 http://b.test/c.png</a>');
+    // Reference-style images and images inside a link take the same path.
+    expect(renderMarkdownMath('![x][r]\n\n[r]: https://example.com/r.png', fn)).not.toContain('<img');
+    const linked = renderMarkdownMath('[![x](https://example.com/a.png)](https://example.com/page) ![y](https://example.com/b.png)', fn);
+    expect(linked).toContain('<a href="https://example.com/page" target="_blank" rel="noopener noreferrer">🖼 x</a>');
+    expect(linked.match(/<a /g)).toHaveLength(2);
+  });
+
+  it('shows inline raster images', () => {
+    expect(renderMarkdownMath('![点](data:image/png;base64,AAAA)', fn)).toContain('<img src="data:image/png;base64,AAAA" alt="点">');
+    expect(renderMarkdownMath('![x](data:image/svg+xml;base64,AAAA)', fn)).not.toContain('<img');
+  });
+});
+
 describe('renderMarkdownMath: math', () => {
   it('renders inline $…$ and \\(…\\) as inline MathML', () => {
     const { calls, fn } = recorder();

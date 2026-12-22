@@ -17,7 +17,8 @@
  * relocates them or explicitly allows access.
  */
 import type { BoardContextRecord, ReferenceItemRecord, ReferenceKind, ReferenceSourceKind } from '../wasm/contract';
-import type { AcpSandboxEntry, PlatformAdapter, ReferenceFileDto, ReferenceFolderDto, ReferenceScanResult } from '../platform/types';
+import { sha256Hex } from '../platform/referenceCache';
+import { REFERENCE_LIMITS, type AcpSandboxEntry, type PlatformAdapter, type ReferenceFileDto, type ReferenceFolderDto, type ReferenceScanResult } from '../platform/types';
 import { extractMarkdownOutline } from '../ui/markdownMath';
 import type { PdfMetadata, PdfPng, PdfPngOptions } from './pdfLoader';
 import { pngPart, textPart, type PromptPart } from './types';
@@ -439,8 +440,29 @@ export function createLocalAuthorizationRegistry(storage?: Pick<Storage, 'getIte
 
 // MARK: - Loaded content
 
+/** Files read and parsed at the same time when a whole reference list is loaded. */
+const MAX_PARALLEL_LOADS = 3;
+
+/** The file changed: outline and counts are read again on next use. */
+const RELOAD = { loadState: 'idle', loadError: undefined } as const;
+
+/** Bytes of a reference and a key identifying exactly these bytes (SHA-256 where available). */
+export interface ReferenceBytes {
+  bytes: Uint8Array;
+  key: string;
+}
+
+export interface ReferenceRefreshResult {
+  /** False in the browser (no folder access after the pick). */
+  supported: boolean;
+  added: number;
+  removed: number;
+  changed: number;
+  /** Names of folders that could not be read; their items were kept. */
+  unavailable: string[];
+}
+
 interface LoadedContent {
-  sha256: string | undefined;
   /** Whole text (`readTextSlice` coordinates). PDFs: pages joined with `[第 N 页]` headers. */
   text: string;
   /** PDFs: start offset of every page inside `text`. */
@@ -482,9 +504,16 @@ export class ReferenceStore implements ReferenceQuerySource {
   private readonly authorizedPaths = new Set<string>();
   private readonly contents = new Map<string, LoadedContent>();
   private readonly loading = new Map<string, Promise<LoadedContent>>();
-  private readonly bytesCache = new Map<string, Uint8Array>();
+  private readonly bytesCache = new Map<string, ReferenceBytes>();
   /** Board-relative paths of items / roots (desktop), recomputed when the board path changes. */
-  private readonly relPaths = new Map<string, string>();
+  private relPaths = new Map<string, string>();
+  /**
+   * Bumped whenever the whole list is replaced (`clear` / `loadContext`). refIds restart at `ref_1`
+   * for every board, so anything that awaits must check it still belongs to the same list.
+   */
+  private generation = 0;
+  /** Bumped per refId when its cached content is dropped (`forget`): older reads must not refill it. */
+  private readonly contentVersions = new Map<string, number>();
   private state: ReferenceSnapshot = emptySnapshot(0);
   private nextRef = 1;
   private nextRoot = 1;
@@ -551,7 +580,9 @@ export class ReferenceStore implements ReferenceQuerySource {
 
   /** Picks (or takes) reference files and attaches each as its own root. */
   async attachFiles(scan?: ReferenceScanResult): Promise<ReferenceRuntimeItem[]> {
+    const generation = this.generation;
     const result = scan ?? (await this.platform.pickReferenceFiles());
+    if (generation !== this.generation) return []; // another board was opened meanwhile
     this.authorize(result.files.map((f) => f.path));
     const added = this.mergeFiles(result.files, null);
     this.update({ lastScan: report(result) });
@@ -561,6 +592,7 @@ export class ReferenceStore implements ReferenceQuerySource {
 
   /** Picks (or takes) a folder; desktop folders are scanned (depth ≤ 3, ≤ 40 files). */
   async attachFolder(folder?: ReferenceFolderDto | null): Promise<ReferenceRuntimeItem[]> {
+    const generation = this.generation;
     const picked = folder === undefined ? await this.platform.pickReferenceFolder() : folder;
     if (!picked) return [];
     let scan = picked.scan;
@@ -569,6 +601,7 @@ export class ReferenceStore implements ReferenceQuerySource {
       this.authorize([picked.path]);
       scan = await this.platform.scanReferenceSources([picked.path]);
     }
+    if (generation !== this.generation) return []; // another board was opened meanwhile
     const existing = picked.path ? this.state.roots.find((r) => r.kind === 'folder' && r.path && slash(r.path) === slash(picked.path)) : undefined;
     const root: ReferenceRootRecord = existing ?? { id: this.newRootId(), kind: 'folder', name: picked.name };
     if (!existing && picked.path) root.path = picked.path;
@@ -586,7 +619,9 @@ export class ReferenceStore implements ReferenceQuerySource {
     const abs = paths.filter(isAbsolutePath);
     if (!abs.length) return [];
     this.authorize(abs);
+    const generation = this.generation;
     const scan = await this.platform.scanReferenceSources([...abs]);
+    if (generation !== this.generation) return []; // another board was opened meanwhile
     const byRoot = new Map<string, ReferenceFileDto[]>();
     const loose: ReferenceFileDto[] = [];
     for (const f of scan.files) {
@@ -619,8 +654,9 @@ export class ReferenceStore implements ReferenceQuerySource {
     for (const file of files) {
       const same = items.find((i) => (file.path ? i.localPath && slash(i.localPath) === slash(file.path) : !i.localPath && i.sha256 === file.sha256));
       if (same) {
-        if (same.sha256 !== file.sha256) this.forget(same.id);
-        const updated: ReferenceRuntimeItem = { ...same, sha256: file.sha256, size: file.size, missing: false, needsAuthorization: false };
+        const changed = same.sha256 !== file.sha256;
+        if (changed) this.forget(same.id);
+        const updated: ReferenceRuntimeItem = { ...same, sha256: file.sha256, size: file.size, missing: false, needsAuthorization: false, ...(changed ? RELOAD : {}) };
         items = items.map((i) => (i.id === same.id ? updated : i));
         continue;
       }
@@ -653,46 +689,68 @@ export class ReferenceStore implements ReferenceQuerySource {
     return added;
   }
 
-  /** Rescans authorized desktop roots: same relative path keeps its refId, new files get one. */
-  async refreshFolders(): Promise<{ supported: boolean; added: number; removed: number; changed: number }> {
-    if (!this.supportsPaths) return { supported: false, added: 0, removed: 0, changed: 0 };
+  /**
+   * Rescans authorized desktop roots: same relative path keeps its refId, new files get one. An item
+   * is only removed when the scan proves its file is gone; when its folder could not be read (an
+   * ejected drive) it stays, marked missing, and past the file limit it stays as it was.
+   */
+  async refreshFolders(): Promise<ReferenceRefreshResult> {
+    const none: ReferenceRefreshResult = { supported: true, added: 0, removed: 0, changed: 0, unavailable: [] };
+    if (!this.supportsPaths) return { ...none, supported: false };
+    const generation = this.generation;
     const roots = this.state.roots.filter((r) => r.path && this.isAuthorized(r.path));
-    if (!roots.length) return { supported: true, added: 0, removed: 0, changed: 0 };
-    const scan = await this.platform.scanReferenceSources(roots.map((r) => r.path!));
+    if (!roots.length) return none;
+    // One scan per root, like attaching: the file limit applies to each folder, not to all of them.
+    const scans = new Map<string, ReferenceScanResult>();
+    for (const root of roots) {
+      const scan = await this.platform.scanReferenceSources([root.path!]);
+      if (generation !== this.generation) return none; // another board was opened meanwhile
+      scans.set(root.id, scan);
+    }
     let added = 0;
     let removed = 0;
     let changed = 0;
+    const unavailable: string[] = [];
     let items = [...this.state.items];
     for (const root of roots) {
+      const scan = scans.get(root.id)!;
+      if (!this.state.roots.some((r) => r.id === root.id)) continue; // removed while scanning
       if (root.kind === 'file') {
         const file = scan.files.find((f) => slash(f.path) === slash(root.path!));
         items = items.map((i) => {
           if (i.rootId !== root.id) return i;
           if (!file) return { ...i, missing: true };
-          if (file.sha256 !== i.sha256) {
+          const edited = file.sha256 !== i.sha256;
+          if (edited) {
             changed++;
             this.forget(i.id);
           }
-          return { ...i, missing: false, sha256: file.sha256, size: file.size, localPath: file.path };
+          return { ...i, missing: false, sha256: file.sha256, size: file.size, localPath: file.path, ...(edited ? RELOAD : {}) };
         });
         continue;
       }
+      if (scan.skipped.some((p) => slash(p) === slash(root.path!))) unavailable.push(root.name);
       const files = scan.files.filter((f) => f.rootPath && slash(f.rootPath) === slash(root.path!));
       const seen = new Set<string>();
+      let count = items.filter((i) => i.rootId === root.id).length;
       for (const file of files) {
         const rel = file.relativePath ?? file.name;
         seen.add(rel);
         const existing = items.find((i) => i.rootId === root.id && (i.relativePath ?? i.name) === rel);
         if (existing) {
-          if (existing.sha256 !== file.sha256) {
+          const edited = existing.sha256 !== file.sha256;
+          if (edited) {
             changed++;
             this.forget(existing.id);
           }
           items = items.map((i) =>
-            i.id === existing.id ? { ...i, sha256: file.sha256, size: file.size, localPath: file.path, path: file.path, missing: false, needsAuthorization: false } : i,
+            i.id === existing.id
+              ? { ...i, sha256: file.sha256, size: file.size, localPath: file.path, path: file.path, missing: false, needsAuthorization: false, ...(edited ? RELOAD : {}) }
+              : i,
           );
-        } else {
+        } else if (!scan.truncated || count < REFERENCE_LIMITS.maxFiles) {
           added++;
+          count++;
           items.push({
             id: this.newRefId(),
             name: file.name,
@@ -711,17 +769,31 @@ export class ReferenceStore implements ReferenceQuerySource {
         }
       }
       const before = items.length;
-      items = items.filter((i) => {
-        const gone = i.rootId === root.id && !seen.has(i.relativePath ?? i.name);
-        if (gone) this.forget(i.id);
-        return !gone;
+      items = items.flatMap((i) => {
+        const rel = i.relativePath ?? i.name;
+        if (i.rootId !== root.id || seen.has(rel)) return [i];
+        const verdict = unseenVerdict(joinPath(root.path!, rel), scan);
+        if (verdict === 'unknown') return [i];
+        if (verdict === 'unreadable') {
+          // A copy found elsewhere (the board was moved together with the folder) is still readable.
+          const elsewhere = !!i.localPath && !isPathWithin(i.localPath, root.path!);
+          return [elsewhere ? i : { ...i, missing: true }];
+        }
+        this.forget(i.id);
+        return [];
       });
       removed += before - items.length;
     }
     const active = items.some((i) => i.id === this.state.activeRefId) ? this.state.activeRefId : undefined;
-    this.update({ items, activeRefId: active, activePage: active ? this.state.activePage : undefined, activeAnchor: active ? this.state.activeAnchor : undefined, lastScan: report(scan) });
+    this.update({
+      items,
+      activeRefId: active,
+      activePage: active ? this.state.activePage : undefined,
+      activeAnchor: active ? this.state.activeAnchor : undefined,
+      lastScan: report(mergeScans([...scans.values()])),
+    });
     await this.refreshRelativePaths();
-    return { supported: true, added, removed, changed };
+    return { supported: true, added, removed, changed, unavailable };
   }
 
   removeRoot(rootId: string): void {
@@ -754,9 +826,10 @@ export class ReferenceStore implements ReferenceQuerySource {
   async relocateItem(refId: string, scan?: ReferenceScanResult): Promise<boolean> {
     const item = this.item(refId);
     if (!item) return false;
+    const generation = this.generation;
     const result = scan ?? (await this.platform.pickReferenceFiles());
     const file = result.files[0];
-    if (!file) return false;
+    if (!file || generation !== this.generation) return false;
     this.authorize([file.path]);
     if (file.sha256 !== item.sha256) this.forget(refId);
     const patch: Partial<ReferenceRuntimeItem> = {
@@ -790,14 +863,17 @@ export class ReferenceStore implements ReferenceQuerySource {
     return true;
   }
 
+  /** Detaches everything. The board keeps its path: files attached later are still saved relative to it. */
   clear(): void {
+    this.generation += 1;
     this.contents.clear();
     this.loading.clear();
     this.bytesCache.clear();
-    this.relPaths.clear();
+    this.contentVersions.clear();
+    this.relPaths = new Map();
     this.nextRef = 1;
     this.nextRoot = 1;
-    this.state = { ...emptySnapshot(this.state.revision), panelOpen: false };
+    this.state = { ...emptySnapshot(this.state.revision), boardPath: this.state.boardPath, panelOpen: false };
     this.update({});
   }
 
@@ -806,10 +882,12 @@ export class ReferenceStore implements ReferenceQuerySource {
   /**
    * Restores a board's references. Recorded paths are resolved (board-relative first, then
    * absolute) but **not** trusted: unless this device authorized them before, they need the
-   * user's 「允许访问」/「重新定位…」. Missing files keep their cached outline.
+   * user's 「允许访问」/「重新定位…」. Missing files keep their cached outline. A load overtaken by a
+   * newer one (boards switched quickly) changes nothing.
    */
   async loadContext(context: BoardContextRecord | null | undefined, boardPath: string | null): Promise<void> {
     this.clear();
+    const generation = this.generation;
     this.state = { ...this.state, boardPath };
     if (!context) {
       this.update({});
@@ -820,8 +898,7 @@ export class ReferenceStore implements ReferenceQuerySource {
     const items: ReferenceRuntimeItem[] = [];
     for (const record of context.items ?? []) {
       if (!record || typeof record.id !== 'string' || typeof record.name !== 'string') continue;
-      const rootId = inferRootId(record, roots, folderRoots);
-      const root = roots.find((r) => r.id === rootId);
+      const root = roots.find((r) => r.id === inferRootId(record, roots, folderRoots, [boardJoined(boardPath, record.path)]));
       let localPath: string | null = null;
       let missing = false;
       let needsAuthorization = false;
@@ -833,12 +910,15 @@ export class ReferenceStore implements ReferenceQuerySource {
         } catch {
           localPath = null;
         }
+        if (generation !== this.generation) return;
         missing = !localPath;
         needsAuthorization = !!localPath && !this.isAuthorized(localPath);
       } else {
         // Desktop reads by path only; the browser by its SHA-256 copy (verified on first read).
         missing = this.supportsPaths || !record.sha256;
       }
+      // The resolved location says most reliably which of several folders an item belongs to.
+      const rootId = inferRootId(record, roots, folderRoots, [localPath, boardJoined(boardPath, record.path)]);
       items.push({ ...record, outline: record.outline?.map((o) => ({ ...o })), rootId, localPath, missing, needsAuthorization, loadState: 'idle' });
     }
     this.nextRef = 1 + Math.max(0, ...items.map((i) => numericSuffix(i.id)));
@@ -864,21 +944,30 @@ export class ReferenceStore implements ReferenceQuerySource {
     await this.refreshRelativePaths();
   }
 
+  /** Recomputes `relPaths`; subscribers hear about it (the saved paths changed) only when they differ. */
   private async refreshRelativePaths(): Promise<void> {
-    this.relPaths.clear();
+    const generation = this.generation;
     const board = this.state.boardPath;
-    if (!board || !this.supportsPaths) return;
-    await Promise.all(
-      this.state.items.map(async (item) => {
-        if (!item.localPath) return;
-        try {
-          const rel = await this.platform.computeRelativePath(board, item.localPath);
-          if (rel) this.relPaths.set(item.id, rel);
-        } catch {
-          // Absolute path only.
-        }
-      }),
-    );
+    const next = new Map<string, string>();
+    if (board && this.supportsPaths) {
+      await Promise.all(
+        this.state.items.map(async (item) => {
+          if (!item.localPath) return;
+          try {
+            const rel = await this.platform.computeRelativePath(board, item.localPath);
+            if (rel) next.set(item.id, rel);
+          } catch {
+            // Absolute path only.
+          }
+        }),
+      );
+      // Another board, or another path for this one: that change recomputes them itself.
+      if (generation !== this.generation || board !== this.state.boardPath) return;
+    }
+    const same = next.size === this.relPaths.size && [...next].every(([id, rel]) => this.relPaths.get(id) === rel);
+    if (same) return;
+    this.relPaths = next;
+    this.update({});
   }
 
   /** `.sumink` `context` (undefined when nothing is attached): no text, no bytes, outline only. */
@@ -929,25 +1018,44 @@ export class ReferenceStore implements ReferenceQuerySource {
     this.contents.delete(refId);
     this.loading.delete(refId);
     this.bytesCache.delete(refId);
+    this.contentVersions.set(refId, (this.contentVersions.get(refId) ?? 0) + 1);
   }
 
-  private async readBytes(item: ReferenceRuntimeItem): Promise<Uint8Array> {
+  /** Whether `refId` still means the same file content as when this was called (see `generation`). */
+  private contentGuard(refId: string): () => boolean {
+    const generation = this.generation;
+    const version = this.contentVersions.get(refId) ?? 0;
+    return () => generation === this.generation && version === (this.contentVersions.get(refId) ?? 0);
+  }
+
+  private async readBytes(item: ReferenceRuntimeItem): Promise<ReferenceBytes> {
     const cached = this.bytesCache.get(item.id);
     if (cached) return cached;
     if (!this.isAccessible(item)) {
       if (item.needsAuthorization) throw new ReferenceAccessError(`「${item.name}」尚未在本机授权访问`);
       throw new ReferenceAccessError(`「${item.name}」不可用（文件缺失）`);
     }
+    const current = this.contentGuard(item.id);
     let bytes: Uint8Array;
     try {
       bytes = await this.platform.readReferenceBytes({ path: item.localPath, sha256: item.sha256 ?? null });
     } catch (error) {
-      this.patchItem(item.id, { missing: true, loadState: 'error', loadError: messageOf(error) });
+      if (current()) this.patchItem(item.id, { missing: true, loadState: 'error', loadError: messageOf(error) });
       throw new ReferenceAccessError(`无法读取「${item.name}」：${messageOf(error)}`);
     }
-    this.bytesCache.set(item.id, bytes);
+    // A file on disk may have changed since its SHA-256 was recorded: caches are keyed by what was
+    // actually read, never by the record. (Browser copies are stored under their SHA-256.)
+    let sha256: string | null = item.localPath ? null : (item.sha256 ?? null);
+    if (sha256 === null) sha256 = await sha256Hex(bytes).catch(() => null);
+    const result: ReferenceBytes = { bytes, key: sha256 ?? contentKey(bytes) };
+    if (!current()) return result;
+    if (sha256 !== null && sha256 !== this.item(item.id)?.sha256) {
+      const known = this.contents.delete(item.id);
+      this.patchItem(item.id, { sha256, size: bytes.byteLength, ...(known ? RELOAD : {}) });
+    }
+    this.bytesCache.set(item.id, result);
     while (this.bytesCache.size > MAX_BYTES_CACHED) this.bytesCache.delete(this.bytesCache.keys().next().value as string);
-    return bytes;
+    return result;
   }
 
   /** Loads text / metadata of `refId` once (outline, page / character counts refreshed). */
@@ -970,13 +1078,14 @@ export class ReferenceStore implements ReferenceQuerySource {
   }
 
   private async load(item: ReferenceRuntimeItem): Promise<LoadedContent> {
+    const current = this.contentGuard(item.id);
     this.patchItem(item.id, { loadState: 'loading', loadError: undefined });
     try {
-      const bytes = await this.readBytes(item);
+      const { bytes, key } = await this.readBytes(item);
       let content: LoadedContent;
       let patch: Partial<ReferenceRuntimeItem>;
       if (item.kind === 'pdf') {
-        const meta = await this.pdf.extractMetadata(bytes, item.sha256 ?? `${item.id}:${bytes.byteLength}`);
+        const meta = await this.pdf.extractMetadata(bytes, key);
         const pageOffsets: number[] = [];
         let text = '';
         meta.pageTexts.forEach((page, index) => {
@@ -984,7 +1093,7 @@ export class ReferenceStore implements ReferenceQuerySource {
           pageOffsets.push(text.length);
           text += `[第 ${index + 1} 页]\n${page}`;
         });
-        content = { sha256: item.sha256, text, pageOffsets, pageTexts: meta.pageTexts };
+        content = { text, pageOffsets, pageTexts: meta.pageTexts };
         patch = {
           pageCount: meta.pageCount,
           charCount: countChars(meta.pageTexts.join('')),
@@ -992,20 +1101,20 @@ export class ReferenceStore implements ReferenceQuerySource {
         };
       } else {
         const text = decodeText(bytes);
-        content = { sha256: item.sha256, text };
+        content = { text };
         const outline = item.kind === 'markdown' ? extractMarkdownOutline(text).map((o) => ({ title: o.title, line: o.line, level: o.level - 1 })) : extractTextOutline(text);
         patch = { charCount: countChars(text), outline };
       }
-      this.patchItem(item.id, { ...patch, loadState: 'ready', missing: false });
+      if (current()) this.patchItem(item.id, { ...patch, loadState: 'ready', missing: false });
       return content;
     } catch (error) {
-      if (this.item(item.id)?.loadState === 'loading') this.patchItem(item.id, { loadState: 'error', loadError: messageOf(error) });
+      if (current() && this.item(item.id)?.loadState === 'loading') this.patchItem(item.id, { loadState: 'error', loadError: messageOf(error) });
       throw error;
     }
   }
 
-  /** Raw bytes for the reader panel (PDF viewer / Markdown renderer). */
-  async loadBytes(refId: string): Promise<Uint8Array> {
+  /** Raw bytes and their content key for the reader panel (PDF viewer). */
+  async loadBytes(refId: string): Promise<ReferenceBytes> {
     const item = this.item(refId);
     if (!item) throw new ReferenceAccessError(`未知的参考资料：${refId}`);
     return this.readBytes(item);
@@ -1022,7 +1131,8 @@ export class ReferenceStore implements ReferenceQuerySource {
     const items = this.state.items;
     if (!items.length) return { refs: [], text: '' };
     // Load what can be loaded (outline / counts); failures keep the cached outline.
-    await Promise.all(items.filter((i) => this.isAccessible(i) && (i.loadState !== 'ready' || !i.outline)).map((i) => this.ensureLoaded(i.id).catch(() => undefined)));
+    const toLoad = items.filter((i) => this.isAccessible(i) && (i.loadState !== 'ready' || !i.outline));
+    await eachLimited(toLoad, MAX_PARALLEL_LOADS, (i) => this.ensureLoaded(i.id).catch(() => undefined));
     const current = this.state.items;
     const refs = current.map((i) => ({
       refId: i.id,
@@ -1246,8 +1356,8 @@ export class ReferenceStore implements ReferenceQuerySource {
     if (!Number.isFinite(n) || n < 1 || (item.pageCount !== undefined && n > item.pageCount)) {
       throw new ReferenceAccessError(`页码无效：${String(page)}${item.pageCount !== undefined ? `（共 ${item.pageCount} 页）` : ''}`);
     }
-    const bytes = await this.readBytes(item);
-    const png = await this.pdf.renderPagePng(bytes, item.sha256 ?? `${item.id}:${bytes.byteLength}`, n, { maxLongSide: 1600 });
+    const { bytes, key } = await this.readBytes(item);
+    const png = await this.pdf.renderPagePng(bytes, key, n, { maxLongSide: 1600 });
     return { ...png, refId: item.id, name: item.name, page: n };
   }
 
@@ -1366,22 +1476,94 @@ function joinPath(root: string, rel: string): string {
   return root.replace(/[\\/]+$/, '') + sep + rel.split('/').join(sep);
 }
 
-function inferRootId(record: ReferenceItemRecord, roots: ReferenceRootRecord[], folderRoots: ReferenceRootRecord[]): string | null {
+/** A board-relative recorded path as an absolute one (lexically; nothing is looked up). */
+function boardJoined(boardPath: string | null, path: string | undefined): string | null {
+  if (!boardPath || !path || isAbsolutePath(path)) return null;
+  const out = slash(boardPath).split('/').slice(0, -1);
+  for (const segment of slash(path).split('/')) {
+    if (segment === '..') out.pop();
+    else if (segment && segment !== '.') out.push(segment);
+  }
+  return out.join('/');
+}
+
+/**
+ * Which root a saved item belongs to (roots are not recorded per item). `located` are the places
+ * the item is known or expected to be at; saved paths are usually relative to the board.
+ */
+function inferRootId(
+  record: ReferenceItemRecord,
+  roots: readonly ReferenceRootRecord[],
+  folderRoots: readonly ReferenceRootRecord[],
+  located: ReadonlyArray<string | null>,
+): string | null {
   if (record.sourceKind === 'file') {
     const byPath = record.path ? roots.find((r) => r.kind === 'file' && r.path && (r.path === record.path || slash(r.path).endsWith('/' + slash(record.path!).replace(/^(\.\.\/)+/, '')))) : undefined;
     return (byPath ?? roots.find((r) => r.kind === 'file' && r.name === record.name))?.id ?? null;
   }
-  if (record.path && isAbsolutePath(record.path)) {
-    const byPrefix = folderRoots.find((r) => r.path && isPathWithin(record.path!, r.path));
-    if (byPrefix) return byPrefix.id;
+  if (folderRoots.length <= 1) return folderRoots[0]?.id ?? null;
+  const paths = [record.path && isAbsolutePath(record.path) ? record.path : null, ...located].filter((p): p is string => !!p).map(slash);
+  const rel = record.relativePath ? slash(record.relativePath) : null;
+  for (const path of paths) {
+    const inside = folderRoots.filter((r) => r.path && isPathWithin(path, r.path));
+    // Nested folders: the one its relative path starts from.
+    const exact = rel ? inside.find((r) => slash(joinPath(r.path!, rel)) === path) : undefined;
+    const root = exact ?? inside.sort((a, b) => b.path!.length - a.path!.length)[0];
+    if (root) return root.id;
   }
-  return folderRoots.length === 1 ? folderRoots[0].id : null;
+  // The folder moved together with the board: its recorded path is stale, its name is not.
+  for (const path of paths) {
+    if (!rel || !path.endsWith('/' + rel)) continue;
+    const name = path.slice(0, -rel.length - 1).split('/').pop();
+    const named = folderRoots.filter((r) => r.name === name);
+    if (named.length === 1) return named[0].id;
+  }
+  return null;
 }
 
-/** `line:42` (1-based) or a heading title from the outline. */
+/** What a scan that did not list `path` says about it. */
+function unseenVerdict(path: string, scan: ReferenceScanResult): 'gone' | 'unreadable' | 'unknown' {
+  // Stopped at the file limit: everything after it (listed as skipped or not) was never looked at.
+  if (scan.truncated) return 'unknown';
+  // Skipped: its folder (or itself) could not be read, is a symlink now, or is too large.
+  if (scan.skipped.some((p) => isPathWithin(path, p))) return 'unreadable';
+  // Not every skipped entry is listed.
+  return scan.skippedCount > scan.skipped.length ? 'unknown' : 'gone';
+}
+
+function mergeScans(scans: readonly ReferenceScanResult[]): ReferenceScanResult {
+  return {
+    files: scans.flatMap((s) => s.files),
+    truncated: scans.some((s) => s.truncated),
+    skippedCount: scans.reduce((n, s) => n + s.skippedCount, 0),
+    skipped: scans.flatMap((s) => s.skipped),
+  };
+}
+
+/** Runs `work` over `items`, at most `limit` at a time. */
+async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<unknown>): Promise<void> {
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    while (next < items.length) await work(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+}
+
+/** Content key without Web Crypto (not every WebView offers it): two 32-bit FNV-1a lanes + length. */
+function contentKey(bytes: Uint8Array): string {
+  let a = 0x811c9dc5;
+  let b = 0xcbf29ce4;
+  for (let i = 0; i < bytes.length; i++) {
+    a = Math.imul(a ^ bytes[i], 0x01000193);
+    b = Math.imul(b ^ bytes[i] ^ (i & 0xff), 0x01000193);
+  }
+  return `fnv-${(a >>> 0).toString(16)}${(b >>> 0).toString(16)}-${bytes.length}`;
+}
+
+/** `L42` (the reader panel's form) / `line:42` (1-based), or a heading title from the outline. */
 function anchorLine(anchor: string | undefined, outline: ReferenceOutlineEntry[] | undefined): number | undefined {
   if (!anchor) return undefined;
-  const m = /^line:(\d+)$/.exec(anchor.trim());
+  const m = /^(?:L|line:)(\d+)$/.exec(anchor.trim());
   if (m) return Number(m[1]);
   return outline?.find((o) => o.title === anchor && o.line !== undefined)?.line;
 }

@@ -542,6 +542,7 @@ export const copy: AppCopy = {
       createdFromRef: (name: string) => `已基于参考资料新建「${name}」`,
       folderTruncated: (limit: number) => `文件夹内参考文件超过上限，已仅加载前 ${limit} 份`,
       refreshed: '已刷新参考资料目录',
+      folderUnavailable: (names: string) => `无法读取文件夹「${names}」，已保留其中的参考资料，请确认磁盘已连接后再刷新`,
       readFailed: (name: string, msg: string) => `读取「${name}」失败：${msg}`,
     },
     autoCheckBanner: (names: string) => `自动检查已参考：${names}`,

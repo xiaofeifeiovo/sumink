@@ -147,8 +147,8 @@ Command names invoked from `web/src/platform/tauriAdapter.ts` via Tauri `invoke`
 - `read_image_bytes` (`{ path: string, maxBytes?: number | null }`) -> `ArrayBuffer` (`tauri::ipc::Response` raw binary body for desktop native drag-and-drop image import; regular non-symlink image file, capped at `25 MB`)
 - `create_board_file` (`{ suggestedDir?: string | null, suggestedName: string, content: string }`) -> `SavedFile | null`
 - `suggest_board_name` (`{ dir: string, refStem: string, refExt?: string | null }`) -> `string`
-- `prepare_acp_sandbox` (`{ docHash: string, entries: SandboxEntry[] }`) -> `SandboxDto` (desktop only; atomically builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` with read-only copies and `manifest.json`)
-- `cleanup_acp_sandbox` (`{ docHash: string }`) -> `void` (idempotent)
+- `prepare_acp_sandbox` (`{ docHash: string, entries: SandboxEntry[] }`) -> `SandboxDto` (desktop only; atomically builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` with read-only copies and `manifest.json`; an identical existing copy is left in place)
+- `cleanup_acp_sandbox` (`{ docHash: string }`) -> `void` (idempotent; first stops the ACP agents working in this sandbox, a request still running in one fails with 「请求已取消」)
 - `compute_relative_path` (`{ boardPath: string, targetPath: string }`) -> `string | null`
 - `resolve_reference_path` (`{ boardPath?: string | null, relPath?: string | null, absPath?: string | null }`) -> `string | null`
 - `reveal_in_folder` (`{ path: string }`) -> `void` (desktop only)

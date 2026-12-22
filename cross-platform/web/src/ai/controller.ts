@@ -127,6 +127,12 @@ export class AiController {
   /** The current document's context load (user reference actions wait for it). */
   private contextLoad: Promise<void> = Promise.resolve();
   private lastFilePath: string | null;
+  /**
+   * `store.documentSerial` of the document `referenceStore` belongs to. The store announces a new
+   * document's path before `onDocumentReplaced` runs; until then the references are the old one's
+   * and must not be written into it.
+   */
+  private referenceDocument: number;
 
   constructor(options: AiControllerOptions) {
     const store = options.store;
@@ -185,6 +191,7 @@ export class AiController {
     this.lastToolsForAsk = this.settings.settings.referenceToolsForAsk;
     this.lastToolsForCheck = this.settings.settings.referenceToolsForCheck;
     this.lastFilePath = store.filePath;
+    this.referenceDocument = store.documentSerial;
 
     this.checker.onStateChange = (state) => store.setAutoCheckState(state);
     this.checker.onDisplayChange = () => {
@@ -200,6 +207,7 @@ export class AiController {
       this.askManager.documentReplaced();
       this.cleanupSandboxes();
       this.lastFilePath = store.filePath;
+      this.referenceDocument = store.documentSerial;
       this.checker.load(store.board, store.autoCheck);
       this.contextLoad = this.loadReferences();
     };
@@ -212,10 +220,10 @@ export class AiController {
           this.checker.layoutDidChange();
           this.changed();
         }
-        // Saved under a (new) path: board-relative reference paths follow.
-        if (changes & Change.ui && store.filePath !== this.lastFilePath) {
+        // The same document saved under a (new) path: board-relative reference paths follow.
+        if (changes & Change.ui && store.filePath !== this.lastFilePath && store.documentSerial === this.referenceDocument) {
           this.lastFilePath = store.filePath;
-          void this.referenceStore.setBoardPath(store.filePath).then(() => this.syncContext(true));
+          void this.boardPathChanged();
         }
       }),
       this.settings.subscribe(() => this.settingsChanged(this.settings.settings)),
@@ -778,7 +786,12 @@ export class AiController {
   removeNote(noteId: string): PinnedNoteRecord | null {
     const removed = this.store.removeNote(noteId);
     if (removed) {
-      this.store.toast(copy.ask.toasts.noteDeleted, 'info', 5000, { label: copy.ask.toasts.undo, onClick: () => this.store.upsertNote(removed) });
+      const document = this.store.documentSerial;
+      const undo = () => {
+        // The toast may outlive the document the note was on.
+        if (document === this.store.documentSerial) this.store.upsertNote(removed);
+      };
+      this.store.toast(copy.ask.toasts.noteDeleted, 'info', 5000, { label: copy.ask.toasts.undo, onClick: undo });
     }
     return removed;
   }
@@ -867,7 +880,7 @@ export class AiController {
 
   /** The new document's references (missing files get a gentle toast, nothing blocks opening). */
   private async loadReferences(): Promise<void> {
-    const epoch = this.store.documentEpoch;
+    const document = this.store.documentSerial;
     this.loadingContext += 1;
     try {
       await this.referenceStore.loadContext(this.store.context, this.store.filePath);
@@ -876,15 +889,22 @@ export class AiController {
     } finally {
       this.loadingContext -= 1;
     }
-    if (epoch !== this.store.documentEpoch) return;
+    if (document !== this.store.documentSerial) return;
     const missing = this.referenceStore.snapshot().items.filter((i) => i.missing);
     if (missing.length > 0) this.store.toast(copy.reference.toasts.missing(missing.map((i) => i.name).join('、')), 'info', 5200);
     this.changed();
   }
 
+  /** The file just written still holds paths relative to its old location: `referencesChanged` marks it. */
+  private async boardPathChanged(): Promise<void> {
+    const document = this.store.documentSerial;
+    await this.contextLoad;
+    if (document === this.store.documentSerial) await this.referenceStore.setBoardPath(this.store.filePath);
+  }
+
   private referencesChanged(): void {
-    if (this.loadingContext > 0) return;
-    this.syncContext(false);
+    if (this.loadingContext > 0 || this.referenceDocument !== this.store.documentSerial) return;
+    this.syncContext();
     this.changed();
   }
 
@@ -892,12 +912,12 @@ export class AiController {
    * `referenceStore` → `store.context` (saved in `.sumink`). Reader position / panel changes are
    * saved without flagging the file as edited; attaching or removing references does flag it.
    */
-  private syncContext(quiet: boolean): void {
+  private syncContext(): void {
     const next = this.referenceStore.toContextRecord() ?? null;
     const previous = this.store.context;
     const materialChange = JSON.stringify([previous?.roots ?? [], previous?.items ?? []]) !== JSON.stringify([next?.roots ?? [], next?.items ?? []]);
     if (materialChange) this.checker.referencesDidChange();
-    this.store.setContext(next, { markDirty: materialChange && !quiet });
+    this.store.setContext(next, { markDirty: materialChange });
   }
 
   private referenceFailed(error: unknown): void {
@@ -938,13 +958,30 @@ export class AiController {
     }
   }
 
+  /** Native drop (desktop): dropped files and folders. */
+  async attachReferencePaths(paths: readonly string[]): Promise<ReferenceRuntimeItem[]> {
+    try {
+      // A board dropped together with its material is still restoring its own references.
+      await this.contextLoad;
+      const added = await this.referenceStore.attachPaths(paths);
+      this.reportAttached(added);
+      return added;
+    } catch (error) {
+      this.referenceFailed(error);
+      return [];
+    }
+  }
+
   /** 刷新文件夹: a new atomic snapshot of every attached folder. */
   async refreshReferenceFolders(): Promise<boolean> {
     try {
       await this.contextLoad;
+      const document = this.store.documentSerial;
       const result = await this.referenceStore.refreshFolders();
-      if (result.supported) this.store.toast(copy.reference.toasts.refreshed, 'success');
-      return result.supported;
+      if (!result.supported || document !== this.store.documentSerial) return false;
+      if (result.unavailable.length > 0) this.store.toast(copy.reference.toasts.folderUnavailable(result.unavailable.join('、')), 'error', 5200);
+      else this.store.toast(copy.reference.toasts.refreshed, 'success');
+      return true;
     } catch (error) {
       this.referenceFailed(error);
       return false;

@@ -86,6 +86,18 @@ export class CancelledError extends Error {
   }
 }
 
+/** Resolves `promise`, or rejects with `CancelledError` as soon as `signal` aborts. */
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new CancelledError());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    // Attached in every case, so a late failure of `promise` is never an unhandled rejection.
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 export function isCancelled(error: unknown): boolean {
   return (
     error instanceof CancelledError ||

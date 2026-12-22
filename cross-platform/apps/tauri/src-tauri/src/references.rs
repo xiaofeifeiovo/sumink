@@ -545,9 +545,20 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
+/// Whether `dir` already holds exactly this copy (same `manifest.json`, every file in place).
+fn holds_same_copy(dir: &Path, manifest: &[u8], files: &[SandboxFileDto]) -> bool {
+    fs::read(dir.join("manifest.json")).is_ok_and(|old| old == manifest)
+        && files.iter().all(|f| {
+            fs::symlink_metadata(dir.join(&f.relative_path))
+                .is_ok_and(|m| m.is_file() && m.len() == f.size)
+        })
+}
+
 /// Atomically (re)builds `<root>/<doc-hash>/ref/`: files are copied into a fresh staging folder
-/// together with `manifest.json`, then swapped in with a rename. Bad entries are skipped (listed
-/// in `skipped`), as are entries that would push the copy over [`MAX_SANDBOX_BYTES`].
+/// together with `manifest.json`, then swapped in with a rename. A folder that already holds the
+/// same copy stays untouched: an agent answering an earlier question may be reading it. Bad entries
+/// are skipped (listed in `skipped`), as are entries that would push the copy over
+/// [`MAX_SANDBOX_BYTES`].
 pub fn prepare_acp_sandbox_in(
     root: &Path,
     doc_hash: &str,
@@ -619,15 +630,19 @@ pub fn prepare_acp_sandbox_in(
             files: &files,
         };
         let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-        fs::write(staging.join("manifest.json"), json)
-            .map_err(|e| format!("无法写入参考资料沙箱：{e}"))?;
         let target = doc_dir.join("ref");
-        if fs::symlink_metadata(&target).is_ok() {
-            let old = doc_dir.join(format!(".ref-old-{}", unique_suffix()));
-            fs::rename(&target, &old).map_err(|e| format!("无法替换参考资料沙箱：{e}"))?;
-            remove_tree(&old);
+        if holds_same_copy(&target, &json, &files) {
+            remove_tree(&staging);
+        } else {
+            fs::write(staging.join("manifest.json"), json)
+                .map_err(|e| format!("无法写入参考资料沙箱：{e}"))?;
+            if fs::symlink_metadata(&target).is_ok() {
+                let old = doc_dir.join(format!(".ref-old-{}", unique_suffix()));
+                fs::rename(&target, &old).map_err(|e| format!("无法替换参考资料沙箱：{e}"))?;
+                remove_tree(&old);
+            }
+            fs::rename(&staging, &target).map_err(|e| format!("无法替换参考资料沙箱：{e}"))?;
         }
-        fs::rename(&staging, &target).map_err(|e| format!("无法替换参考资料沙箱：{e}"))?;
         let sandbox_dir = fs::canonicalize(&target).unwrap_or(target);
         Ok(SandboxDto {
             sandbox_dir: sandbox_dir.to_string_lossy().into_owned(),

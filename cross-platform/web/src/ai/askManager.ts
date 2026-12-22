@@ -19,7 +19,7 @@ import { NOTE_DEFAULT_WIDTH, type AppStore } from '../model/store';
 import { copy } from '../ui/copy';
 import type { FrozenReferenceSnapshot } from './referenceStore';
 import type { AskAnswer, AskSelectionParams } from './transcriber';
-import { errorMessage, isCancelled } from './types';
+import { errorMessage, isCancelled, raceAbort } from './types';
 
 /** What the manager needs from the transcriber (tests pass a scripted fake). */
 export interface AskService {
@@ -540,7 +540,8 @@ export class AskManager {
     const selectionIds = [...record.strokeIds, ...record.imageIds].filter((id) => present.has(id));
     try {
       if (selectionIds.length === 0) throw new Error(copy.ask.toasts.noSelectionAsk);
-      const answer = await this.service.askSelection({
+      // 取消 frees the slot at once, whatever step the request is in (rendering, reading references).
+      const request = this.service.askSelection({
         board,
         layout: this.layout(),
         selectionIds,
@@ -552,6 +553,7 @@ export class AskManager {
         docHash: this.docHash(),
         signal: controller.signal,
       });
+      const answer = await raceAbort(request, controller.signal);
       if (entry.cancelledByUser || controller.signal.aborted || !this.isCurrent(task)) return;
       const current = this.store.ask(task.askId)!;
       const at = this.now();

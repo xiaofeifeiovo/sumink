@@ -84,6 +84,10 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     #[cfg(desktop)]
     pub acp_pool: Arc<sumink_acp::AcpPool>,
+    /// Held while a document's ACP sandbox is built or removed: requests started together share one
+    /// folder, and a removal waits for agents to exit before it deletes anything.
+    #[cfg(desktop)]
+    pub sandbox_lock: tokio::sync::Mutex<()>,
     /// The in-process Companion Bridge, when started from Settings.
     #[cfg(desktop)]
     pub bridge: tokio::sync::Mutex<Option<sumink_bridge::BridgeHandle>>,
@@ -106,6 +110,8 @@ impl AppState {
                 .expect("TLS backend initializes"),
             #[cfg(desktop)]
             acp_pool: Arc::new(sumink_acp::AcpPool::new()),
+            #[cfg(desktop)]
+            sandbox_lock: tokio::sync::Mutex::new(()),
             #[cfg(desktop)]
             bridge: tokio::sync::Mutex::new(None),
             keychain,

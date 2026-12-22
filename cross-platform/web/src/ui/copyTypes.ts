@@ -500,6 +500,7 @@ export interface AppCopy {
       createdFromRef: (name: string) => string;
       folderTruncated: (limit: number) => string;
       refreshed: string;
+      folderUnavailable: (names: string) => string;
       readFailed: (name: string, msg: string) => string;
     };
     autoCheckBanner: (names: string) => string;

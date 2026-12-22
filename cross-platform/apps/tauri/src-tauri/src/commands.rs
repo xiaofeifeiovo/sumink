@@ -403,21 +403,34 @@ pub async fn suggest_board_name(
 /// Atomically (re)builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` (≤ 150 MB, `manifest.json`).
 #[tauri::command]
 pub async fn prepare_acp_sandbox(
+    state: State<'_, AppState>,
     doc_hash: String,
     entries: Vec<SandboxEntry>,
 ) -> CmdResult<SandboxDto> {
     #[cfg(desktop)]
-    return blocking(move || references::prepare_acp_sandbox(&doc_hash, &entries)).await;
+    {
+        let _guard = state.sandbox_lock.lock().await;
+        blocking(move || references::prepare_acp_sandbox(&doc_hash, &entries)).await
+    }
     #[cfg(mobile)]
     {
-        let _ = (doc_hash, entries);
+        let _ = (state, doc_hash, entries);
         Err(crate::ACP_UNSUPPORTED.into())
     }
 }
 
-/// Deletes the document's sandbox folder; idempotent.
+/// Stops the agents working in the document's sandbox and deletes its folder; idempotent.
 #[tauri::command]
-pub async fn cleanup_acp_sandbox(doc_hash: String) -> CmdResult<()> {
+pub async fn cleanup_acp_sandbox(state: State<'_, AppState>, doc_hash: String) -> CmdResult<()> {
+    #[cfg(desktop)]
+    let _guard = state.sandbox_lock.lock().await;
+    #[cfg(desktop)]
+    if let Some(hash) = references::sanitize_doc_hash(&doc_hash) {
+        let dir = references::sandbox_root().join(hash);
+        state.acp_pool.release_sandboxes(&dir).await;
+    }
+    #[cfg(mobile)]
+    let _ = state;
     blocking(move || references::cleanup_acp_sandbox(&doc_hash)).await
 }
 

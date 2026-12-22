@@ -720,15 +720,10 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
       }
       const rest = paths.filter((p) => p !== board && !images.includes(p));
       if (rest.length === 0) return;
-      try {
-        const added = await ai.referenceStore.attachPaths(rest);
-        if (added.length > 0) {
-          store.toast(copy.reference.toasts.attached(added.length === 1 ? added[0].name : `${added[0].name} · ${copy.reference.chip.countBadge(added.length)}`), 'success');
-          ai.setReferenceActiveView(added[0].id, added[0].kind === 'pdf' ? 1 : undefined);
-          togglePanel(true);
-        }
-      } catch (error) {
-        store.toast(copy.reference.toasts.readFailed(fileNameOfPath(rest[0]), errorText(error).split('\n')[0]), 'error');
+      const added = await ai.attachReferencePaths(rest);
+      if (added.length > 0) {
+        ai.setReferenceActiveView(added[0].id, added[0].kind === 'pdf' ? 1 : undefined);
+        togglePanel(true);
       }
     })();
   };

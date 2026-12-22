@@ -412,3 +412,50 @@ async fn process_pool_reuses_only_matching_sandboxes() {
     assert_eq!(pids[0], pids[3]);
     pool.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn releasing_a_sandbox_stops_only_its_agents() {
+    let fixture = TestSandboxes::new();
+    let pool = AcpPool::new();
+    let t = target(&[]);
+    let pid = |scope: Option<&str>| {
+        let mut req = request(&t, "PID");
+        req.sandbox_dir = scope.map(|child| fixture.0.join(child).to_string_lossy().into_owned());
+        let pool = &pool;
+        async move { pool.send(req).await.unwrap().parse::<u32>().unwrap() }
+    };
+    let (a, b, plain) = (pid(Some("a")).await, pid(Some("b")).await, pid(None).await);
+    let mut conversation = open(&t);
+    conversation.sandbox_dir = Some(fixture.0.join("a").to_string_lossy().into_owned());
+    let id = pool.open_conversation(conversation).await.unwrap();
+
+    // A request still running in it ends as cancelled, not as a crashed agent.
+    let mut slow = request(&t, "SLOW");
+    slow.sandbox_dir = Some(fixture.0.join("a").to_string_lossy().into_owned());
+    let (_, stopped) = tokio::join!(
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pool.release_sandboxes(&fixture.0.join("a")).await;
+        },
+        pool.send(slow)
+    );
+    assert!(matches!(stopped, Err(AcpError::Cancelled)), "{stopped:?}");
+    assert!(matches!(
+        pool.send_conversation(&id, parts("PID")).await,
+        Err(AcpError::UnknownConversation)
+    ));
+    assert_eq!(pid(Some("b")).await, b);
+    assert_eq!(pid(None).await, plain);
+    let again = pid(Some("a")).await;
+    assert_ne!(again, a);
+
+    // The folder of a whole document (`docs/<hash>`), even when it was deleted first.
+    let moved = fixture.0.with_extension("gone");
+    std::fs::rename(&fixture.0, &moved).unwrap();
+    pool.release_sandboxes(&fixture.0).await;
+    std::fs::rename(&moved, &fixture.0).unwrap();
+    assert_ne!(pid(Some("a")).await, again);
+    assert_ne!(pid(Some("b")).await, b);
+    assert_eq!(pid(None).await, plain);
+    pool.shutdown_all().await;
+}

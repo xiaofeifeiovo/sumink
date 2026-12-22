@@ -17,7 +17,7 @@
  */
 import { OpenAIError, type ChatContentPart, type ChatStepMessage, type ChatStepOptions, type ChatStepResult, type ChatToolDefinition, type ToolCall } from './openai';
 import type { ReferenceQuerySource } from './referenceStore';
-import { CancelledError } from './types';
+import { CancelledError, raceAbort } from './types';
 
 export interface ToolLoopClient {
   sendChatStep(messages: readonly ChatStepMessage[], options: ChatStepOptions): Promise<ChatStepResult>;
@@ -133,26 +133,6 @@ const BUDGET_EXHAUSTED_NOTE = '（参考资料查阅次数已达上限。请不�
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new CancelledError();
-}
-
-/** Resolves `promise`, or rejects with `CancelledError` as soon as `signal` aborts. */
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  throwIfAborted(signal);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new CancelledError());
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 /** The first request failed because the service does not take `tools`. */

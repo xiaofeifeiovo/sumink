@@ -1,5 +1,6 @@
 import { useLayoutEffect, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { isImeKeyEvent } from './keyboard';
 
 interface PopoverProps {
   anchor: RefObject<HTMLElement | null>;
@@ -122,7 +123,7 @@ export function Popover({
       onCloseRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && dismissOnEscape) {
+      if (e.key === 'Escape' && dismissOnEscape && !isImeKeyEvent(e)) {
         // Another popover opened later (e.g. a menu over the answer) closes first.
         const panels = document.querySelectorAll('.popover');
         if (panels.length > 1 && panels[panels.length - 1] !== panelRef.current) return;

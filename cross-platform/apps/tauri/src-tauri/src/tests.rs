@@ -848,6 +848,21 @@ mod reference_tests {
         // Copies are read-only.
         assert!(fs::metadata(sandbox.join("a.pdf")).unwrap().permissions().readonly());
 
+        // The same material again: the folder an agent may be reading is left alone …
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = || fs::metadata(&sandbox).unwrap().ino();
+            let before = inode();
+            let same = references::prepare_acp_sandbox_in(&base, "dochash", &entries).unwrap();
+            assert_eq!((inode(), same.files.len(), same.skipped.len()), (before, 2, 4));
+            // … but an edited file replaces it.
+            write(&src.join("b.md"), b"# c");
+            references::prepare_acp_sandbox_in(&base, "dochash", &entries).unwrap();
+            assert_ne!(inode(), before);
+            assert_eq!(fs::read(sandbox.join("notes/b.md")).unwrap(), b"# c");
+        }
+
         // Rebuilding swaps the whole folder atomically (old files gone, no staging left).
         let dto2 = references::prepare_acp_sandbox_in(&base, "dochash", &entries[1..2]).unwrap();
         assert_eq!(dto2.files.len(), 1);
@@ -1035,6 +1050,35 @@ mod reference_tests {
             json!({ "action": "formula", "enabled": false }),
         )
         .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleaning_a_sandbox_stops_the_agent_working_in_it() {
+        let Some(target) = python_target() else { return };
+        let dir = scratch("sandbox-agent");
+        write(&dir.join("a.md"), b"# a");
+        let (_app, window) = mock_app();
+        let doc = format!("agent-{}", std::process::id());
+        let ask = || {
+            let sandbox = invoke(
+                &window,
+                "prepare_acp_sandbox",
+                json!({ "docHash": doc, "entries": [{ "refId": "ref_1", "sourcePath": dir.join("a.md"), "relativePath": "a.md" }] }),
+            )
+            .unwrap();
+            let mut request = target.clone();
+            request["model"] = json!("");
+            request["thoughtLevel"] = json!("");
+            request["sandboxDir"] = sandbox["sandboxDir"].clone();
+            request["parts"] = json!([{ "type": "text", "text": "PID" }]);
+            invoke(&window, "acp_send", json!({ "request": request })).unwrap()
+        };
+        let first = ask();
+        assert_eq!(ask(), first);
+        invoke(&window, "cleanup_acp_sandbox", json!({ "docHash": doc })).unwrap();
+        assert_ne!(ask(), first);
+        invoke(&window, "cleanup_acp_sandbox", json!({ "docHash": doc })).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

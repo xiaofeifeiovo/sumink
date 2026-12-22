@@ -12,6 +12,7 @@ import { Change, type AppStore } from '../model/store';
 import { CanvasAnchor, revisionOf } from './CanvasAnchor';
 import { copy } from './copy';
 import { CloseIcon, SendIcon, SparkIcon } from './icons';
+import { isImeKeyEvent } from './keyboard';
 import { Popover } from './Popover';
 import { useStoreChanges } from './useAi';
 
@@ -111,7 +112,7 @@ export function AskComposer({
               spellCheck={false}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !e.shiftKey && !isImeKeyEvent(e.nativeEvent)) {
                   e.preventDefault();
                   send(text);
                 }

@@ -10,6 +10,7 @@ import { deriveAskGeometry } from '../model/board';
 import { Change, type AppStore } from '../model/store';
 import { copy } from './copy';
 import { CloseIcon, EyeIcon, HistoryIcon, LocateIcon, TrashIcon } from './icons';
+import { isImeKeyEvent } from './keyboard';
 import { useAskManager, useStoreChanges } from './useAi';
 
 const H = copy.ask.history;
@@ -64,7 +65,7 @@ export function AskHistoryPanel({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || document.querySelector('.popover')) return;
+      if (e.key !== 'Escape' || isImeKeyEvent(e) || document.querySelector('.popover')) return;
       e.stopPropagation();
       onClose();
     };

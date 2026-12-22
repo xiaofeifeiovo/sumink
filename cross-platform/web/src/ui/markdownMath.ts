@@ -217,7 +217,7 @@ function mathBlock(state: BlockState, startLine: number, endLine: number, silent
 
 const LINE_TAGGED = new Set(['heading_open', 'paragraph_open', 'list_item_open', 'blockquote_open', 'table_open', 'fence', 'code_block']);
 const SAFE_LINK_RE = /^(https?:|mailto:|#)/i;
-const SAFE_IMAGE_RE = /^(https?:|data:image\/(png|jpe?g|gif|webp);)/i;
+const INLINE_IMAGE_RE = /^data:image\/(png|jpe?g|gif|webp);/i;
 
 function createMarkdown(latexToMathMl: LatexToMathMl): MarkdownItInstance {
   const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
@@ -233,11 +233,11 @@ function createMarkdown(latexToMathMl: LatexToMathMl): MarkdownItInstance {
   anyMd.inline.ruler.before('escape', 'math_inline_bracket', mathInlineBracket);
   anyMd.block.ruler.after('fence', 'math_block', mathBlock, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
-  // Links: http(s) / mailto / anchors only; images: http(s) and inline raster data URLs.
+  // Links: http(s) / mailto / anchors only; images: also inline raster data URLs (see `image` below).
   anyMd.validateLink = (url: string) => {
     const u = url.trim();
     if (!u) return false;
-    if (/^data:/i.test(u)) return SAFE_IMAGE_RE.test(u);
+    if (/^data:/i.test(u)) return INLINE_IMAGE_RE.test(u);
     if (/^[a-z][a-z0-9+.-]*:/i.test(u)) return SAFE_LINK_RE.test(u);
     // Relative paths would navigate the app's own webview: allow only in-page anchors.
     return u.startsWith('#');
@@ -266,6 +266,19 @@ function createMarkdown(latexToMathMl: LatexToMathMl): MarkdownItInstance {
     const t = tokens[idx];
     const line = t.map ? ` data-line="${t.map[0] + 1}"` : '';
     return `<div class="md-math-block"${line}>${render(t.content, true)}</div>\n`;
+  };
+  // Only inline images are shown. A remote one is a plain link: loading it by itself would tell its
+  // server that (and, through the URL, what) the user is reading — the text comes from an AI answer
+  // or a document, either of which may be steered by someone else.
+  const inlineImage = rules.image as (tokens: MdToken[], idx: number, options: unknown, env: unknown, self: unknown) => string;
+  rules.image = (tokens: MdToken[], idx: number, options: unknown, env: unknown, self: unknown) => {
+    const token = tokens[idx];
+    const src = token.attrGet('src') ?? '';
+    if (INLINE_IMAGE_RE.test(src.trim())) return inlineImage(tokens, idx, options, env, self);
+    const label = escapeHtml(`🖼 ${token.content.trim() || src}`);
+    // Inside `[![…](…)](…)` the surrounding link stays the only one.
+    const linked = tokens.slice(0, idx).reduce((depth, t) => depth + (t.type === 'link_open' ? 1 : t.type === 'link_close' ? -1 : 0), 0) > 0;
+    return linked ? label : `<a href="${escapeHtml(src)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   };
   rules.link_open = (tokens: MdToken[], idx: number, options: unknown) => {
     const token = tokens[idx];

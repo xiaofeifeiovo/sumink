@@ -109,6 +109,22 @@ describe('AskManager: lifecycle', () => {
     expect(t.service.calls[3].params.question).toBe('q120');
   });
 
+  it('取消 frees the slot even when the request is stuck and ignores its abort signal', async () => {
+    const t = setup(1);
+    t.service.askSelection = (params) => {
+      t.service.calls.push({ params, aborted: false, resolve: () => undefined, reject: () => undefined });
+      return new Promise(() => undefined);
+    };
+    const stuck = t.manager.startAsk({ strokeIds: [t.ink(0).id], imageIds: [], question: 'stuck' })!;
+    const next = t.manager.startAsk({ strokeIds: [t.ink(40).id], imageIds: [], question: 'next' })!;
+    await flush();
+    expect(t.manager.snapshot().runningAskIds).toEqual([stuck]);
+    t.manager.cancelAsk(stuck);
+    await flush();
+    expect(t.manager.snapshot().runningAskIds).toEqual([next]);
+    expect(t.service.calls.map((c) => c.params.question)).toEqual(['stuck', 'next']);
+  });
+
   it('follow-ups of one ask run strictly one after another, with the earlier turns as history', async () => {
     const t = setup();
     const id = t.manager.startAsk({ strokeIds: [t.ink(0).id], imageIds: [], question: '第一问' })!;

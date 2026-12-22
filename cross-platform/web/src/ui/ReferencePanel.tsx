@@ -8,9 +8,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { AiController } from '../ai/controller';
-import type { ReferenceOutlineEntry, ReferenceRuntimeItem, ReferenceSearchHit, ReferenceSnapshot } from '../ai/referenceStore';
+import type { ReferenceBytes, ReferenceOutlineEntry, ReferenceRuntimeItem, ReferenceSearchHit, ReferenceSnapshot } from '../ai/referenceStore';
 import type { AppStore } from '../model/store';
-import { loadPdfDocument, renderPdfPagePng, renderPdfPageToCanvas } from '../ai/pdfLoader';
+import { acquirePdfDocument, renderPdfPagePng, renderPdfPageToCanvas, type PdfLease } from '../ai/pdfLoader';
 import { copy } from './copy';
 import {
   ChevronLeftIcon,
@@ -28,6 +28,7 @@ import {
   SwapIcon,
   WarningIcon,
 } from './icons';
+import { isImeKeyEvent } from './keyboard';
 import { renderMarkdownMath, renderPlainTextWithMath } from './markdownMath';
 import { Popover } from './Popover';
 import { ALLOW_ACCESS_LABEL, referenceIcon } from './ReferenceCapsule';
@@ -54,8 +55,6 @@ export const anchorLine = (anchor: string | undefined): number | null => {
   const m = anchor ? /^L(\d+)$/.exec(anchor) : null;
   return m ? Number(m[1]) : null;
 };
-
-const pdfKey = (item: ReferenceRuntimeItem, bytes: Uint8Array) => item.sha256 ?? `${item.id}:${bytes.byteLength}`;
 
 export function ReferencePanel({ ai, store, refs, side, narrow, width, onClose, onSwapSide, onDropFiles }: ReferencePanelProps) {
   const items = refs.items;
@@ -360,7 +359,7 @@ function PageInput({ page, total, onPage }: { page: number; total: number | null
         onChange={(e) => setDraft(e.target.value.replace(/[^\d]/g, ''))}
         onBlur={() => setDraft(String(page))}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !isImeKeyEvent(e.nativeEvent)) {
             const n = Number(draft);
             if (n > 0) onPage(n);
             (e.target as HTMLInputElement).blur();
@@ -459,7 +458,7 @@ function PdfView({
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const bytesRef = useRef<Uint8Array | null>(null);
+  const sourceRef = useRef<ReferenceBytes | null>(null);
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
@@ -467,20 +466,24 @@ function PdfView({
   const [clip, setClip] = useState<ClipDrag | null>(null);
   const [clipping, setClipping] = useState(false);
 
-  // Load the document once per file (bytes from the desktop path or the browser's copy).
+  // Load the document once per file version (bytes from the desktop path or the browser's copy);
+  // the lease keeps it open while it is shown.
   useEffect(() => {
     let alive = true;
+    let lease: PdfLease | null = null;
+    sourceRef.current = null;
     setDoc(null);
     setError(null);
     (async () => {
       try {
-        const bytes = await ai.referenceStore.loadBytes(item.id);
+        const source = await ai.referenceStore.loadBytes(item.id);
         if (!alive) return;
-        bytesRef.current = bytes;
-        const pdf = await loadPdfDocument(bytes, pdfKey(item, bytes));
-        if (!alive) return;
-        setDoc(pdf);
-        onPageCount(pdf.numPages);
+        const opened = await acquirePdfDocument(source.bytes, source.key);
+        if (!alive) return opened.release();
+        lease = opened;
+        sourceRef.current = source;
+        setDoc(opened.doc);
+        onPageCount(opened.doc.numPages);
         // Outline / page texts for search and L0 (background).
         void ai.referenceStore.ensureLoaded(item.id).catch(() => undefined);
       } catch (e) {
@@ -489,8 +492,9 @@ function PdfView({
     })();
     return () => {
       alive = false;
+      lease?.release();
     };
-  }, [ai, item.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ai, item.id, item.sha256]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -535,8 +539,8 @@ function PdfView({
     : null;
 
   const finishClip = async (drag: ClipDrag) => {
-    const bytes = bytesRef.current;
-    if (!size || !bytes) return;
+    const source = sourceRef.current;
+    if (!size || !source) return;
     const r = {
       x: Math.min(drag.x0, drag.x1) / size.width,
       y: Math.min(drag.y0, drag.y1) / size.height,
@@ -546,7 +550,7 @@ function PdfView({
     if (r.width * size.width < 8 || r.height * size.height < 8) return;
     setClipping(true);
     try {
-      const png = await renderPdfPagePng(bytes, pdfKey(item, bytes), page, { cropNormalized: r, maxLongSide: 2000 });
+      const png = await renderPdfPagePng(source.bytes, source.key, page, { cropNormalized: r, maxLongSide: 2000 });
       // Inserted at the size it had on screen (canvas units), in the middle of the view.
       const width = r.width * size.width;
       const height = r.height * size.height;
@@ -634,7 +638,7 @@ function TextView({ ai, item, anchor, highlightLine }: { ai: AiController; item:
     return () => {
       alive = false;
     };
-  }, [ai, item.id, item.name]);
+  }, [ai, item.id, item.name, item.sha256]);
 
   const html = useMemo(() => {
     if (text === null) return '';

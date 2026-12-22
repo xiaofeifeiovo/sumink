@@ -13,7 +13,7 @@ import type {
   PlatformAdapter,
   PromptPart as WirePromptPart,
 } from '../platform/types';
-import { CancelledError, type ModelBackend, type ModelCatalog, type ModelConversation, type ModelRequestOptions, type PromptPart } from './types';
+import { CancelledError, raceAbort, type ModelBackend, type ModelCatalog, type ModelConversation, type ModelRequestOptions, type PromptPart } from './types';
 
 /** `npx`-launched agents may download a package on start: never start them implicitly. */
 export function isNpx(command: string): boolean {
@@ -77,29 +77,10 @@ export interface AcpTransport {
   close(conversationId: string): Promise<void>;
 }
 
-/** IPC calls can't be aborted: the caller stops waiting (the conversation is closed afterwards). */
-export function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(new CancelledError());
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new CancelledError());
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 /** Tauri desktop: the Rust ACP client behind `acp_*` commands. */
 export function nativeAcpTransport(adapter: PlatformAdapter): AcpTransport {
-  const wrap = <T>(promise: Promise<T>, signal?: AbortSignal) => raceSignal(promise, signal).catch((e) => Promise.reject(AcpError.from(e)));
+  // IPC calls can't be aborted: the caller stops waiting (the conversation is closed afterwards).
+  const wrap = <T>(promise: Promise<T>, signal?: AbortSignal) => raceAbort(promise, signal).catch((e) => Promise.reject(AcpError.from(e)));
   return {
     via: 'native',
     catalog: (target, signal) => wrap(adapter.acpCatalog(target), signal),

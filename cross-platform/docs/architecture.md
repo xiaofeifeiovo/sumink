@@ -250,7 +250,7 @@ flowchart LR
 
 - **协议与生命周期**：基于 `stdin`/`stdout` 逐行 JSON-RPC 2.0，完整实现 `initialize`、`authenticate`（遇到 `-32000` 自动尝试首个认证方式并重试）、`session/new`、`session/set_config_option`（兼容 `model` 与多厂商思考档位字段 `thought_level` / `reasoning_effort` / `effort` / `thinking_level`）、`session/prompt` 与多轮会话管理。
 - **内置预设与 PATH 补全**：提供 `acp.antigravity`（`agy acp`）、`acp.claude-code`（优先 `claude-agent-acp`/`claude-code-acp`，回退 `npx -y @agentclientprotocol/claude-agent-acp`）、`acp.codex`（优先 `codex-acp`，回退 `npx -y @agentclientprotocol/codex-acp`），并标记 `isNpx` 供前端避免静默拉起下载；自动补齐桌面 GUI 启动时缺失的 `~/.local/bin`、`/opt/homebrew/bin` 等搜索路径。
-- **进程池与每会话只读沙箱白名单**：按 `(Target, Option<PathBuf>)` 池化复用子进程（支持 `acp_prune` 与 `acp_shutdown`）；`initialize` 始终声明无文件读写/终端能力。默认无 `sandboxDir` 时会话 `cwd` 位于 `$TMPDIR/Sumink-ACP` 且 `session/request_permission` 一律拒绝；桌面端显式传入经规范化校验位于 `$TMPDIR/Sumink-ACP/docs/` 下的只读副本目录时，仅对 `read`/`search`/`glob`/`grep` 且目标路径严格位于该沙箱内的权限请求返回 `allow_once`；`promptCapabilities.image == false` 时显式拒绝图片请求。
+- **进程池与每会话只读沙箱白名单**：按 `(Target, Option<PathBuf>)` 池化复用子进程（支持 `acp_prune` 与 `acp_shutdown`；清理某文稿的沙箱时一并停掉绑定它的子进程）；`initialize` 始终声明无文件读写/终端能力。默认无 `sandboxDir` 时会话 `cwd` 位于 `$TMPDIR/Sumink-ACP` 且 `session/request_permission` 一律拒绝；桌面端显式传入经规范化校验位于 `$TMPDIR/Sumink-ACP/docs/` 下的只读副本目录时，仅对 `read`/`search`/`glob`/`grep` 且目标路径严格位于该沙箱内的权限请求返回 `allow_once`；`promptCapabilities.image == false` 时显式拒绝图片请求。
 
 ### 5.2 Local Companion Bridge（`cross-platform/crates/sumink-bridge`）
 

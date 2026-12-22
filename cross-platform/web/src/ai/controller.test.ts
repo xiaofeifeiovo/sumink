@@ -7,7 +7,8 @@ import { CONFIG_KEY } from './settings';
 import { fakeRenderer, testEngine } from './testHarness';
 import type { FetchFn } from './openai';
 import { createWebAdapter } from '../platform/webAdapter';
-import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo, ReferenceFileDto } from '../platform/types';
+import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo, ReferenceFileDto, ReferenceScanResult } from '../platform/types';
+import type { BoardContextRecord } from '../wasm/contract';
 import { MemoryAuthorizationRegistry, ReferenceStore, type ReferencePlatform } from './referenceStore';
 import { copy } from '../ui/copy';
 
@@ -417,6 +418,127 @@ describe('AiController: 参考资料', () => {
     expect(prepared).toHaveLength(2);
     t.store.newBoard();
     expect(cleaned).toEqual(prepared);
+  });
+});
+
+describe('AiController: 切换文稿与参考资料', () => {
+  const dirOf = (p: string) => p.slice(0, p.lastIndexOf('/'));
+  const none: ReferenceScanResult = { files: [], truncated: false, skippedCount: 0, skipped: [] };
+
+  /** A desktop with board files, reference files and the bound-file autosave. */
+  function desktop(paths: string[]) {
+    const written: Array<{ path: string; json: { context?: BoardContextRecord } }> = [];
+    let scan = async (_roots: string[]): Promise<ReferenceScanResult> => none;
+    const platform: ReferencePlatform = {
+      ...referencePlatform(Object.fromEntries(paths.map((p) => [p, `# ${p}`]))),
+      scanReferenceSources: (roots) => scan(roots),
+      computeRelativePath: async (board, target) => (target.startsWith(dirOf(board) + '/') ? target.slice(dirOf(board).length + 1) : `../${target.split('/').slice(-2).join('/')}`),
+      resolveReferencePath: async (board, rel, abs) => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const beside = board && rel ? `${dirOf(board)}/${rel}` : null;
+        return [beside, abs].find((p) => p && paths.includes(p)) ?? null;
+      },
+    };
+    const engine = testEngine();
+    const store = new AppStore({
+      engine,
+      initialPreferences: defaultPreferences(false),
+      autosaveDelay: 0,
+      autoSaveFile: async (file) => void written.push({ path: store.filePath!, json: JSON.parse(file.content) }),
+    });
+    const registry = new MemoryAuthorizationRegistry();
+    registry.add(['/']);
+    const referenceStore = new ReferenceStore({ platform, supportsPaths: true, registry });
+    const ai = new AiController({ store, images: new ImageCache(), storage: new MemoryKV(), renderer: fakeRenderer(), platform: createWebAdapter({ storage: null }), referenceStore });
+    const boardJson = (name: string) => {
+      const source = new AppStore({ engine, initialPreferences: defaultPreferences(false) });
+      source.setContext({
+        roots: [{ id: 'root_1', kind: 'file', name, path: `/w/${name}` }],
+        items: [{ id: 'ref_1', name, kind: 'markdown', sourceKind: 'file', path: name, sha256: 'x' }],
+      });
+      return source.serialize();
+    };
+    const names = () => referenceStore.snapshot().items.map((i) => i.name);
+    return { store, ai, referenceStore, written, boardJson, names, setScan: (fn: typeof scan) => (scan = fn) };
+  }
+  const dto = (path: string): ReferenceScanResult => ({ ...none, files: [fileDto(path, 'x')] });
+
+  it('opening another saved board keeps its references, in the panel and in the file', async () => {
+    const t = desktop(['/w/A.md', '/w/B.md']);
+    for (const name of ['A', 'B', 'A']) {
+      t.store.loadJson(t.boardJson(`${name}.md`), name, null, false, `/w/${name}.sumink`);
+      await settle(12);
+      expect(t.names()).toEqual([`${name}.md`]);
+      expect(t.store.context?.items.map((i) => i.name)).toEqual([`${name}.md`]);
+      expect(t.store.fileDirty).toBe(false);
+    }
+    expect(t.written).toEqual([]);
+    // Opened in one go (a double-click while the last board is still being restored).
+    t.store.loadJson(t.boardJson('A.md'), 'A', null, false, '/w/A.sumink');
+    t.store.loadJson(t.boardJson('B.md'), 'B', null, false, '/w/B.sumink');
+    await settle(12);
+    expect(t.names()).toEqual(['B.md']);
+    expect(t.store.context?.items.map((i) => i.name)).toEqual(['B.md']);
+  });
+
+  it('a new board starts without the references of the previous one', async () => {
+    const t = desktop(['/w/A.md', '/w/N.md']);
+    t.store.loadJson(t.boardJson('A.md'), 'A', null, false, '/w/A.sumink');
+    await settle(12);
+    t.store.newBoard();
+    // 新建到文件夹 / 基于参考资料新建: bound to its file at once, then the material is attached.
+    t.store.markFileSaved('N', null, '/w/N.sumink');
+    await t.ai.attachReferenceFiles(dto('/w/N.md'));
+    await settle(12);
+    expect(t.names()).toEqual(['N.md']);
+    expect(t.written.at(-1)).toMatchObject({ path: '/w/N.sumink', json: { context: { items: [{ id: 'ref_1', name: 'N.md', path: 'N.md' }] } } });
+    expect(t.written.every((w) => w.path === '/w/N.sumink')).toBe(true);
+  });
+
+  it('另存为 into another folder rewrites the new file with paths relative to it', async () => {
+    const t = desktop(['/w/A.md']);
+    t.store.loadJson(t.boardJson('A.md'), 'A', null, false, '/w/A.sumink');
+    await settle(12);
+    t.store.addStroke([{ x: 0, y: 0, pressure: 0.5 }, { x: 40, y: 20, pressure: 0.5 }], 2.6, BLACK);
+    t.store.clearBoard(); // still the same document
+    t.ai.setReferencePanelState({ open: true });
+    await settle(12);
+    expect(t.written.at(-1)).toMatchObject({ path: '/w/A.sumink', json: { context: { items: [{ path: 'A.md' }] } } });
+    t.store.markFileSaved('A', null, '/elsewhere/A.sumink');
+    await settle(12);
+    expect(t.names()).toEqual(['A.md']);
+    expect(t.written.at(-1)).toMatchObject({ path: '/elsewhere/A.sumink', json: { context: { items: [{ path: '../w/A.md' }] } } });
+    expect(t.store.fileDirty).toBe(false);
+  });
+
+  it('files dropped together with a board join its own references', async () => {
+    const t = desktop(['/w/A.md', '/w/N.md']);
+    t.setScan(async () => dto('/w/N.md'));
+    t.store.loadJson(t.boardJson('A.md'), 'A', null, false, '/w/A.sumink');
+    await t.ai.attachReferencePaths(['/w/N.md']);
+    expect(t.names()).toEqual(['A.md', 'N.md']);
+  });
+
+  it('刷新文件夹 says when a folder cannot be read', async () => {
+    const t = desktop([]);
+    t.setScan(async () => ({ ...none, files: [{ ...fileDto('/ext/a.md', 'a'), rootPath: '/ext', relativePath: 'a.md' }] }));
+    await t.ai.attachReferenceFolder({ path: '/ext', name: 'ext' });
+    expect(await t.ai.refreshReferenceFolders()).toBe(true);
+    expect(t.store.toasts.at(-1)?.message).toBe(copy.reference.toasts.refreshed);
+    t.setScan(async (roots) => ({ ...none, skippedCount: 1, skipped: roots }));
+    await t.ai.refreshReferenceFolders();
+    expect(t.store.toasts.at(-1)?.message).toBe(copy.reference.toasts.folderUnavailable('ext'));
+    expect(t.store.context?.items).toHaveLength(1);
+  });
+
+  it('撤销 of a deleted note does nothing once another document is open', () => {
+    const t = desktop([]);
+    t.store.upsertNote({ id: 'C0000000-0000-4000-8000-000000000005', x: 0, y: 0, width: 300, title: '便签', markdown: 'x', collapsed: false, createdAt: 1, updatedAt: 1 });
+    t.ai.removeNote('C0000000-0000-4000-8000-000000000005');
+    const undo = t.store.toasts.at(-1)!.action!.onClick;
+    t.store.newBoard();
+    undo();
+    expect(t.store.notes).toEqual([]);
   });
 });
 
