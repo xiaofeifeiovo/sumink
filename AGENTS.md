@@ -24,7 +24,7 @@ cargo check -p sumink-wasm --target wasm32-unknown-unknown
 cd cross-platform/web
 npm run build:wasm           # 编译 crates/sumink-wasm -> web/src/wasm/pkg（全新检出或改 Rust core/wasm 后必跑）
 npm run typecheck            # TypeScript 类型检查
-npm test                     # Vitest 全量测试（26 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
+npm test                     # Vitest 全量测试（27 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
 npm run build                # tsc + vite build -> web/dist
 npm run dev                  # 本地 Web / PWA 开发服务器
 ```
@@ -136,7 +136,7 @@ gh run watch "$run_id" --exit-status &&
 - 自动保存（`model/store.ts` + `App.tsx`），改动文档读写时须保持：
   - `hasBoundFile` 为真（桌面端有 `filePath`，或浏览器持有带 `createWritable` 的文件句柄）时，编辑经约 600 ms 防抖写回原文件，同时更新 IndexedDB 副本；否则只写 IndexedDB，`fileDirty` 保持为真。文件写入函数由 `App.tsx` 通过 `setAutoSaveFile` 注入，不得弹出对话框或触发下载，写入失败必须抛错。
   - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。判断「是不是另一份文稿」用 `documentSerial`（只在新建 / 打开时递增；清空画板只递增 `documentEpoch`）。
-  - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入）前先 `await confirmDiscard()`。
+  - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入，以及 PWA 经 `launchQueue` 从系统打开）前先 `await confirmDiscard()`。
   - 状态栏文案由 `ui/StatusBar.tsx` 的 `saveIndicator` 决定：「已自动保存」只用于内容已写入文件或没有待保存内容，仅存于缓存的未绑定画板显示「草稿已暂存」。浏览器文件句柄不持久化，刷新页面后画板恢复为未绑定状态。
 - 参考资料（`ai/referenceStore.ts` + `ai/controller.ts`），改动时须保持：
   - `refId` 在每份文稿里都从 `ref_1` 开始。`await` 之后写状态或缓存前，先确认列表没有被替换（`generation` / `contentGuard`）；控制器只在 `referenceDocument === store.documentSerial` 时把列表写回 `store.context`，否则会覆盖新文稿的参考资料并自动保存。

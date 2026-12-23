@@ -7,6 +7,7 @@ import { emptyBoard } from './model/board';
 import { browserStorage } from './model/preferences';
 import { createDocumentStorage } from './model/storage';
 import { baseName, isBoardFileName, pickFilesWithInput, writeBoardToHandle, type FileHandleLike } from './model/fileIO';
+import { openLaunchedFile, type LaunchQueue } from './model/launchQueue';
 import {
   WEB_PLATFORM_INFO,
   fileNameOfPath,
@@ -50,13 +51,6 @@ import { Toolbar } from './ui/Toolbar';
 import { copy } from './ui/copy';
 import { useAskManager, useReferences } from './ui/useAi';
 import { useStore } from './ui/useStore';
-
-interface LaunchParams {
-  files: FileHandleLike[];
-}
-interface LaunchQueue {
-  setConsumer(consumer: (params: LaunchParams) => void): void;
-}
 
 export function createAppStore(engine: InkEngineApi, kind: EngineKind): AppStore {
   return new AppStore({ engine, engineKind: kind, storage: createDocumentStorage(), prefsStorage: browserStorage() });
@@ -215,7 +209,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   const discarding = useRef(false);
 
   /**
-   * Replacing the document (新建 / 打开 / 拖入画板): a bound file first gets its pending edits
+   * Replacing the document (新建 / 打开 / 拖入画板 / 从系统打开): a bound file first gets its pending edits
    * written; whatever is still not in a file (unbound draft, failed write) asks before it is
    * dropped — that cannot be undone, unlike 清空画布. Resolves false when the user declines or
    * another replacement is already deciding (rapid ⌘N ⌘N).
@@ -608,13 +602,18 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   // Installed PWA: files opened from the OS (manifest `file_handlers`).
   useEffect(() => {
     const queue = (window as unknown as { launchQueue?: LaunchQueue }).launchQueue;
-    queue?.setConsumer(async ({ files }) => {
-      const handle = files[0];
-      if (!handle) return;
-      const file = await handle.getFile();
-      loadText(await file.text(), file.name, handle);
-    });
-  }, [loadText]);
+    queue?.setConsumer(
+      (params) =>
+        void openLaunchedFile(params, {
+          confirmDiscard,
+          load: loadText,
+          onError: (error) => {
+            console.error('[sumink] open launched file failed', error);
+            store.toast(copy.toasts.invalidFile, 'error');
+          },
+        }),
+    );
+  }, [store, confirmDiscard, loadText]);
 
   // Desktop: native menu commands and files opened from the OS (while running, or at launch).
   const menuRef = useRef<(action: MenuAction) => void>(() => undefined);
