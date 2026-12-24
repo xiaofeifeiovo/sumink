@@ -244,6 +244,44 @@ describe('AutoChecker: failures and conversation rebuild', () => {
     expect(checkOf(t.checker, 'B2')?.strokes).toEqual(['b1']);
   });
 
+  /** B1 checked; writing then moves on so that B2 is sent in the same conversation. */
+  async function withRunningConversation() {
+    const t = setup();
+    t.checker.setEnabled(true);
+    await t.checker.waitUntilIdle();
+    t.write(stroke('a1', 0, 0));
+    t.write(stroke('b1', 0, 200));
+    await t.checker.waitUntilIdle();
+    expect(t.service.opened).toBe(1);
+    return t;
+  }
+
+  it('an expired agent session is replaced silently: the block is checked in a new conversation', async () => {
+    const t = await withRunningConversation();
+    t.service.failNext = ['找不到会话：c1'];
+    t.write(stroke('c1', 0, 400));
+    await t.checker.waitUntilIdle();
+    expect(t.checker.activity.kind).toBe('idle');
+    expect(t.checker.isPaused).toBe(false);
+    expect(t.service.opened).toBe(2);
+    const retried = t.service.turns.at(-1)!;
+    expect(retried.conversation).toBe(2);
+    expect(retried.texts).toContain(prompts.checkedBlocksHeading); // with the earlier context
+    expect(retried.images).toEqual(['BLOCK:a1', 'BLOCK:b1']);
+    expect(checkOf(t.checker, 'B2')?.strokes).toEqual(['b1']);
+  });
+
+  it('is retried once only: a second loss is an ordinary failure', async () => {
+    const t = await withRunningConversation();
+    t.service.failNext = ['找不到会话：c1', '找不到会话：c2'];
+    const before = t.service.requests.length;
+    t.write(stroke('c1', 0, 400));
+    await t.checker.waitUntilIdle();
+    expect(t.service.requests.length - before).toBe(2);
+    expect(t.checker.isPaused).toBe(true);
+    expect(t.checker.failureMessage).toContain('找不到会话');
+  });
+
   it('switching off cancels the running request and keeps results', async () => {
     const t = setup();
     t.checker.setEnabled(true);

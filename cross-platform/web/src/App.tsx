@@ -3,9 +3,9 @@ import type { InkEngineApi, Point, Rect } from './wasm/contract';
 import type { EngineKind } from './wasm/engine';
 import { StrokePathCache } from './wasm/path2d';
 import { AppStore } from './model/store';
-import { emptyBoard } from './model/board';
 import { browserStorage } from './model/preferences';
 import { createDocumentStorage } from './model/storage';
+import { createBoundBoard, createQuitHandler, dropPaths, saveDocument } from './model/documentActions';
 import { baseName, isBoardFileName, pickFilesWithInput, writeBoardToHandle, type FileHandleLike } from './model/fileIO';
 import { openLaunchedFile, type LaunchQueue } from './model/launchQueue';
 import {
@@ -246,16 +246,20 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     [store],
   );
 
-  /** Desktop: a `.sumink` (or legacy `.inkboard`) opened from Finder / Explorer (double-click, 打开方式, drag onto the icon). */
+  /**
+   * Desktop: a `.sumink` (or legacy `.inkboard`) opened from Finder / Explorer (double-click,
+   * 打开方式, drag onto the icon). True only when it is on the canvas now.
+   */
   const openPath = useCallback(
-    async (path: string) => {
-      if (!(await confirmDiscard())) return;
+    async (path: string): Promise<boolean> => {
+      if (!(await confirmDiscard())) return false;
       try {
         const file = await adapter.readBoardPath(path);
-        loadText(file.content, file.name, null, file.path || path);
+        return loadText(file.content, file.name, null, file.path || path);
       } catch (error) {
         console.error('[sumink] open path failed', error);
         store.toast(copy.toasts.invalidFile, 'error');
+        return false;
       }
     },
     [adapter, store, confirmDiscard, loadText],
@@ -318,16 +322,12 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   const newInFolder = useCallback(async () => {
     if (!(await confirmDiscard())) return;
     try {
-      const content = store.engine.encodeSuminkJson(emptyBoard(), undefined, {});
-      const saved = await adapter.createBoardFile({
+      const created = await createBoundBoard(store, adapter, {
         suggestedDir: store.filePath ? dirOf(store.filePath) : null,
         suggestedName: `${copy.app.untitledBoard}.sumink`,
-        content,
+        confirmDiscard,
       });
-      if (!saved) return;
-      store.newBoard();
-      store.markFileSaved(baseName(saved.name), (saved.handle as FileHandleLike | undefined) ?? null, saved.path || null);
-      store.toast(copy.toasts.savedFile(saved.name), 'success');
+      if (created) store.toast(copy.toasts.savedFile(created.file.name), 'success');
     } catch (error) {
       console.error('[sumink] new in folder failed', error);
       store.toast(errorText(error), 'error');
@@ -363,24 +363,25 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         if (!(await confirmDiscard())) return;
         const name = suggestBoardNameFromRef(refName);
         if (platformInfo.supportsNativeFiles) {
-          const saved = await adapter.createBoardFile({
-            suggestedDir: refDir,
-            suggestedName: name,
-            content: store.engine.encodeSuminkJson(emptyBoard(), undefined, {}),
-          });
-          if (!saved) return;
-          store.newBoard();
-          store.markFileSaved(baseName(saved.name), null, saved.path || null);
+          const created = await createBoundBoard(store, adapter, { suggestedDir: refDir, suggestedName: name, confirmDiscard });
+          if (!created) return;
+          if (!created.opened) {
+            store.toast(copy.toasts.savedFile(created.file.name), 'success');
+            return;
+          }
+          const serial = store.documentSerial;
           await attach();
+          if (store.documentSerial !== serial) return; // another board was opened meanwhile
           // Write the attached context into the new file at once (after any autosave in flight).
-          await store.waitForAutosave();
-          const again = await adapter.saveBoardFile({ path: store.filePath, handle: null, suggestedName: saved.name, content: store.serialize(), saveAs: false });
-          if (again) store.markFileSaved(baseName(again.name), null, again.path || null);
-          store.toast(copy.reference.toasts.createdFromRef(saved.name), 'success');
+          await saveDocument(store, adapter, false);
+          if (store.documentSerial !== serial) return;
+          store.toast(copy.reference.toasts.createdFromRef(created.file.name), 'success');
         } else {
           store.newBoard();
           store.markFileSaved(baseName(name), null, null);
+          const serial = store.documentSerial;
           await attach();
+          if (store.documentSerial !== serial) return;
           store.toast(copy.reference.toasts.createdFromRef(name), 'success');
         }
         const first = ai.references.items[0];
@@ -413,25 +414,11 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         }
       },
       saveFile: async (saveAs: boolean) => {
-        // Never race an autosave writing the same file: drop the debounced pass, finish the running one.
-        await store.waitForAutosave();
         try {
-          const result = await adapter.saveBoardFile({
-            path: store.filePath,
-            handle: store.fileHandle,
-            suggestedName: store.docName ?? copy.app.untitledBoard,
-            content: store.serialize(),
-            saveAs,
-          });
-          if (!result) {
-            if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();
-            return;
-          }
-          store.markFileSaved(baseName(result.name), (result.handle as FileHandleLike | undefined) ?? null, result.path || null);
-          store.toast(copy.toasts.savedFile(result.name), 'success');
+          const saved = await saveDocument(store, adapter, saveAs);
+          if (saved) store.toast(copy.toasts.savedFile(saved.name), 'success');
         } catch (error) {
           console.error('[sumink] save failed', error);
-          if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();
           store.toast(errorText(error), 'error');
         }
       },
@@ -663,9 +650,11 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   openPathRef.current = openPath;
   useEffect(() => {
     if (platformInfo.runtime !== 'tauri') return;
+    const quit = createQuitHandler([() => store.flushAutosave(), () => ai.settings.flushSecrets()], () => adapter.confirmQuitReady());
     const off = adapter.subscribeEvents({
       openFile: (path) => void openPathRef.current(path),
       menuAction: (action) => menuRef.current(action),
+      beforeQuit: () => void quit(),
     });
     let alive = true;
     adapter.takePendingOpenFiles().then(
@@ -678,7 +667,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
       alive = false;
       off();
     };
-  }, [adapter, platformInfo.runtime]);
+  }, [adapter, ai, store, platformInfo.runtime]);
 
   // Desktop: native drag-and-drop (real paths). The drop point decides: the capsule / reader panel
   // attach references; the canvas opens boards and attaches PDF / MD / TXT / folders too.
@@ -699,12 +688,10 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     }
     setNativeDrop(false);
     if (event.type !== 'drop' || event.paths.length === 0) return;
-    void (async () => {
-      const paths = event.paths;
-      const board = paths.find((p) => isBoardFileName(fileNameOfPath(p)));
-      if (board) await openPathRef.current(board);
-      const images = paths.filter((p) => p !== board && imageMimeOfPath(p));
-      if (images.length) {
+    void dropPaths(event.paths, {
+      isImage: (path) => imageMimeOfPath(path) !== null,
+      openBoard: (path) => openPathRef.current(path),
+      insertImages: async (images) => {
         const files: File[] = [];
         for (const path of images) {
           try {
@@ -716,15 +703,15 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         }
         if (files.length) await insertImageFiles(files, nativeDropCenter(event.position));
         else store.toast(copy.toasts.invalidImage, 'error');
-      }
-      const rest = paths.filter((p) => p !== board && !images.includes(p));
-      if (rest.length === 0) return;
-      const added = await ai.attachReferencePaths(rest);
-      if (added.length > 0) {
-        ai.setReferenceActiveView(added[0].id, added[0].kind === 'pdf' ? 1 : undefined);
-        togglePanel(true);
-      }
-    })();
+      },
+      attachReferences: async (rest) => {
+        const added = await ai.attachReferencePaths(rest);
+        if (added.length > 0) {
+          ai.setReferenceActiveView(added[0].id, added[0].kind === 'pdf' ? 1 : undefined);
+          togglePanel(true);
+        }
+      },
+    });
   };
   useEffect(() => {
     if (platformInfo.runtime !== 'tauri') return;

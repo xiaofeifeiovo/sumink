@@ -4,7 +4,7 @@ import { App, createAppStore } from './App';
 import type { AppStore } from './model/store';
 import type { InkEngineApi } from './wasm/contract';
 import { loadInkEngineWithInfo } from './wasm/engine';
-import { resolvePlatformInfo, type PlatformInfo } from './platform';
+import { platform, resolvePlatformInfo, type PlatformInfo } from './platform';
 import { AppMark } from './ui/icons';
 import { copy } from './ui/copy';
 import './styles/app.css';
@@ -24,7 +24,15 @@ function boot() {
       document.documentElement.dataset.runtime = platformInfo.runtime;
       document.documentElement.dataset.os = platformInfo.os;
       const store = createAppStore(engine, kind);
-      await store.restoreAutosave();
+      // Desktop: the bound file may have changed since the cached copy was written.
+      await store.restoreAutosave(
+        platformInfo.supportsNativeFiles
+          ? {
+              readDiskFile: (path) => platform().readBoardPath(path),
+              confirmOverwriteDraft: (name) => window.confirm(copy.actions.confirmDiskConflict(name)),
+            }
+          : {},
+      );
       return { store, engine, platformInfo };
     })();
   }

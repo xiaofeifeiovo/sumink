@@ -30,6 +30,7 @@ import type {
 } from '../wasm/contract';
 import { geometryView, type Board } from '../model/board';
 import { integralRect, insetRect, rectsIntersect, unionRect } from '../model/rect';
+import { isConversationGone } from './acp';
 import * as P from './prompts';
 import type { AiImageRenderer, TaggedBox } from './render';
 import { splitL0, type FrozenReferenceSnapshot, type L0Context } from './referenceStore';
@@ -711,6 +712,20 @@ export class AutoChecker {
 
   private async perform(current: Job, run: number): Promise<void> {
     this.ensureCurrent(run);
+    try {
+      await this.performOnce(current, run);
+    } catch (error) {
+      // An agent session expires after a while without use (writing paused, the desktop restarted).
+      // That is no failure to stop at: the job picks up in a new conversation, once.
+      if (!isConversationGone(error)) throw error;
+      this.ensureCurrent(run);
+      this.closeConversation();
+      this.toolsInFlight = false;
+      await this.performOnce(current, run);
+    }
+  }
+
+  private async performOnce(current: Job, run: number): Promise<void> {
     if (current.kind.type === 'fullCheck') await this.runFullCheck(run);
     else await this.checkUnit(current.kind.ids, current, run);
   }

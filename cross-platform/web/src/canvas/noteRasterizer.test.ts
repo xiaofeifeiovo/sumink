@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PinnedNoteRecord } from '../wasm/contract';
 import { notesForExport } from './exportPng';
+import { createFallbackEngine } from '../wasm/fallbackEngine';
 import {
   NOTE_STYLE,
+  cardHtml,
+  cardSvg,
   charCells,
   markdownToFallbackLines,
   measureFallbackNoteLayout,
@@ -155,6 +158,90 @@ describe('noteRasterizer: rasterizePinnedNotes', () => {
     expect(await rasterizePinnedNotes([note({ width: 0 }), note({ x: Number.NaN })], engine, { forceFallback: true, createCanvas: ok.createCanvas, onFallback })).toEqual([]);
     expect(onFallback).not.toHaveBeenCalled();
     expect(await rasterizePinnedNotes([], engine)).toEqual([]);
+  });
+});
+
+/**
+ * A strict check that `xml` is one well-formed element (there is no XML parser in Node): balanced
+ * tags, quoted and unique attributes, no bare `&` or `<`, no characters XML forbids. Throws with
+ * the place of the first problem; returns every attribute found.
+ */
+function parseXml(xml: string): Array<{ tag: string; name: string; value: string }> {
+  const attributes: Array<{ tag: string; name: string; value: string }> = [];
+  const open: string[] = [];
+  const fail = (at: number, what: string): never => {
+    throw new Error(`${what} at ${at}: …${xml.slice(Math.max(0, at - 40), at + 40)}…`);
+  };
+  const text = (from: number, to: number, value: string) => {
+    if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-f]+);)/i.test(value)) fail(from, 'bare &');
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]/.test(value)) fail(to, 'forbidden character');
+  };
+  let i = 0;
+  let roots = 0;
+  while (i < xml.length) {
+    const lt = xml.indexOf('<', i);
+    const until = lt < 0 ? xml.length : lt;
+    text(i, until, xml.slice(i, until));
+    if (open.length === 0 && xml.slice(i, until).trim()) fail(i, 'text outside the root');
+    if (lt < 0) break;
+    const closing = /^<\/([A-Za-z][\w:-]*)\s*>/.exec(xml.slice(lt));
+    if (closing) {
+      if (open.pop() !== closing[1]) fail(lt, `unexpected </${closing[1]}>`);
+      i = lt + closing[0].length;
+      continue;
+    }
+    const start = /^<([A-Za-z][\w:-]*)((?:\s+[A-Za-z_][\w:.-]*="[^"<]*")*)\s*(\/?)>/.exec(xml.slice(lt)) ?? fail(lt, 'malformed tag');
+    const names = new Set<string>();
+    for (const [, name, value] of start[2].matchAll(/([\w:.-]+)="([^"]*)"/g)) {
+      if (names.has(name)) fail(lt, `duplicate attribute ${name}`);
+      names.add(name);
+      text(lt, lt, value);
+      attributes.push({ tag: start[1], name, value });
+    }
+    if (open.length === 0 && (roots += 1) > 1) fail(lt, 'second root');
+    if (!start[3]) open.push(start[1]);
+    i = lt + start[0].length;
+  }
+  if (open.length) fail(xml.length, `unclosed <${open.join('><')}>`);
+  return attributes;
+}
+
+/** What `XMLSerializer` does to HTML's void elements after the browser parsed the card. */
+const closeVoidTags = (html: string) => html.replace(/<(br|hr|img|input|col)\b([^>]*?)\s*\/?>/g, '<$1$2/>');
+
+describe('noteRasterizer: the SVG card is well-formed', () => {
+  const engine = createFallbackEngine();
+  const cards: Array<[string, PinnedNoteRecord]> = [
+    ['math, rule, heading, list', note()],
+    ['collapsed', note({ collapsed: true })],
+    ['title and text with markup', note({ title: '<b>"A" & \'B\'</b>', markdown: '1 < 2 & "x" > \'y\' <script>alert(1)</script>\n第二行  \n第三行' })],
+    ['code, table, link', note({ markdown: '`a<b & "c"`\n\n```js\nif (a && b < c) {}\n```\n\n| a | b |\n|:--|--:|\n| 1 | "2" |\n\n[链接](https://a.test/?x=1&y="2" "t")' })],
+    ['control characters from an answer', note({ title: 'a\u0000b\u001f', markdown: 'x\u0008y\u000bz￿' })],
+  ];
+
+  it('the font lists contain no double quote: they are used inside style="…"', () => {
+    expect(NOTE_STYLE.fontFamily).not.toContain('"');
+    expect(NOTE_STYLE.monoFamily).not.toContain('"');
+    expect(NOTE_STYLE.fontFamily).toContain("'PingFang SC'");
+  });
+
+  it.each(cards)('%s', (_what, record) => {
+    const html = cardHtml(record, engine);
+    const svg = cardSvg(closeVoidTags(html), 320, 200);
+    const attributes = parseXml(svg);
+    expect(svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"')).toBe(true);
+    // The whole font list is one attribute value, with the declarations after it.
+    const root = attributes.find((a) => a.tag === 'div' && a.name === 'style')!;
+    expect(root.value).toContain(`font-family:${NOTE_STYLE.fontFamily};color:${NOTE_STYLE.text};`);
+    expect(attributes.filter((a) => a.name === 'style').every((a) => !a.value.includes('"'))).toBe(true);
+  });
+
+  it('the check itself notices what used to break the picture', () => {
+    expect(() => parseXml('<div style="font-family:"Segoe UI";">x</div>')).toThrow('malformed tag');
+    expect(() => parseXml('<div>a & b</div>')).toThrow('bare &');
+    expect(() => parseXml('<div><br></div>')).toThrow('unexpected </div>');
+    expect(() => parseXml('<div>\u0000</div>')).toThrow('forbidden character');
   });
 });
 

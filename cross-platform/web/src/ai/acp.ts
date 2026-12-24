@@ -4,7 +4,8 @@
  * `sumink-acp` client spawns the agent) or through the Local Companion Bridge from Web / PWA /
  * iPadOS / Android. The agent only returns text; nothing here touches files.
  */
-import type { BridgeClient } from './bridgeClient';
+import { BridgeError, type BridgeClient } from './bridgeClient';
+import { runCancellable } from './cancellable';
 import type {
   AcpConversationOpenRequest,
   AcpModelCatalog,
@@ -13,7 +14,7 @@ import type {
   PlatformAdapter,
   PromptPart as WirePromptPart,
 } from '../platform/types';
-import { CancelledError, raceAbort, type ModelBackend, type ModelCatalog, type ModelConversation, type ModelRequestOptions, type PromptPart } from './types';
+import { CancelledError, errorMessage, raceAbort, type ModelBackend, type ModelCatalog, type ModelConversation, type ModelRequestOptions, type PromptPart } from './types';
 
 /** `npx`-launched agents may download a package on start: never start them implicitly. */
 export function isNpx(command: string): boolean {
@@ -65,6 +66,18 @@ export class AcpError extends Error {
   }
 }
 
+/** The desktop's words for a conversation that ended or expired (`sumink-acp`). */
+const CONVERSATION_GONE = '找不到会话';
+
+/**
+ * The agent session no longer exists (idle for 30 minutes, the desktop or its Bridge restarted):
+ * the same turn works in a new conversation, unlike after any other failure.
+ */
+export function isConversationGone(error: unknown): boolean {
+  if (error instanceof BridgeError && (error.kind === 'notFound' || error.status === 404)) return true;
+  return errorMessage(error).includes(CONVERSATION_GONE);
+}
+
 // MARK: - Transports
 
 /** Where ACP calls execute. Implementations must reject with `CancelledError` once `signal` aborts. */
@@ -77,29 +90,49 @@ export interface AcpTransport {
   close(conversationId: string): Promise<void>;
 }
 
+/** A session that opens after its caller gave up has no owner: it is closed at once. */
+function closeWhenLate(opening: Promise<string>, close: (conversationId: string) => Promise<void>, signal?: AbortSignal): Promise<string> {
+  if (signal) {
+    void opening.then(
+      (conversationId) => {
+        if (signal.aborted) void close(conversationId);
+      },
+      () => undefined,
+    );
+  }
+  return opening;
+}
+
 /** Tauri desktop: the Rust ACP client behind `acp_*` commands. */
 export function nativeAcpTransport(adapter: PlatformAdapter): AcpTransport {
-  // IPC calls can't be aborted: the caller stops waiting (the conversation is closed afterwards).
-  const wrap = <T>(promise: Promise<T>, signal?: AbortSignal) => raceAbort(promise, signal).catch((e) => Promise.reject(AcpError.from(e)));
+  const call = <T>(start: (requestId: string) => Promise<T>, signal?: AbortSignal): Promise<T> =>
+    runCancellable(start, (requestId) => adapter.acpCancel(requestId), signal).catch((e) => Promise.reject(AcpError.from(e)));
+  const close = (conversationId: string) => adapter.acpConversationClose(conversationId).catch(() => undefined);
   return {
     via: 'native',
-    catalog: (target, signal) => wrap(adapter.acpCatalog(target), signal),
-    send: (request, signal) => wrap(adapter.acpSend(request), signal),
-    open: (request, signal) => wrap(adapter.acpConversationOpen(request), signal),
-    converse: (conversationId, parts, signal) => wrap(adapter.acpConversationSend({ conversationId, parts }), signal),
-    close: (conversationId) => adapter.acpConversationClose(conversationId).catch(() => undefined),
+    catalog: (target, signal) => call((id) => adapter.acpCatalog(target, id), signal),
+    send: (request, signal) => call((id) => adapter.acpSend(request, id), signal),
+    open: (request, signal) => call((id) => closeWhenLate(adapter.acpConversationOpen(request, id), close, signal), signal),
+    converse: (conversationId, parts, signal) => call((id) => adapter.acpConversationSend({ conversationId, parts }, id), signal),
+    close,
   };
 }
 
 /** Web / PWA / mobile: the desktop's agents through the Companion Bridge. */
 export function bridgeAcpTransport(client: BridgeClient): AcpTransport {
+  const close = (conversationId: string) => client.acpConversationClose(conversationId).catch(() => undefined);
   return {
     via: 'bridge',
     catalog: (target, signal) => client.acpCatalog(target, signal),
     send: (request, signal) => client.acpSend(request, signal),
-    open: (request, signal) => client.acpConversationOpen(request, signal),
+    // The caller stops waiting, but the HTTP request itself is not aborted: the reply names the
+    // session, and without it one the desktop already opened could not be closed.
+    open: async (request, signal) => {
+      if (signal?.aborted) throw new CancelledError();
+      return raceAbort(closeWhenLate(client.acpConversationOpen(request), close, signal), signal);
+    },
     converse: (conversationId, parts, signal) => client.acpConversationSend(conversationId, parts, signal),
-    close: (conversationId) => client.acpConversationClose(conversationId).catch(() => undefined),
+    close,
   };
 }
 
@@ -146,6 +179,10 @@ export class AcpBackend implements ModelBackend {
       ...this.sandbox(options.sandboxDir),
     };
     const id = await this.transport.open(request, options.signal);
+    if (options.signal?.aborted) {
+      void this.transport.close(id);
+      throw new CancelledError();
+    }
     return new AcpConversation(this.transport, id, request.sandboxDir ?? null);
   }
 

@@ -909,6 +909,27 @@ function BridgeServer({ ai, settings }: { ai: AiController; settings: AISettings
           <small>{B.lanToggleHint}</small>
         </span>
       </label>
+      {(settings.bridge.lan || status?.lanEnabled) && (
+        <>
+          <span aria-hidden="true" />
+          <p className="notice notice--warn" role="note">
+            <WarningIcon size={15} />
+            {B.lanSecurityWarning}
+          </p>
+          <span aria-hidden="true" />
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={settings.bridge.allowPrivateOpenai}
+              onChange={(e) => ai.settings.updateBridge({ allowPrivateOpenai: e.target.checked })}
+            />
+            <span>
+              {B.allowPrivateOpenaiLabel}
+              <small>{B.allowPrivateOpenaiHint}</small>
+            </span>
+          </label>
+        </>
+      )}
 
       {running && status?.localUrl && (
         <>

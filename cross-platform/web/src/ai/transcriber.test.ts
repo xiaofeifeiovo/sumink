@@ -5,7 +5,7 @@ import { defaultSettings, DEFAULT_PROVIDER_ID, type AISettings } from './setting
 import { AINotConfiguredError, AITranscriber, AcpUnavailableError, AskEmptySelectionError } from './transcriber';
 import type { AiImageRenderer } from './render';
 import type { FrozenReferenceSnapshot } from './referenceStore';
-import { pngPart, textPart, type AIModule } from './types';
+import { CancelledError, pngPart, textPart, type AIModule } from './types';
 import { createWebAdapter } from '../platform/webAdapter';
 import type { PlatformAdapter, PlatformInfo } from '../platform/types';
 import { board, fakeRenderer, stroke, testEngine } from './testHarness';
@@ -265,6 +265,25 @@ describe('AITranscriber: mixed ACP + OpenAI routing (Stage 3)', () => {
     ]);
     const catalog = await transcriber.fetchModels(settings.providers[1]);
     expect(catalog).toMatchObject({ models: ['gemini'], defaultModel: 'gemini', modelNames: { gemini: 'Gemini' } });
+  });
+
+  it('desktop: cancelling a conversion cancels its OpenAI IPC request', async () => {
+    const { adapter } = desktop();
+    const started: Array<string | undefined> = [];
+    const cancelled: string[] = [];
+    adapter.openAiRequest = (_request, _fetchFn, requestId) => (started.push(requestId), new Promise(() => undefined));
+    adapter.openAiCancel = async (requestId) => void cancelled.push(requestId);
+    const { settings } = setup([]);
+    const transcriber = new AITranscriber({ engine, settings: () => settings, renderer: fakeRenderer(), platform: adapter, platformInfo: desktopInfo, apiKey: async () => 'k' });
+    const controller = new AbortController();
+    const pending = transcriber.transcribeFormula(board([stroke('s1', 10, 10)]), { x: 0, y: 0, width: 100, height: 100 }, controller.signal);
+    pending.catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).toHaveLength(1);
+    expect(cancelled).toEqual([]);
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(CancelledError);
+    expect(cancelled).toEqual(started);
   });
 
   it('web without a Bridge: ACP routes are not configured and refuse with the web hint; OpenAI still works', async () => {

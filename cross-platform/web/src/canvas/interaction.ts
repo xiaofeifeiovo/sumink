@@ -22,6 +22,8 @@ export interface EraseGesture {
   kind: 'erase';
   pointerId: number;
   before: Board;
+  /** `documentEpoch` of `before`: a document replaced mid-gesture is left alone. */
+  epoch: number;
   last: Point;
   changed: boolean;
 }

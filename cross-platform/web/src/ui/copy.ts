@@ -79,6 +79,8 @@ export const copy: AppCopy = {
     clearBoard: '清空画布',
     confirmClearBoard: '确定清空当前画布上的所有笔迹与图片吗？可通过撤销恢复。',
     confirmDiscardChanges: '当前画板还有未保存到文件的更改。继续操作将丢弃这些更改，且无法通过撤销恢复，确定继续吗？',
+    confirmDiskConflict: (name: string) =>
+      `「${name}」在磁盘上的文件已被修改，而本机还缓存着没有写入该文件的更改。\n\n按「确定」：打开磁盘上的文件，放弃本机缓存的更改。\n按「取消」：保留本机缓存的更改，作为一份尚未保存的画板打开，不会改动磁盘上的文件。`,
     resetZoom: '实际大小',
     zoomIn: '放大',
     zoomOut: '缩小',
@@ -147,6 +149,10 @@ export const copy: AppCopy = {
     bridgeStopped: '桥接服务已停止',
     tokenCopied: '已复制配对 Token',
     copyFailed: '复制失败，请手动选中后复制',
+    boundFileUnavailable: (name: string) => `无法读取「${name}」的原文件，已恢复本机缓存的内容，请另存为新文件`,
+    draftKeptUnbound: (name: string) => `已保留「${name}」的本机更改，请另存为新文件`,
+    secretReadFailed: '无法读取系统钥匙串中的 API Key，请解锁钥匙串后重试',
+    secretWriteFailed: 'API Key 未能写入系统钥匙串，退出后可能丢失，请稍后重试',
     palmRejectionOn: '已开启防误触（仅手写笔可书写，单指触摸可平移）',
     palmRejectionOff: '已关闭防误触（单指触摸可直接书写）',
   },
@@ -366,6 +372,11 @@ export const copy: AppCopy = {
       portLabel: '监听端口',
       lanToggleLabel: '允许局域网设备连接（iPad / Android）',
       lanToggleHint: '关闭时仅监听本机 127.0.0.1；开启后绑定 0.0.0.0，所有接口均强制校验 Bearer Token。',
+      lanSecurityWarning:
+        '局域网连接使用未加密的 HTTP：配对 Token、API Key 和笔记内容都以明文传输，同一网络中的其他人可能截获。请仅在可信网络（如家庭 Wi-Fi）或 VPN 中开启，公共网络请勿使用。',
+      allowPrivateOpenaiLabel: '允许转发到本机或内网的 AI 服务',
+      allowPrivateOpenaiHint:
+        '开启后，已配对的设备可通过桥接访问这台电脑及其内网中的 OpenAI 兼容服务（如 Ollama、LM Studio）；关闭时局域网设备只能转发到公网 API。',
       localUrlLabel: '本机地址',
       lanUrlLabel: '局域网地址',
       tokenLabel: '配对 Token',

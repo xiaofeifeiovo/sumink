@@ -80,6 +80,8 @@ export interface AppCopy {
     clearBoard: string;
     confirmClearBoard: string;
     confirmDiscardChanges: string;
+    /** Relaunch: the bound file changed on disk while the cached draft has unsaved edits. */
+    confirmDiskConflict: (name: string) => string;
     resetZoom: string;
     zoomIn: string;
     zoomOut: string;
@@ -148,6 +150,13 @@ export interface AppCopy {
     bridgeStopped: string;
     tokenCopied: string;
     copyFailed: string;
+    /** Relaunch: the bound file is missing or unreadable; its cached copy was restored unbound. */
+    boundFileUnavailable: (name: string) => string;
+    /** Relaunch: the user kept the local draft of a file that changed on disk. */
+    draftKeptUnbound: (name: string) => string;
+    /** Reading / writing the system keychain failed. */
+    secretReadFailed: string;
+    secretWriteFailed: string;
     palmRejectionOn: string;
     palmRejectionOff: string;
   };
@@ -323,6 +332,10 @@ export interface AppCopy {
       portLabel: string;
       lanToggleLabel: string;
       lanToggleHint: string;
+      /** Shown while LAN access is on: the connection is plain HTTP. */
+      lanSecurityWarning: string;
+      allowPrivateOpenaiLabel: string;
+      allowPrivateOpenaiHint: string;
       localUrlLabel: string;
       lanUrlLabel: string;
       tokenLabel: string;

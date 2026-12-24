@@ -10,7 +10,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { AiController } from '../ai/controller';
 import type { ReferenceBytes, ReferenceOutlineEntry, ReferenceRuntimeItem, ReferenceSearchHit, ReferenceSnapshot } from '../ai/referenceStore';
 import type { AppStore } from '../model/store';
-import { acquirePdfDocument, renderPdfPagePng, renderPdfPageToCanvas, type PdfLease } from '../ai/pdfLoader';
+import { acquirePdfDocument, renderPdfPagePng, type PdfLease } from '../ai/pdfLoader';
 import { copy } from './copy';
 import {
   ChevronLeftIcon,
@@ -30,11 +30,11 @@ import {
 } from './icons';
 import { isImeKeyEvent } from './keyboard';
 import { renderMarkdownMath, renderPlainTextWithMath } from './markdownMath';
+import { insertPdfClip, showPdfPage, ZOOM_MIN } from './pdfView';
 import { Popover } from './Popover';
 import { ALLOW_ACCESS_LABEL, referenceIcon } from './ReferenceCapsule';
 
 const P = copy.reference.panel;
-const ZOOM_MIN = 0.4;
 const ZOOM_MAX = 4;
 
 export interface ReferencePanelProps {
@@ -510,23 +510,17 @@ function PdfView({
     const canvas = canvasRef.current;
     if (!doc || !canvas || containerWidth <= 0) return;
     const controller = new AbortController();
-    (async () => {
-      try {
-        const n = Math.min(Math.max(1, page), doc.numPages);
-        const pdfPage = await doc.getPage(n);
-        const base = pdfPage.getViewport({ scale: 1 }).width;
-        const fit = Math.max(ZOOM_MIN, (containerWidth - 24) / base);
-        const scale = zoom === 'fit' ? fit : zoom;
-        onScale(scale);
-        if (controller.signal.aborted) return;
-        const result = await renderPdfPageToCanvas(doc, n, canvas, scale, controller.signal);
-        if (!controller.signal.aborted) setSize(result);
-      } catch (e) {
-        if (!controller.signal.aborted && !(e instanceof Error && /cancel/i.test(e.name + e.message))) {
-          setError(copy.reference.toasts.readFailed(item.name, String(e instanceof Error ? e.message : e).split('\n')[0]));
-        }
-      }
-    })();
+    void showPdfPage({
+      doc,
+      page,
+      zoom,
+      containerWidth,
+      canvas,
+      signal: controller.signal,
+      setError: (message) => setError(message === null ? null : copy.reference.toasts.readFailed(item.name, message)),
+      onScale,
+      setSize,
+    });
     return () => controller.abort();
   }, [doc, page, zoom, containerWidth]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -550,12 +544,13 @@ function PdfView({
     if (r.width * size.width < 8 || r.height * size.height < 8) return;
     setClipping(true);
     try {
-      const png = await renderPdfPagePng(source.bytes, source.key, page, { cropNormalized: r, maxLongSide: 2000 });
       // Inserted at the size it had on screen (canvas units), in the middle of the view.
-      const width = r.width * size.width;
-      const height = r.height * size.height;
-      const count = store.insertImages([{ dataBase64: png.base64, width, height }]);
-      if (count > 0) {
+      const inserted = await insertPdfClip(
+        store,
+        () => renderPdfPagePng(source.bytes, source.key, page, { cropNormalized: r, maxLongSide: 2000 }),
+        { width: r.width * size.width, height: r.height * size.height },
+      );
+      if (inserted) {
         store.toast(P.insertedClip, 'success');
         onClipDone();
       }

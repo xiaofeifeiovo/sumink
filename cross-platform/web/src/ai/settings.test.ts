@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AISettingsStore,
   CATALOGS_KEY,
@@ -8,6 +8,7 @@ import {
   activeAcpTargets,
   checkSignature,
   clampMaxImagePixels,
+  configuredAcpTargets,
   defaultBridgeConfig,
   defaultSettings,
   isRouteConfigured,
@@ -195,7 +196,7 @@ describe('AI settings: Stage 3 (ACP services, Bridge, migration)', () => {
     expect(thoughtLevelsFor(restored, 'sonnet')).toEqual(['low', 'high']);
     expect(thoughtLevelsFor(restored, 'opus')).toEqual([]);
     expect(thoughtLevelsFor(loaded.providers[0], 'x')).toEqual(['low', 'medium', 'high', 'xhigh']);
-    expect(loaded.bridge).toEqual({ enabled: true, url: 'http://192.168.1.10:18420', token: 'tok', routeOpenAi: true, port: 65535, lan: true });
+    expect(loaded.bridge).toEqual({ enabled: true, url: 'http://192.168.1.10:18420', token: 'tok', routeOpenAi: true, port: 65535, lan: true, allowPrivateOpenai: false });
     expect(isRouteConfigured(loaded, 'check')).toBe(true);
     expect(activeAcpTargets(loaded)).toEqual([{ command: 'claude-agent-acp', arguments: '' }]);
   });
@@ -232,6 +233,124 @@ describe('AI settings: Stage 3 (ACP services, Bridge, migration)', () => {
     const base = checkSignature(routed);
     const moved = { ...routed, providers: routed.providers.map((p) => (p.id === agy.id ? { ...p, arguments: 'acp --beta' } : p)) };
     expect(checkSignature(moved)).not.toBe(base);
+  });
+});
+
+describe('AI settings: what the desktop Bridge may run', () => {
+  it('lists every configured agent once, routed or not, and never an API service or an empty command', () => {
+    const store = new AISettingsStore(new MemoryStorage(), prompts, { acpPresets: true });
+    const twin = store.addProvider('acp');
+    store.updateProvider(twin.id, { command: ' agy ', arguments: ' acp' });
+    store.addProvider('acp'); // not filled in yet
+    expect(configuredAcpTargets(store.settings)).toEqual([
+      { command: 'agy', arguments: 'acp' },
+      { command: 'npx', arguments: '-y @agentclientprotocol/claude-agent-acp' },
+      { command: 'npx', arguments: '-y @agentclientprotocol/codex-acp' },
+    ]);
+    expect(activeAcpTargets(store.settings)).toEqual([]);
+  });
+
+  it('private hosts for paired devices are off by default (also in older configs) and persist', () => {
+    expect(defaultBridgeConfig().allowPrivateOpenai).toBe(false);
+    const storage = new MemoryStorage();
+    storage.setItem(CONFIG_KEY, JSON.stringify({ version: 2, providers: [], routes: {}, bridge: { lan: true, port: 18420 } }));
+    expect(loadSettings(storage, prompts).bridge.allowPrivateOpenai).toBe(false);
+    new AISettingsStore(storage, prompts).updateBridge({ allowPrivateOpenai: true });
+    expect(loadSettings(storage, prompts).bridge.allowPrivateOpenai).toBe(true);
+  });
+});
+
+describe('AI settings: a keychain that does not answer', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A keychain that can be locked; `log` records what reached it. */
+  function setup(options: { stored?: Record<string, string>; config?: unknown } = {}) {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const secrets = new Map(Object.entries(options.stored ?? {}));
+    const state = { locked: false, reads: 0 };
+    const guard = () => {
+      if (state.locked) throw new Error('errSecInteractionNotAllowed');
+    };
+    const keychain = {
+      getSecret: async (account: string) => {
+        state.reads += 1;
+        guard();
+        return secrets.get(account) ?? null;
+      },
+      setSecret: async (account: string, secret: string) => {
+        guard();
+        secrets.set(account, secret);
+      },
+      deleteSecret: async (account: string) => {
+        guard();
+        secrets.delete(account);
+      },
+    };
+    const storage = new MemoryStorage();
+    if (options.config) storage.setItem(CONFIG_KEY, JSON.stringify(options.config));
+    const errors: string[] = [];
+    const open = () => new AISettingsStore(storage, prompts, { keychain, secretWriteDelay: 0, onSecretError: (operation) => errors.push(operation) });
+    return { secrets, state, storage, errors, open };
+  }
+
+  const ACCOUNT = `provider:${DEFAULT_PROVIDER_ID}`;
+
+  it('a failed read is reported and tried again, not remembered as 「没有密钥」', async () => {
+    const t = setup({ stored: { [ACCOUNT]: 'sk-1' } });
+    const store = t.open();
+    t.state.locked = true;
+    expect(await store.apiKey(DEFAULT_PROVIDER_ID)).toBe('');
+    expect(t.errors).toEqual(['read']);
+    t.state.locked = false;
+    expect(await store.apiKey(DEFAULT_PROVIDER_ID)).toBe('sk-1');
+    expect(await store.apiKey(DEFAULT_PROVIDER_ID)).toBe('sk-1');
+    expect(t.state.reads).toBe(2);
+    expect(t.secrets.get(ACCOUNT)).toBe('sk-1'); // and nothing was deleted
+  });
+
+  it('a failed write is reported, still used in memory, and written by the next flush', async () => {
+    const t = setup();
+    const store = t.open();
+    t.state.locked = true;
+    store.updateProvider(DEFAULT_PROVIDER_ID, { apiKey: 'sk-new' });
+    await store.flushSecrets();
+    expect(t.errors).toEqual(['write']);
+    expect(await store.apiKey(DEFAULT_PROVIDER_ID)).toBe('sk-new');
+    expect(t.storage.getItem(CONFIG_KEY)).not.toContain('sk-new'); // never in plaintext
+    t.state.locked = false;
+    await store.flushSecrets();
+    expect(t.secrets.get(ACCOUNT)).toBe('sk-new');
+    expect(t.errors).toEqual(['write']);
+  });
+
+  it('a failed write never comes back over a newer key', async () => {
+    const t = setup();
+    const store = t.open();
+    t.state.locked = true;
+    store.updateProvider(DEFAULT_PROVIDER_ID, { apiKey: 'sk-old' });
+    const flushing = store.flushSecrets();
+    store.updateProvider(DEFAULT_PROVIDER_ID, { apiKey: 'sk-newer' });
+    await flushing;
+    t.state.locked = false;
+    await store.flushSecrets();
+    expect(t.secrets.get(ACCOUNT)).toBe('sk-newer');
+  });
+
+  it('a key of an earlier version stays in localStorage until the keychain has it', async () => {
+    const legacy = { version: 2, providers: [{ id: DEFAULT_PROVIDER_ID, name: 'OpenAI', baseUrl: 'https://api.test/v1', corsProxy: '', apiKey: 'sk-legacy' }], routes: {} };
+    const t = setup({ config: legacy });
+    t.state.locked = true;
+    const store = t.open();
+    await store.flushSecrets();
+    store.updateBridge({ port: 18421 }); // any other change rewrites the config
+    expect(t.storage.getItem(CONFIG_KEY)).toContain('sk-legacy');
+    // The app is closed and opened again with the keychain unlocked.
+    t.state.locked = false;
+    const next = t.open();
+    await next.flushSecrets();
+    expect(t.secrets.get(ACCOUNT)).toBe('sk-legacy');
+    expect(t.storage.getItem(CONFIG_KEY)).not.toContain('sk-legacy');
+    expect(await next.apiKey(DEFAULT_PROVIDER_ID)).toBe('sk-legacy');
   });
 });
 

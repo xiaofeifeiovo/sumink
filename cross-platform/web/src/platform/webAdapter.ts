@@ -220,12 +220,15 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
       return { status: response.status, contentType: response.headers.get('content-type'), body: await response.text() };
     },
 
+    openAiCancel: async () => undefined,
+
     acpPresets: async () => [],
     acpCatalog: () => unsupported('ACP'),
     acpSend: () => unsupported('ACP'),
     acpConversationOpen: () => unsupported('ACP'),
     acpConversationSend: () => unsupported('ACP'),
     acpConversationClose: async () => undefined,
+    acpCancel: async () => undefined,
     acpPrune: async () => undefined,
 
     bridgeStatus: async () => ({ running: false, lanUrls: [], lanEnabled: false }),
@@ -244,6 +247,7 @@ export function createWebAdapter(options: WebAdapterOptions = {}): PlatformAdapt
     exportPdfNative: async () => null,
     takePendingOpenFiles: async () => [],
     subscribeEvents: () => () => undefined,
+    confirmQuitReady: async () => undefined,
 
     async pickReferenceFiles() {
       const files = await pickers.pickFiles();

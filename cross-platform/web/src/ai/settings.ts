@@ -62,6 +62,11 @@ export interface BridgeConfig {
   /** Desktop server: preferred port and whether LAN devices may connect. */
   port: number;
   lan: boolean;
+  /**
+   * Desktop server open to the LAN: paired devices may also reach OpenAI-compatible services on this
+   * computer and its private network (Ollama, LM Studio…). Always allowed while only local.
+   */
+  allowPrivateOpenai: boolean;
 }
 
 export interface AISettings {
@@ -162,7 +167,7 @@ export function newAcpProvider(id = newProviderId()): AIProvider {
 }
 
 export function defaultBridgeConfig(): BridgeConfig {
-  return { enabled: false, url: `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`, token: '', routeOpenAi: false, port: DEFAULT_BRIDGE_PORT, lan: false };
+  return { enabled: false, url: `http://127.0.0.1:${DEFAULT_BRIDGE_PORT}`, token: '', routeOpenAi: false, port: DEFAULT_BRIDGE_PORT, lan: false, allowPrivateOpenai: false };
 }
 
 export interface SettingsEnvironment {
@@ -332,6 +337,17 @@ export function activeAcpTargets(settings: AISettings): Array<{ command: string;
   return [...seen.values()];
 }
 
+/** Every configured agent command: what the desktop's Bridge lets paired devices run. */
+export function configuredAcpTargets(settings: AISettings): Array<{ command: string; arguments: string }> {
+  const seen = new Map<string, { command: string; arguments: string }>();
+  for (const provider of settings.providers) {
+    if (provider.kind !== 'acp' || !provider.command.trim()) continue;
+    const target = { command: provider.command.trim(), arguments: provider.arguments.trim() };
+    seen.set(JSON.stringify([target.command, target.arguments]), target);
+  }
+  return [...seen.values()];
+}
+
 export function newProviderId(): string {
   const random = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2);
   return `provider-${random}`;
@@ -408,6 +424,7 @@ function loadBridge(raw: unknown): BridgeConfig {
     routeOpenAi: raw.routeOpenAi === true,
     port: typeof raw.port === 'number' ? clampPort(raw.port) : d.port,
     lan: raw.lan === true,
+    allowPrivateOpenai: raw.allowPrivateOpenai === true,
   };
 }
 
@@ -492,6 +509,8 @@ export function repairRoutes(settings: AISettings): AISettings {
 export interface SaveOptions {
   /** Desktop: API keys live in the keychain, never in the JSON. */
   stripApiKeys?: boolean;
+  /** Services whose key stays in the JSON all the same (not in the keychain yet). */
+  keepApiKeys?: ReadonlySet<string>;
 }
 
 export function saveSettings(storage: KeyValueStorage | null, settings: AISettings, options: SaveOptions = {}): void {
@@ -500,7 +519,7 @@ export function saveSettings(storage: KeyValueStorage | null, settings: AISettin
     version: 2,
     providers: settings.providers.map((p) => {
       const stored: StoredProvider = { id: p.id, kind: p.kind, name: p.name, baseUrl: p.baseUrl, corsProxy: p.corsProxy, command: p.command, arguments: p.arguments };
-      if (!options.stripApiKeys) stored.apiKey = p.apiKey;
+      if (!options.stripApiKeys || (p.apiKey && options.keepApiKeys?.has(p.id))) stored.apiKey = p.apiKey;
       return stored;
     }),
     routes: settings.routes,
@@ -543,6 +562,8 @@ export interface AISettingsStoreOptions extends SettingsEnvironment {
   keychain?: SecretStore | null;
   /** Debounce of keychain writes while typing a key (ms). */
   secretWriteDelay?: number;
+  /** The keychain could not be read (the next `apiKey()` tries again) or written (kept for a retry). */
+  onSecretError?: (operation: 'read' | 'write', error: unknown) => void;
 }
 
 /** Observable settings with persistence (React reads it through `useSyncExternalStore`). */
@@ -554,11 +575,14 @@ export class AISettingsStore {
   /** Providers whose key is in memory (loaded from, or already written to, the keychain). */
   private readonly loadedKeys = new Set<string>();
   private readonly keyLoads = new Map<string, Promise<string>>();
+  /** Keys the keychain does not have yet (null: to be deleted); a failed write stays here. */
   private readonly pendingSecrets = new Map<string, string | null>();
+  /** Plaintext keys of an earlier version, kept in `storage` until the keychain accepted them. */
+  private readonly unmigratedKeys = new Set<string>();
   private secretTimer: ReturnType<typeof setTimeout> | null = null;
   private secretWrites: Promise<void> = Promise.resolve();
-  private secretWriteFailed = false;
   private readonly secretWriteDelay: number;
+  private readonly onSecretError: NonNullable<AISettingsStoreOptions['onSecretError']>;
 
   constructor(
     private readonly storage: KeyValueStorage | null,
@@ -568,6 +592,7 @@ export class AISettingsStore {
     this.keychain = options.keychain ?? null;
     this.env = { acpPresets: options.acpPresets };
     this.secretWriteDelay = options.secretWriteDelay ?? 400;
+    this.onSecretError = options.onSecretError ?? (() => undefined);
     this.current = loadSettings(storage, promptDefaults, this.env);
     if (this.keychain) this.migrateKeysToKeychain();
   }
@@ -641,7 +666,8 @@ export class AISettingsStore {
 
   /**
    * The service's API key. Desktop: read from the keychain the first time (when the service is
-   * viewed in 设置 or a request needs it), then kept in memory.
+   * viewed in 设置 or a request needs it), then kept in memory. When it can't be read (a locked
+   * keychain) the answer is "" for now, and the next call reads again.
    */
   apiKey(providerId: string): Promise<string> {
     const provider = providerById(this.current, providerId);
@@ -652,10 +678,18 @@ export class AISettingsStore {
       const keychain = this.keychain;
       load = keychain
         .getSecret(providerSecretAccount(providerId))
-        .catch(() => null)
-        .then((secret) => {
+        .then(
+          (secret) => ({ secret, error: null }),
+          (error: unknown) => ({ secret: null, error: error ?? new Error('keychain read failed') }),
+        )
+        .then(({ secret, error }) => {
           this.keyLoads.delete(providerId);
           if (this.loadedKeys.has(providerId)) return providerById(this.current, providerId)?.apiKey ?? '';
+          if (error !== null) {
+            console.warn('[sumink] keychain read failed', error);
+            this.onSecretError('read', error);
+            return '';
+          }
           this.loadedKeys.add(providerId);
           const key = secret ?? '';
           if (key && providerById(this.current, providerId)) {
@@ -673,34 +707,33 @@ export class AISettingsStore {
     return !this.keychain || this.loadedKeys.has(providerId);
   }
 
-  /** Writes pending keychain changes now (tests, window close). */
+  /** Writes pending keychain changes now, earlier failures included (tests, window close). */
   async flushSecrets(): Promise<void> {
     if (this.secretTimer) {
       clearTimeout(this.secretTimer);
       this.secretTimer = null;
     }
+    await this.secretWrites; // a write in progress may fail and come back
     this.writePendingSecrets();
     await this.secretWrites;
   }
 
   private persist(): void {
-    saveSettings(this.storage, this.current, { stripApiKeys: this.keychain !== null });
+    saveSettings(this.storage, this.current, { stripApiKeys: this.keychain !== null, keepApiKeys: this.unmigratedKeys });
   }
 
-  /** Keys saved in `localStorage` by an earlier run move into the keychain, then the JSON is rewritten without them. */
+  /**
+   * Keys saved in `localStorage` by an earlier run move into the keychain; each plaintext copy is
+   * dropped from the JSON only once the keychain accepted it.
+   */
   private migrateKeysToKeychain(): void {
-    const legacy = this.current.providers.filter((p) => p.apiKey !== '');
-    for (const p of legacy) {
+    for (const p of this.current.providers) {
+      if (p.apiKey === '') continue;
       this.loadedKeys.add(p.id);
+      this.unmigratedKeys.add(p.id);
       this.pendingSecrets.set(p.id, p.apiKey);
     }
-    if (legacy.length === 0) return;
-    this.secretWriteFailed = false;
     this.writePendingSecrets();
-    // Strip the plaintext copies only once the keychain accepted them.
-    this.secretWrites = this.secretWrites.then(() => {
-      if (!this.secretWriteFailed) this.persist();
-    });
   }
 
   private syncSecrets(previous: AISettings, next: AISettings): void {
@@ -709,11 +742,13 @@ export class AISettingsStore {
       if (before && before.apiKey === p.apiKey) continue;
       if (!before && p.apiKey === '') continue;
       this.loadedKeys.add(p.id);
+      this.unmigratedKeys.delete(p.id); // a newly typed key is never written in plaintext
       this.pendingSecrets.set(p.id, p.apiKey === '' ? null : p.apiKey);
     }
     for (const p of previous.providers) {
       if (!providerById(next, p.id)) {
         this.loadedKeys.delete(p.id);
+        this.unmigratedKeys.delete(p.id);
         this.pendingSecrets.set(p.id, null);
       }
     }
@@ -731,16 +766,23 @@ export class AISettingsStore {
     const batch = [...this.pendingSecrets];
     this.pendingSecrets.clear();
     this.secretWrites = this.secretWrites.then(async () => {
+      let failure: { error: unknown } | null = null;
+      let migrated = false;
       for (const [id, secret] of batch) {
         const account = providerSecretAccount(id);
         try {
           if (secret === null) await keychain.deleteSecret(account);
           else await keychain.setSecret(account, secret);
+          if (this.unmigratedKeys.delete(id)) migrated = true;
         } catch (error) {
-          this.secretWriteFailed = true;
           console.warn('[sumink] keychain write failed', error);
+          // Tried again with the next change or flush, unless a newer edit already waits.
+          if (!this.pendingSecrets.has(id)) this.pendingSecrets.set(id, secret);
+          failure ??= { error };
         }
       }
+      if (migrated) this.persist();
+      if (failure) this.onSecretError('write', failure.error);
     });
   }
 }

@@ -5,6 +5,7 @@ import { createPlatformAdapter, platform, resolvePlatformInfo, setPlatformAdapte
 import { MemoryReferenceCache, sha256Hex } from './referenceCache';
 import { NATIVE_DRAG_EVENTS, createTauriAdapter, internalsIpc, isTauriRuntime, type TauriIpc } from './tauriAdapter';
 import {
+  BEFORE_QUIT_EVENT,
   MENU_ACTIONS,
   MENU_ACTION_EVENT,
   OPEN_FILE_EVENT,
@@ -203,6 +204,74 @@ describe('Tauri adapter IPC payloads (STAGE3_CONTRACT §4)', () => {
     expect([...listeners.values()].every((s) => s.size === 0)).toBe(true);
     emit(MENU_ACTION_EVENT, { action: 'save' });
     expect(actions).toEqual(['export-pdf']);
+  });
+
+  it('sends requestId beside `request`, and cancels by it', async () => {
+    const { ipc, calls } = fakeIpc();
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    const openAi = { baseUrl: 'https://api.test/v1', path: 'models', method: 'GET' as const };
+    const target = { command: 'agy', arguments: 'acp' };
+    const open = { ...target, model: 'm', thoughtLevel: '' };
+    await adapter.openAiRequest(openAi, undefined, 'r1');
+    await adapter.acpCatalog(target, 'r2');
+    await adapter.acpSend({ ...open, parts: [] }, 'r3');
+    await adapter.acpConversationOpen(open, 'r4');
+    await adapter.acpConversationSend({ conversationId: 'c', parts: [] }, 'r5');
+    await adapter.openAiCancel('r1');
+    await adapter.acpCancel('r3');
+    expect(calls).toEqual([
+      { command: 'openai_http_request', args: { request: openAi, requestId: 'r1' } },
+      { command: 'acp_catalog', args: { request: target, requestId: 'r2' } },
+      { command: 'acp_send', args: { request: { ...open, parts: [] }, requestId: 'r3' } },
+      { command: 'acp_conversation_open', args: { request: open, requestId: 'r4' } },
+      { command: 'acp_conversation_send', args: { request: { conversationId: 'c', parts: [] }, requestId: 'r5' } },
+      { command: 'openai_cancel', args: { requestId: 'r1' } },
+      { command: 'acp_cancel', args: { requestId: 'r3' } },
+    ]);
+    const web = createWebAdapter({ storage: null });
+    await expect(Promise.all([web.openAiCancel('x'), web.acpCancel('x'), web.confirmQuitReady()])).resolves.toBeDefined();
+  });
+
+  it('passes what the sibling Markdown may and may not replace', async () => {
+    const { ipc, calls } = fakeIpc(desktopInfo, { file_save_sibling_markdown: () => ({ path: '/w/a（转写）.md', name: 'a（转写）.md', sha256: 'abc' }) });
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    const options = { avoidPaths: ['/w/a.md'], previousPath: '/w/old.md', previousSha256: 'old' };
+    expect(await adapter.saveSiblingMarkdown('/w/a.sumink', '# A', options)).toEqual({ path: '/w/a（转写）.md', name: 'a（转写）.md', sha256: 'abc' });
+    expect(calls.at(-1)).toEqual({ command: 'file_save_sibling_markdown', args: { boardPath: '/w/a.sumink', content: '# A', ...options, overwrite: false } });
+  });
+
+  it('listens for before-quit, and asks for launch files only once every listener is registered', async () => {
+    const { ipc, emit, calls } = fakeIpc(desktopInfo, { take_pending_open_files: () => ['/a.sumink'] });
+    const listen = ipc.listen.bind(ipc);
+    const registering: Array<() => void> = [];
+    const registered: string[] = [];
+    ipc.listen = async (event, handler) => {
+      await new Promise<void>((resolve) => registering.push(resolve));
+      registered.push(event);
+      return listen(event, handler);
+    };
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    let quits = 0;
+    adapter.subscribeEvents({ openFile: () => undefined, menuAction: () => undefined, beforeQuit: () => (quits += 1) });
+    const pending = adapter.takePendingOpenFiles();
+    await flush();
+    expect(calls.some((c) => c.command === 'take_pending_open_files')).toBe(false);
+    registering.forEach((resolve) => resolve());
+    expect(await pending).toEqual(['/a.sumink']);
+    expect(registered).toContain(BEFORE_QUIT_EVENT);
+    emit(BEFORE_QUIT_EVENT, null);
+    expect(quits).toBe(1);
+    await adapter.confirmQuitReady();
+    expect(calls.at(-1)?.command).toBe('confirm_quit_ready');
+  });
+
+  it('a listener that cannot be registered never blocks the launch files', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { ipc } = fakeIpc(desktopInfo, { take_pending_open_files: () => [] });
+    ipc.listen = () => Promise.reject(new Error('denied'));
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    adapter.subscribeEvents({ beforeQuit: () => undefined });
+    expect(await adapter.takePendingOpenFiles()).toEqual([]);
   });
 
   it('mobile shells fall back to the web adapter for dialogs and secrets', async () => {
@@ -475,7 +544,8 @@ describe('reference material: Tauri IPC payloads', () => {
   });
 
   it('maps native drag-and-drop events to CSS pixels and unsubscribes', async () => {
-    const { ipc, emit, listeners } = fakeIpc();
+    // Only WebView2 (Windows) reports device pixels.
+    const { ipc, emit, listeners } = fakeIpc({ ...desktopInfo, platform: 'windows' });
     const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }), devicePixelRatio: () => 2 });
     const events: NativeDropEvent[] = [];
     const off = adapter.subscribeNativeDrop((e) => events.push(e));
@@ -496,6 +566,28 @@ describe('reference material: Tauri IPC payloads', () => {
     expect(events).toHaveLength(4);
     // Browsers: a no-op subscription.
     expect(typeof createWebAdapter({ storage: null }).subscribeNativeDrop(() => undefined)).toBe('function');
+  });
+
+  it.each(['macos', 'linux'] as const)('keeps drag positions as they are on %s: wry already reports logical pixels', async (os) => {
+    const { ipc, emit } = fakeIpc({ ...desktopInfo, platform: os });
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }), devicePixelRatio: () => 2 });
+    const events: NativeDropEvent[] = [];
+    adapter.subscribeNativeDrop((e) => events.push(e));
+    await flush();
+    emit(NATIVE_DRAG_EVENTS.enter, { paths: ['/a.png'], position: { x: 200, y: 100 } });
+    emit(NATIVE_DRAG_EVENTS.drop, { paths: ['/a.png'], position: { x: 640, y: 360 } });
+    expect(events).toEqual([
+      { type: 'enter', paths: ['/a.png'], position: { x: 200, y: 100 } },
+      { type: 'drop', paths: ['/a.png'], position: { x: 640, y: 360 } },
+    ]);
+  });
+
+  it('a drop subscription cancelled before the platform is known listens to nothing', async () => {
+    const { ipc, listeners } = fakeIpc();
+    const adapter = createTauriAdapter({ ipc, fallback: createWebAdapter({ storage: null }) });
+    adapter.subscribeNativeDrop(() => undefined)();
+    await flush();
+    expect([...listeners.values()].every((set) => set.size === 0)).toBe(true);
   });
 
   it('lists the reference menu actions', () => {

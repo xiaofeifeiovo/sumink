@@ -4,7 +4,8 @@ import { deriveAskGeometry, hasExportableContent, rectToTuple } from './board';
 import { createFallbackEngine } from '../wasm/fallbackEngine';
 import { eraseStrokes } from './erase';
 import { defaultPreferences } from './preferences';
-import { MemoryStorage } from './storage';
+import { textDigest } from './hash';
+import { MemoryStorage, type StoredDocument } from './storage';
 import { saveIndicator } from '../ui/StatusBar';
 import { copy } from '../ui/copy';
 import { ALL_CHANGES, AppStore, Change, MIN_CANVAS, CANVAS_MARGIN, type AutoSaveFileTarget } from './store';
@@ -448,6 +449,207 @@ describe('AppStore bound-file autosave', () => {
     const seq3 = store.editSeq;
     store.newBoard();
     expect(store.editSeq).toBeGreaterThan(seq3);
+  });
+});
+
+describe('AppStore: a manual save finishing late', () => {
+  it('ignores a file written for a document that is no longer open', () => {
+    const store = makeStore();
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const expectedSerial = store.documentSerial;
+    store.newBoard();
+    const seq = store.editSeq;
+    expect(store.markFileSaved('old', null, '/w/old.sumink', { expectedSerial })).toBe(false);
+    expect(store).toMatchObject({ docName: null, filePath: null, editSeq: seq });
+  });
+
+  it('stays dirty when the document was edited since the content was taken', () => {
+    const store = makeStore();
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const taken = { expectedSerial: store.documentSerial, expectedEditSeq: store.editSeq, syncedHash: textDigest(store.serialize()) };
+    store.addStroke(line(0, 40, 80, 60), 2.6, BLACK);
+    expect(store.markFileSaved('a', null, '/w/a.sumink', taken)).toBe(true);
+    expect(store).toMatchObject({ docName: 'a', filePath: '/w/a.sumink', fileDirty: true, lastSyncedHash: taken.syncedHash });
+    // Without the written content the file's state is unknown, never guessed.
+    store.markFileSaved('a', null, '/w/a.sumink', { expectedEditSeq: -1 });
+    expect(store.lastSyncedHash).toBeNull();
+  });
+
+  it('clearing the board does not make it another document', () => {
+    const store = makeStore();
+    store.addStroke(line(0, 0, 80, 20), 2.6, BLACK);
+    const taken = { expectedSerial: store.documentSerial, expectedEditSeq: store.editSeq };
+    store.clearBoard();
+    expect(store.markFileSaved('a', null, '/w/a.sumink', taken)).toBe(true);
+    expect(store.fileDirty).toBe(true);
+  });
+});
+
+describe('AppStore: relaunch with a file that may have changed on disk', () => {
+  const PATH = '/w/notes.sumink';
+
+  /** `.sumink` text of a board with `n` strokes. */
+  function boardText(n: number): string {
+    const store = makeStore();
+    for (let i = 0; i < n; i++) store.addStroke(line(0, i * 40, 80, i * 40 + 10), 2.6, BLACK);
+    return store.serialize();
+  }
+
+  const [ONE, TWO, THREE] = [boardText(1), boardText(2), boardText(3)];
+
+  async function relaunch(cached: Partial<StoredDocument>, disk: string | null, confirm?: boolean) {
+    const storage = new MemoryStorage();
+    await storage.save({ json: ONE, name: 'notes', updatedAt: 1, path: PATH, ...cached });
+    const store = makeStore(storage);
+    const written: AutoSaveFileTarget[] = [];
+    store.setAutoSaveFile(async (target) => void written.push(target));
+    const asked: string[] = [];
+    const restored = await store.restoreAutosave({
+      readDiskFile: async (path) => {
+        expect(path).toBe(PATH);
+        if (disk === null) throw new Error('No such file');
+        return { name: 'notes.sumink', content: disk };
+      },
+      ...(confirm === undefined ? {} : { confirmOverwriteDraft: (name: string) => (asked.push(name), confirm) }),
+    });
+    expect(restored).toBe(true);
+    // Whatever was restored, the cache settles without anyone editing.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await store.flushAutosave();
+    return { store, storage, written, asked, strokes: store.board.strokes.length };
+  }
+
+  it('clean copy, newer file: opens the file', async () => {
+    const t = await relaunch({ fileDirty: false, syncedHash: textDigest(ONE) }, TWO);
+    expect(t.strokes).toBe(2);
+    expect(t.store).toMatchObject({ filePath: PATH, docName: 'notes', fileDirty: false, saveStatus: 'saved', lastSyncedHash: textDigest(TWO) });
+    expect(t.storage.doc).toMatchObject({ json: TWO, syncedHash: textDigest(TWO), fileDirty: false });
+    expect(t.written).toEqual([]);
+  });
+
+  it('a clean copy of an earlier version (no hash) follows the file too', async () => {
+    const t = await relaunch({ fileDirty: false }, TWO);
+    expect(t.strokes).toBe(2);
+    expect(t.store.filePath).toBe(PATH);
+  });
+
+  it('unwritten edits, file untouched: the draft goes on and is written back', async () => {
+    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, ONE, true);
+    expect(t.asked).toEqual([]);
+    expect(t.strokes).toBe(2);
+    expect(t.written).toMatchObject([{ path: PATH, content: TWO }]);
+    expect(t.store).toMatchObject({ filePath: PATH, fileDirty: false, lastSyncedHash: textDigest(TWO) });
+  });
+
+  it('the last write reached the file but not the cache: nothing to ask', async () => {
+    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, TWO, true);
+    expect(t.asked).toEqual([]);
+    expect(t.store).toMatchObject({ filePath: PATH, fileDirty: false });
+    expect(t.storage.doc).toMatchObject({ fileDirty: false, syncedHash: textDigest(TWO) });
+  });
+
+  it('both changed: 「打开磁盘上的版本」 drops the draft', async () => {
+    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, THREE, true);
+    expect(t.asked).toEqual(['notes']);
+    expect(t.strokes).toBe(3);
+    expect(t.store).toMatchObject({ filePath: PATH, fileDirty: false });
+    expect(t.written).toEqual([]);
+  });
+
+  it.each([[false], [undefined]])('both changed, draft kept (confirm: %s): it is unbound and never written over the file', async (confirm) => {
+    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, THREE, confirm);
+    expect(t.strokes).toBe(2);
+    expect(t.store).toMatchObject({ filePath: null, fileDirty: true, lastSyncedHash: null });
+    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.draftKeptUnbound('notes')]);
+    t.store.addStroke(line(0, 200, 80, 220), 2.6, BLACK);
+    await t.store.flushAutosave();
+    expect(t.written).toEqual([]);
+    expect(t.storage.doc).not.toHaveProperty('path');
+    expect(t.storage.doc).not.toHaveProperty('syncedHash');
+  });
+
+  it.each([
+    ['missing', null],
+    ['damaged', '{"version":2,"strokes":'],
+  ])('file %s: the cached copy is kept as an unbound draft', async (_what, disk) => {
+    const t = await relaunch({ fileDirty: false, syncedHash: textDigest(ONE) }, disk, true);
+    expect(t.asked).toEqual([]);
+    expect(t.strokes).toBe(1);
+    expect(t.store).toMatchObject({ filePath: null, fileDirty: true });
+    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.boundFileUnavailable('notes')]);
+    expect(t.storage.doc).toMatchObject({ fileDirty: true });
+    expect(t.storage.doc).not.toHaveProperty('path');
+    expect(t.written).toEqual([]);
+  });
+
+  it('a draft never saved to a file does not touch the disk', async () => {
+    const storage = new MemoryStorage();
+    await storage.save({ json: ONE, name: '', updatedAt: 1, fileDirty: true });
+    const store = makeStore(storage);
+    const readDiskFile = vi.fn();
+    expect(await store.restoreAutosave({ readDiskFile })).toBe(true);
+    expect(readDiskFile).not.toHaveBeenCalled();
+    expect(store.fileDirty).toBe(true);
+  });
+
+  it('the cache records what the file holds: updated by a written autosave, kept by a failed one', async () => {
+    const storage = new MemoryStorage();
+    const store = makeStore(storage);
+    let fail = false;
+    store.setAutoSaveFile(async () => {
+      if (fail) throw new Error('disk full');
+    });
+    store.loadJson(ONE, 'notes', null, false, PATH);
+    expect(store.lastSyncedHash).toBe(textDigest(ONE));
+    store.addStroke(line(0, 200, 80, 220), 2.6, BLACK);
+    await store.flushAutosave();
+    const synced = textDigest(store.serialize());
+    expect(storage.doc).toMatchObject({ syncedHash: synced, fileDirty: false });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fail = true;
+    store.addStroke(line(0, 300, 80, 320), 2.6, BLACK);
+    await store.flushAutosave();
+    expect(storage.doc).toMatchObject({ syncedHash: synced, fileDirty: true });
+    expect(textDigest(storage.doc!.json)).not.toBe(synced);
+  });
+});
+
+describe('AppStore: AI results arriving during an erase', () => {
+  const group = (ids: string[]) => [{ strokes: ids, kind: 'formula' as const }];
+
+  it('wait for the gesture and become undo steps of their own', () => {
+    const store = makeStore();
+    const a = store.addStroke(line(0, 0, 80, 0), 2.6, BLACK)!;
+    const b = store.addStroke(line(0, 200, 80, 200), 2.6, BLACK)!;
+    const before = store.board;
+    store.beginLiveGesture();
+    store.setBoardLive({ ...before, strokes: before.strokes.filter((s) => s.id !== a.id) });
+    store.setGroups(group([b.id]));
+    store.setLabels([{ strokes: [b.id], kind: 'text' }] as never);
+    expect(store.board.groups).toEqual([]);
+    store.recordUndo(before, 'erase');
+    store.endLiveGesture();
+    expect(store.board.groups).toHaveLength(1);
+    expect(store.board.labels).toHaveLength(1);
+    store.undo(); // labels
+    store.undo(); // groups
+    expect(store.board.groups).toEqual([]);
+    expect(store.board.strokes.map((s) => s.id)).toEqual([b.id]);
+    store.undo(); // the erase, whole
+    expect(store.board.strokes.map((s) => s.id)).toEqual([a.id, b.id]);
+  });
+
+  it('are dropped when another document replaced the board meanwhile', () => {
+    const store = makeStore();
+    const a = store.addStroke(line(0, 0, 80, 0), 2.6, BLACK)!;
+    store.beginLiveGesture();
+    store.setGroups(group([a.id]));
+    store.newBoard();
+    store.endLiveGesture();
+    expect(store.board.groups).toEqual([]);
+    expect(store.snapshot().canUndo).toBe(false);
+    store.setGroups(group([])); // and nothing is held back afterwards
+    expect(store.snapshot().canUndo).toBe(true);
   });
 });
 

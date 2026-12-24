@@ -774,11 +774,13 @@ export class ReferenceStore implements ReferenceQuerySource {
         if (i.rootId !== root.id || seen.has(rel)) return [i];
         const verdict = unseenVerdict(joinPath(root.path!, rel), scan);
         if (verdict === 'unknown') return [i];
+        const elsewhere = !!i.localPath && !isPathWithin(i.localPath, root.path!);
         if (verdict === 'unreadable') {
           // A copy found elsewhere (the board was moved together with the folder) is still readable.
-          const elsewhere = !!i.localPath && !isPathWithin(i.localPath, root.path!);
           return [elsewhere ? i : { ...i, missing: true }];
         }
+        // Not in this folder any more, but known somewhere else: the scan says nothing about it.
+        if (elsewhere) return [i];
         this.forget(i.id);
         return [];
       });
@@ -821,7 +823,8 @@ export class ReferenceStore implements ReferenceQuerySource {
 
   /**
    * 「重新定位…」: the user picks the file again (or passes a scan); it replaces the item's
-   * location, keeps its refId and is authorized. Returns false when cancelled.
+   * location, keeps its refId and is authorized. Returns false when cancelled. An item that now
+   * lies outside its folder becomes a file of its own: 「刷新文件夹」 has no say in it any more.
    */
   async relocateItem(refId: string, scan?: ReferenceScanResult): Promise<boolean> {
     const item = this.item(refId);
@@ -844,11 +847,36 @@ export class ReferenceStore implements ReferenceQuerySource {
       loadError: undefined,
     };
     if (file.path) patch.path = file.path;
-    this.patchItem(refId, patch);
     const root = this.state.roots.find((r) => r.id === item.rootId);
-    if (root?.kind === 'file' && file.path) this.update({ roots: this.state.roots.map((r) => (r.id === root.id ? { ...r, path: file.path, name: file.name } : r)) });
+    const located = { name: file.name, ...(file.path ? { path: file.path } : {}) };
+    let roots = this.state.roots;
+    if (root?.kind === 'file') {
+      roots = roots.map((r) => (r.id === root.id ? { ...r, ...located } : r));
+    } else {
+      const relativePath = root ? this.folderRelativePath(root, file.path, refId) : null;
+      if (relativePath) {
+        patch.relativePath = relativePath;
+      } else {
+        const own: ReferenceRootRecord = { id: this.newRootId(), kind: 'file', ...located };
+        roots = [...roots, own];
+        Object.assign(patch, { rootId: own.id, sourceKind: 'file', relativePath: undefined } satisfies Partial<ReferenceRuntimeItem>);
+      }
+    }
+    this.update({ roots, items: this.state.items.map((i) => (i.id === refId ? { ...i, ...patch } : i)) });
     await this.refreshRelativePaths();
     return true;
+  }
+
+  /**
+   * `path` below an attached folder, as a rescan of that folder reports it. Null when the scan would
+   * not find it there (outside, or too deep), or when another item already stands for it.
+   */
+  private folderRelativePath(root: ReferenceRootRecord, path: string, refId: string): string | null {
+    if (!root.path || !path || !isPathWithin(path, root.path)) return null;
+    const relative = slash(path).slice(slash(root.path).replace(/\/+$/, '').length + 1);
+    if (!relative || relative.split('/').length - 1 > REFERENCE_LIMITS.maxDepth) return null;
+    const taken = this.state.items.some((i) => i.id !== refId && i.rootId === root.id && (i.relativePath ?? i.name) === relative);
+    return taken ? null : relative;
   }
 
   /**
@@ -863,7 +891,10 @@ export class ReferenceStore implements ReferenceQuerySource {
     return true;
   }
 
-  /** Detaches everything. The board keeps its path: files attached later are still saved relative to it. */
+  /**
+   * Detaches everything. The board keeps its path (files attached later are still saved relative to
+   * it), and ids go on counting: answers and requests may still cite `ref_1` of the old material.
+   */
   clear(): void {
     this.generation += 1;
     this.contents.clear();
@@ -871,8 +902,6 @@ export class ReferenceStore implements ReferenceQuerySource {
     this.bytesCache.clear();
     this.contentVersions.clear();
     this.relPaths = new Map();
-    this.nextRef = 1;
-    this.nextRoot = 1;
     this.state = { ...emptySnapshot(this.state.revision), boardPath: this.state.boardPath, panelOpen: false };
     this.update({});
   }
@@ -887,6 +916,9 @@ export class ReferenceStore implements ReferenceQuerySource {
    */
   async loadContext(context: BoardContextRecord | null | undefined, boardPath: string | null): Promise<void> {
     this.clear();
+    // Another document: its ids start over, past the ones it already uses.
+    this.nextRef = 1;
+    this.nextRoot = 1;
     const generation = this.generation;
     this.state = { ...this.state, boardPath };
     if (!context) {
@@ -1477,7 +1509,7 @@ function joinPath(root: string, rel: string): string {
 }
 
 /** A board-relative recorded path as an absolute one (lexically; nothing is looked up). */
-function boardJoined(boardPath: string | null, path: string | undefined): string | null {
+export function boardJoined(boardPath: string | null, path: string | undefined): string | null {
   if (!boardPath || !path || isAbsolutePath(path)) return null;
   const out = slash(boardPath).split('/').slice(0, -1);
   for (const segment of slash(path).split('/')) {

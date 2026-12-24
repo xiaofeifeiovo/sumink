@@ -110,6 +110,13 @@ export interface BridgeStartRequest {
   port: number;
   lan: boolean;
   token: string | null;
+  /** The only agent commands paired devices may run (everything else answers 403). */
+  allowedTargets?: AcpTargetRequest[];
+  /**
+   * Whether paired devices may reach OpenAI-compatible services on this computer or its private
+   * network. `null` / omitted: only while `lan` is off.
+   */
+  allowPrivateOpenai?: boolean | null;
 }
 
 export interface BridgeStatusDto {
@@ -136,6 +143,21 @@ export interface SavedFile {
   path: string;
   name: string;
   handle?: unknown;
+}
+
+/** Result of `saveSiblingMarkdown`; `sha256` is the digest of the bytes written. */
+export interface SavedSiblingMarkdown extends SavedFile {
+  sha256?: string;
+}
+
+export interface SaveSiblingMarkdownOptions {
+  /** Files that must never be written, whatever their name (e.g. attached reference material). */
+  avoidPaths?: string[];
+  /** The transcript written last time: rewritten in place while its content is still `previousSha256`. */
+  previousPath?: string | null;
+  previousSha256?: string | null;
+  /** Replace an existing `<board>.md` that Sumink did not write. */
+  overwrite?: boolean;
 }
 
 export interface SaveBoardOptions {
@@ -216,10 +238,16 @@ export interface PlatformEventHandlers {
   openFile?(path: string): void;
   /** `sumink://menu-action` — a native menu command. */
   menuAction?(action: MenuAction): void;
+  /**
+   * `sumink://before-quit` — the desktop app waits (a few seconds at most) for `confirmQuitReady()`
+   * so the last edits can be written.
+   */
+  beforeQuit?(): void;
 }
 
 export const OPEN_FILE_EVENT = 'sumink://open-file';
 export const MENU_ACTION_EVENT = 'sumink://menu-action';
+export const BEFORE_QUIT_EVENT = 'sumink://before-quit';
 
 // MARK: - Reference material (参考资料)
 
@@ -329,16 +357,23 @@ export interface PlatformAdapter {
   setSecret(account: string, secret: string): Promise<void>;
   deleteSecret(account: string): Promise<void>;
 
-  /** One OpenAI-compatible HTTP call, returned as the contract envelope (never throws on 4xx/5xx). */
-  openAiRequest(request: OpenAiProxyRequest, fetchFn?: FetchLike): Promise<OpenAiProxyResponse>;
+  /**
+   * One OpenAI-compatible HTTP call, returned as the contract envelope (never throws on 4xx/5xx).
+   * `requestId` makes it cancellable through `openAiCancel`.
+   */
+  openAiRequest(request: OpenAiProxyRequest, fetchFn?: FetchLike, requestId?: string): Promise<OpenAiProxyResponse>;
+  /** Drops a running `openAiRequest`; never fails for an unknown or finished id. */
+  openAiCancel(requestId: string): Promise<void>;
 
-  // ACP (desktop only).
+  // ACP (desktop only). `requestId` makes a call cancellable through `acpCancel`.
   acpPresets(): Promise<AcpPresetDto[]>;
-  acpCatalog(target: AcpTargetRequest): Promise<AcpModelCatalog>;
-  acpSend(request: AcpSendRequest): Promise<string>;
-  acpConversationOpen(request: AcpConversationOpenRequest): Promise<string>;
-  acpConversationSend(request: AcpConversationSendRequest): Promise<string>;
+  acpCatalog(target: AcpTargetRequest, requestId?: string): Promise<AcpModelCatalog>;
+  acpSend(request: AcpSendRequest, requestId?: string): Promise<string>;
+  acpConversationOpen(request: AcpConversationOpenRequest, requestId?: string): Promise<string>;
+  acpConversationSend(request: AcpConversationSendRequest, requestId?: string): Promise<string>;
   acpConversationClose(conversationId: string): Promise<void>;
+  /** Stops a running ACP call (and its agent turn); never fails for an unknown or finished id. */
+  acpCancel(requestId: string): Promise<void>;
   acpPrune(active: AcpTargetRequest[]): Promise<void>;
 
   // Local Companion Bridge server (desktop only).
@@ -350,12 +385,16 @@ export interface PlatformAdapter {
   openBoardFile(): Promise<NativeFile | null>;
   readBoardPath(path: string): Promise<NativeFile>;
   saveBoardFile(options: SaveBoardOptions): Promise<SavedFile | null>;
-  saveSiblingMarkdown(boardPath: string, content: string): Promise<SavedFile>;
+  /** Writes `<board>.md` beside the board; a file Sumink did not write is kept (a new name is used). */
+  saveSiblingMarkdown(boardPath: string, content: string, options?: SaveSiblingMarkdownOptions): Promise<SavedSiblingMarkdown>;
   saveTextFile(options: SaveTextOptions): Promise<SavedFile | null>;
   saveBinaryFile(options: SaveBinaryOptions): Promise<SavedFile | null>;
   exportPdfNative(boardJson: string, options?: PdfExportOptions): Promise<Uint8Array | null>;
+  /** Files the app was launched with. Call it after `subscribeEvents`: it waits for those listeners. */
   takePendingOpenFiles(): Promise<string[]>;
   subscribeEvents(handlers: PlatformEventHandlers): () => void;
+  /** Answers `beforeQuit`: everything is written, the app may exit. */
+  confirmQuitReady(): Promise<void>;
 
   // Reference material (参考资料).
   /** Multi-select `.pdf/.md/.markdown/.txt/.tex`; an empty `files` list when cancelled. */

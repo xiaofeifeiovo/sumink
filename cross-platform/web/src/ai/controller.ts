@@ -6,7 +6,7 @@
  * Board edits go to the checker through `store.onCommit` (only a new pen stroke advances the
  * writing tracker); checker state flows back through `store.setAutoCheckState` (never undo).
  */
-import type { BoardImageRecord, CheckUnit, InkBlockKind, LayoutResult, PinnedNoteRecord, Rect } from '../wasm/contract';
+import type { BoardContextRecord, BoardImageRecord, CheckUnit, InkBlockKind, LayoutResult, PinnedNoteRecord, Rect } from '../wasm/contract';
 import { Change, type AppStore } from '../model/store';
 import { geometryView } from '../model/board';
 import { rasterizePinnedNotes, type RasterizeNotesOptions } from '../canvas/noteRasterizer';
@@ -15,15 +15,16 @@ import type { KeyValueStorage } from '../model/preferences';
 import { copy } from '../ui/copy';
 import { AskManager, type FromAutoCheck } from './askManager';
 import { AutoChecker, type AutoCheckMark, type CheckReferenceContext } from './autoChecker';
-import { ReferenceStore, type FrozenReferenceSnapshot, type ReferenceRuntimeItem, type ReferenceSnapshot } from './referenceStore';
+import { ReferenceStore, boardJoined, type FrozenReferenceSnapshot, type ReferenceRuntimeItem, type ReferenceSnapshot } from './referenceStore';
 import { createCanvasAiRenderer, type AiImageRenderer } from './render';
-import { AISettingsStore, activeAcpTargets, checkSignature, pageOptions, type AISettings, type SegmentationMode } from './settings';
+import { AISettingsStore, activeAcpTargets, checkSignature, configuredAcpTargets, pageOptions, type AISettings, type SegmentationMode } from './settings';
 import { AITranscriber, AINotConfiguredError, AcpUnavailableError, type DocumentResult } from './transcriber';
 import { errorMessage, isCancelled } from './types';
 import type { FetchFn } from './openai';
 import { unitIds } from './sets';
+import { loadTranscriptRecord, saveTranscriptRecord } from './transcriptRecords';
 import { WEB_PLATFORM_INFO, createWebAdapter } from '../platform';
-import { BRIDGE_TOKEN_ACCOUNT, REFERENCE_LIMITS, fileNameOfPath, type AcpPresetDto, type BridgeStatusDto, type PlatformAdapter, type PlatformInfo } from '../platform/types';
+import { BRIDGE_TOKEN_ACCOUNT, REFERENCE_LIMITS, fileNameOfPath, type AcpPresetDto, type BridgeStartRequest, type BridgeStatusDto, type PlatformAdapter, type PlatformInfo } from '../platform/types';
 import type { BridgeHealth } from './bridgeClient';
 
 export type AiJobKind = 'formula' | 'document' | 'labeling' | 'segmentation';
@@ -83,6 +84,8 @@ export interface AiControllerOptions {
   platformInfo?: PlatformInfo;
   /** The board's references (tests inject one with a fake PDF engine / registry). */
   referenceStore?: ReferenceStore;
+  /** Desktop: a running Bridge restarts this long after its access rules changed (ms). */
+  bridgeRestartDelay?: number;
 }
 
 export type ReferenceToolsKind = 'ask' | 'check';
@@ -113,7 +116,15 @@ export class AiController {
   private lastUseGroups: boolean;
   private readonly writeClipboard: (text: string) => Promise<void>;
   private disposers: Array<() => void> = [];
+  private readonly storage: KeyValueStorage | null;
   private bridgeServer: BridgeStatusDto | null = null;
+  /** The access rules the running Bridge was started with (null: not started from here). */
+  private bridgeServerAccess: string | null = null;
+  /** Bridge start / stop / restart run one after another. */
+  private bridgeWork: Promise<unknown> = Promise.resolve();
+  private bridgeRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly bridgeRestartDelay: number;
+  private lastBridgeAccess: string;
   private bridgeConnection: BridgeConnectionState | null = null;
   private lastBridgeKey: string;
   private lastAcpTargets: string;
@@ -141,11 +152,20 @@ export class AiController {
     const prompts = engine.aiPrompts();
     this.platform = options.platform ?? createWebAdapter();
     this.platformInfo = options.platformInfo ?? WEB_PLATFORM_INFO;
+    this.storage = options.storage;
+    this.bridgeRestartDelay = options.bridgeRestartDelay ?? 800;
     const info = this.platformInfo;
     this.settings = new AISettingsStore(
       options.storage,
       { formulaPrompt: prompts.defaultFormula, documentPrompt: prompts.defaultDocument },
-      { keychain: info.supportsKeychain ? this.platform : null, acpPresets: info.supportsAcp },
+      {
+        keychain: info.supportsKeychain ? this.platform : null,
+        acpPresets: info.supportsAcp,
+        onSecretError: (operation) => {
+          const message = operation === 'read' ? copy.toasts.secretReadFailed : copy.toasts.secretWriteFailed;
+          if (!store.toasts.some((toast) => toast.message === message)) store.toast(message, 'error', 6000);
+        },
+      },
     );
     // 分块方式 lives in both places (the 显示 menu toggle and the settings): the preference wins.
     const mode: SegmentationMode = store.prefs.useAiGroups ? 'aiAssisted' : 'geometric';
@@ -188,6 +208,7 @@ export class AiController {
     this.lastUseGroups = store.prefs.useAiGroups;
     this.lastBridgeKey = bridgeKey(this.settings.settings);
     this.lastAcpTargets = JSON.stringify(activeAcpTargets(this.settings.settings));
+    this.lastBridgeAccess = bridgeAccessKey(this.settings.settings);
     this.lastToolsForAsk = this.settings.settings.referenceToolsForAsk;
     this.lastToolsForCheck = this.settings.settings.referenceToolsForCheck;
     this.lastFilePath = store.filePath;
@@ -242,6 +263,7 @@ export class AiController {
 
   dispose(): void {
     this.cancelJob();
+    if (this.bridgeRestartTimer) clearTimeout(this.bridgeRestartTimer);
     this.checker.shutdown();
     this.askManager.dispose();
     this.cleanupSandboxes();
@@ -312,6 +334,11 @@ export class AiController {
       // Desktop: stop agent processes no module routes to any more (macOS `pruneACPBackends`).
       if (this.platformInfo.supportsAcp) void this.platform.acpPrune(activeAcpTargets(settings)).catch(() => undefined);
     }
+    const access = bridgeAccessKey(settings);
+    if (access !== this.lastBridgeAccess) {
+      this.lastBridgeAccess = access;
+      this.scheduleBridgeRestart();
+    }
     this.changed();
   }
 
@@ -329,33 +356,80 @@ export class AiController {
     return this.bridgeServer;
   }
 
-  /** Desktop: starts the bridge with the saved port / LAN choice and the token kept in the keychain. */
-  async startBridgeServer(): Promise<BridgeStatusDto | null> {
-    if (!this.platformInfo.supportsBridgeServer) return null;
-    const { port, lan } = this.settings.settings.bridge;
-    try {
-      const saved = await this.platform.getSecret(BRIDGE_TOKEN_ACCOUNT).catch(() => null);
-      const status = await this.platform.bridgeStart({ port, lan, token: saved || null });
-      if (status.token && status.token !== saved) await this.platform.setSecret(BRIDGE_TOKEN_ACCOUNT, status.token).catch(() => undefined);
-      this.bridgeServer = status;
-      this.store.toast(copy.toasts.bridgeStarted(status.localUrl ?? status.bindAddress ?? ''), 'success');
-    } catch (error) {
-      this.store.toast(copy.settings.bridge.connectionFailed(errorMessage(error).split('\n')[0]), 'error', 6000);
-    }
-    this.changed();
-    return this.bridgeServer;
+  private runBridgeWork(work: () => Promise<void>): Promise<BridgeStatusDto | null> {
+    if (!this.platformInfo.supportsBridgeServer) return Promise.resolve(null);
+    const done = this.bridgeWork.then(work).then(
+      () => undefined,
+      (error) => {
+        this.store.toast(copy.settings.bridge.connectionFailed(errorMessage(error).split('\n')[0]), 'error', 6000);
+      },
+    );
+    this.bridgeWork = done;
+    return done.then(() => {
+      this.changed();
+      return this.bridgeServer;
+    });
   }
 
-  async stopBridgeServer(): Promise<BridgeStatusDto | null> {
-    if (!this.platformInfo.supportsBridgeServer) return null;
-    try {
+  private async launchBridge(server: Pick<BridgeStartRequest, 'port' | 'lan' | 'token'>): Promise<BridgeStatusDto> {
+    const settings = this.settings.settings;
+    const access = bridgeAccessKey(settings);
+    const status = await this.platform.bridgeStart({
+      ...server,
+      allowedTargets: configuredAcpTargets(settings),
+      allowPrivateOpenai: server.lan ? settings.bridge.allowPrivateOpenai : null,
+    });
+    this.bridgeServer = status;
+    this.bridgeServerAccess = access;
+    return status;
+  }
+
+  /** Desktop: starts the bridge with the saved port / LAN choice and the token kept in the keychain. */
+  startBridgeServer(): Promise<BridgeStatusDto | null> {
+    return this.runBridgeWork(async () => {
+      const { port, lan } = this.settings.settings.bridge;
+      const saved = await this.platform.getSecret(BRIDGE_TOKEN_ACCOUNT).catch(() => null);
+      const status = await this.launchBridge({ port, lan, token: saved || null });
+      if (status.token && status.token !== saved) await this.platform.setSecret(BRIDGE_TOKEN_ACCOUNT, status.token).catch(() => undefined);
+      this.store.toast(copy.toasts.bridgeStarted(status.localUrl ?? status.bindAddress ?? ''), 'success');
+    });
+  }
+
+  stopBridgeServer(): Promise<BridgeStatusDto | null> {
+    return this.runBridgeWork(async () => {
       this.bridgeServer = await this.platform.bridgeStop();
+      this.bridgeServerAccess = null;
       this.store.toast(copy.toasts.bridgeStopped, 'info');
+    });
+  }
+
+  /**
+   * The running Bridge only knows the agent commands and the private-network rule it was started
+   * with: once 设置 changes them (typing settles first), it restarts on the same address and token.
+   */
+  private scheduleBridgeRestart(): void {
+    if (!this.platformInfo.supportsBridgeServer) return;
+    if (this.bridgeRestartTimer) clearTimeout(this.bridgeRestartTimer);
+    this.bridgeRestartTimer = setTimeout(() => {
+      this.bridgeRestartTimer = null;
+      void this.runBridgeWork(() => this.restartBridge());
+    }, this.bridgeRestartDelay);
+  }
+
+  private async restartBridge(): Promise<void> {
+    // Unknown after a page reload: the server lives in the desktop process.
+    if (!this.bridgeServer) this.bridgeServer = await this.platform.bridgeStatus().catch(() => null);
+    const running = this.bridgeServer;
+    if (!running?.running || this.bridgeServerAccess === bridgeAccessKey(this.settings.settings)) return;
+    const token = running.token || (await this.platform.getSecret(BRIDGE_TOKEN_ACCOUNT).catch(() => null)) || null;
+    const port = portOfUrl(running.localUrl) ?? this.settings.settings.bridge.port;
+    try {
+      await this.launchBridge({ port, lan: running.lanEnabled, token });
     } catch (error) {
-      this.store.toast(copy.settings.bridge.connectionFailed(errorMessage(error).split('\n')[0]), 'error', 6000);
+      // The old server is gone either way; show what is true now.
+      this.bridgeServer = await this.platform.bridgeStatus().catch(() => ({ running: false, lanUrls: [], lanEnabled: false }));
+      throw error;
     }
-    this.changed();
-    return this.bridgeServer;
   }
 
   /**
@@ -622,8 +696,15 @@ export class AiController {
       const path = this.store.filePath;
       if (path && this.platformInfo.supportsNativeFiles && result.markdown.trim()) {
         try {
-          const saved = await this.platform.saveSiblingMarkdown(path, result.markdown);
+          // The transcript of the last run is updated in place; attached material is never touched.
+          const previous = loadTranscriptRecord(this.storage, path);
+          const saved = await this.platform.saveSiblingMarkdown(path, result.markdown, {
+            avoidPaths: this.attachedReferencePaths(),
+            previousPath: previous?.path ?? null,
+            previousSha256: previous?.sha256 ?? null,
+          });
           savedTo = saved.path;
+          if (saved.path && saved.sha256) saveTranscriptRecord(this.storage, path, { path: saved.path, sha256: saved.sha256 });
           this.store.toast(copy.toasts.markdownSavedSibling(saved.name || fileNameOfPath(saved.path)), 'success');
         } catch (error) {
           this.store.toast(copy.toasts.aiRequestFailed(errorMessage(error).split('\n')[0]), 'error', 6000);
@@ -639,6 +720,13 @@ export class AiController {
     } finally {
       this.endJob(signal);
     }
+  }
+
+  /** Where the attached references are on disk: as resolved here, and as recorded in the document. */
+  private attachedReferencePaths(): string[] {
+    const { items, boardPath } = this.referenceStore.snapshot();
+    const paths = items.flatMap((item) => [item.localPath, boardJoined(boardPath, item.path) ?? item.path]);
+    return [...new Set(paths.filter((p): p is string => typeof p === 'string' && p.trim() !== ''))];
   }
 
   closeDocumentResult(): void {
@@ -909,13 +997,14 @@ export class AiController {
   }
 
   /**
-   * `referenceStore` → `store.context` (saved in `.sumink`). Reader position / panel changes are
-   * saved without flagging the file as edited; attaching or removing references does flag it.
+   * `referenceStore` → `store.context` (saved in `.sumink`). Attaching, removing or moving references
+   * (or new content in one) flags the file as edited. Reader position, panel state and what was only
+   * read out of the files (outline, page and character counts) are saved without flagging it.
    */
   private syncContext(): void {
     const next = this.referenceStore.toContextRecord() ?? null;
     const previous = this.store.context;
-    const materialChange = JSON.stringify([previous?.roots ?? [], previous?.items ?? []]) !== JSON.stringify([next?.roots ?? [], next?.items ?? []]);
+    const materialChange = attachedMaterial(previous) !== attachedMaterial(next);
     if (materialChange) this.checker.referencesDidChange();
     this.store.setContext(next, { markDirty: materialChange });
   }
@@ -1071,6 +1160,31 @@ export class AiController {
 function bridgeKey(settings: AISettings): string {
   const b = settings.bridge;
   return JSON.stringify([b.enabled, b.url.trim(), b.token.trim(), b.routeOpenAi]);
+}
+
+/** The attached files and folders themselves, without what is derived from reading them. */
+function attachedMaterial(context: BoardContextRecord | null): string {
+  return JSON.stringify([
+    (context?.roots ?? []).map((r) => [r.id, r.kind, r.path, r.name]),
+    (context?.items ?? []).map((i) => [i.id, i.kind, i.sourceKind, i.path, i.relativePath, i.sha256, i.size, i.name]),
+  ]);
+}
+
+/**
+ * What the desktop's Bridge lets paired devices do: the agent commands (as a set) and, when open to
+ * the LAN, private OpenAI-compatible hosts. A change means the running server must restart.
+ */
+function bridgeAccessKey(settings: AISettings): string {
+  const targets = configuredAcpTargets(settings).map((t) => JSON.stringify([t.command, t.arguments]));
+  return JSON.stringify([targets.sort(), settings.bridge.allowPrivateOpenai]);
+}
+
+function portOfUrl(url: string | null | undefined): number | null {
+  try {
+    return url ? Number(new URL(url).port) || null : null;
+  } catch {
+    return null;
+  }
 }
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());

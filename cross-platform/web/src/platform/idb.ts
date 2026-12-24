@@ -27,10 +27,19 @@ export function openSuminkDb(factory: IDBFactory = indexedDB): Promise<IDBDataba
     };
     req.onsuccess = () => {
       const db = req.result;
+      const forget = () => {
+        if (shared === opening) shared = null;
+      };
       // Another tab upgrading: close so it is not blocked; the next call re-opens.
       db.onversionchange = () => {
         db.close();
-        if (shared === opening) shared = null;
+        forget();
+      };
+      // Closed by the browser (storage cleared, its database process gone): re-open next time.
+      db.onclose = forget;
+      // Aborted transactions bubble up here too; those leave the connection usable.
+      db.onabort = (event) => {
+        if (event.target === db) forget();
       };
       resolve(db);
     };

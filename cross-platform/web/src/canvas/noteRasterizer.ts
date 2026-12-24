@@ -32,8 +32,9 @@ export const NOTE_STYLE = {
   text: '#1f2433',
   math: '#4c3d99',
   rule: '#e4defc',
-  fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
-  monoFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+  // Single quotes: these also go into `style="…"` attributes, which a double quote would end.
+  fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif",
+  monoFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
 } as const;
 
 const DEFAULT_SCALE = 2;
@@ -426,17 +427,31 @@ function mathFor(engine: Pick<InkEngineApi, 'latexToMathMl'>): LatexToMathMl {
   return fn;
 }
 
-function cardHtml(note: PinnedNoteRecord, engine: Pick<InkEngineApi, 'latexToMathMl'>): string {
+/** Control characters no XML document may contain (one of them would make the whole SVG unreadable). */
+// eslint-disable-next-line no-control-regex
+const XML_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g;
+
+/** The note card as HTML; its own tags and attributes are also valid XML. */
+export function cardHtml(note: PinnedNoteRecord, engine: Pick<InkEngineApi, 'latexToMathMl'>): string {
   const s = NOTE_STYLE;
-  const title = escapeHtml((note.title.trim() || 'AI 便签').replace(/\s+/g, ' '));
+  const markdown = note.markdown.replace(XML_FORBIDDEN, '');
+  const title = escapeHtml((note.title.replace(XML_FORBIDDEN, '').trim() || 'AI 便签').replace(/\s+/g, ' '));
   const body = note.collapsed
-    ? `<p style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(noteSummary(note.markdown))}</p>`
-    : renderMarkdownMath(note.markdown, mathFor(engine));
+    ? `<p style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(noteSummary(markdown))}</p>`
+    : renderMarkdownMath(markdown, mathFor(engine));
   return (
     `<div style="box-sizing:border-box;width:${note.width}px;background:${s.background};border:1px solid ${s.border};border-radius:${s.radius}px;overflow:hidden;font-family:${s.fontFamily};color:${s.text};font-size:${s.fontSize}px;line-height:1.55;">` +
     `<div style="box-sizing:border-box;height:${s.headerHeight}px;line-height:${s.headerHeight}px;padding:0 ${s.padding}px;background:${s.headerBackground};color:${s.title};font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">✦ ${title}</div>` +
     `<div data-note-body="" style="box-sizing:border-box;padding:${s.padding}px;word-break:break-word;">${body}</div>` +
     `</div>`
+  );
+}
+
+/** The SVG picture of a serialized (XHTML) card. */
+export function cardSvg(xhtml: string, width: number, height: number): string {
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<foreignObject x="0" y="0" width="${width}" height="${height}">${xhtml}</foreignObject></svg>`
   );
 }
 
@@ -474,10 +489,7 @@ async function rasterizeSvg(
   card.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
   const xhtml = new XMLSerializer().serializeToString(card);
   const width = Math.ceil(note.width);
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
-    `<foreignObject x="0" y="0" width="${width}" height="${height}">${xhtml}</foreignObject></svg>`;
-  const image = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+  const image = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(cardSvg(xhtml, width, height)));
   const canvas = (createCanvas ?? defaultCanvas)(Math.ceil(width * scale), Math.ceil(height * scale));
   const ctx = canvas?.getContext('2d');
   if (!canvas || !ctx) throw new Error('no canvas');

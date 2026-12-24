@@ -31,6 +31,7 @@ import type { PlatformAdapter, PlatformInfo } from '../platform/types';
 import { copy } from '../ui/copy';
 import { AcpBackend, bridgeAcpTransport, nativeAcpTransport, type AcpTransport } from './acp';
 import { BridgeClient, normalizeBridgeUrl } from './bridgeClient';
+import { runCancellable } from './cancellable';
 import { OpenAICompatibleClient, type ChatContentPart, type ChatStepMessage, type FetchFn, type OpenAiEnvelopeTransport } from './openai';
 import { buildAskSystemPrompt, buildAskUserPrompt, buildReferenceContextPrompt, pageCaption } from './prompts';
 import type { AiImageRenderer, RenderedImage } from './render';
@@ -214,7 +215,17 @@ export class AITranscriber implements AutoCheckService {
   /** CORS-free OpenAI route: Tauri IPC, or the Bridge when it forwards OpenAI; null = `fetch`. */
   private openAiEnvelope(): { key: string; transport: OpenAiEnvelopeTransport } | null {
     const platform = this.platform;
-    if (this.platformInfo.runtime === 'tauri' && platform) return { key: 'ipc', transport: (request) => platform.openAiRequest(request) };
+    if (this.platformInfo.runtime === 'tauri' && platform) {
+      return {
+        key: 'ipc',
+        transport: (request, signal) =>
+          runCancellable(
+            (requestId) => platform.openAiRequest(request, undefined, requestId),
+            (requestId) => platform.openAiCancel(requestId),
+            signal,
+          ),
+      };
+    }
     const bridge = this.settings().bridge;
     const client = bridge.routeOpenAi ? this.bridgeClient() : null;
     if (client) return { key: 'bridge:' + this.bridge!.key, transport: (request, signal) => client.openAiProxy(request, signal) };

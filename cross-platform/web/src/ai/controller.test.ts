@@ -7,7 +7,7 @@ import { CONFIG_KEY } from './settings';
 import { fakeRenderer, testEngine } from './testHarness';
 import type { FetchFn } from './openai';
 import { createWebAdapter } from '../platform/webAdapter';
-import type { AcpPresetDto, BridgeStartRequest, PlatformAdapter, PlatformInfo, ReferenceFileDto, ReferenceScanResult } from '../platform/types';
+import type { AcpPresetDto, BridgeStartRequest, BridgeStatusDto, PlatformAdapter, PlatformInfo, ReferenceFileDto, ReferenceScanResult, SaveSiblingMarkdownOptions } from '../platform/types';
 import type { BoardContextRecord } from '../wasm/contract';
 import { MemoryAuthorizationRegistry, ReferenceStore, type ReferencePlatform } from './referenceStore';
 import { copy } from '../ui/copy';
@@ -173,7 +173,7 @@ describe('AiController', () => {
     const t = setup(async () => reply(''), { adapter, info });
     t.ai.settings.updateBridge({ port: 18421, lan: true });
     await t.ai.startBridgeServer();
-    expect(starts[0]).toEqual({ port: 18421, lan: true, token: null });
+    expect(starts[0]).toEqual({ port: 18421, lan: true, token: null, allowedTargets: [], allowPrivateOpenai: false });
     expect(secrets.get('bridge:token')).toBe('f'.repeat(64));
     expect(t.ai.snapshot().bridgeServer?.running).toBe(true);
     await t.ai.stopBridgeServer();
@@ -562,6 +562,217 @@ function fakeCanvas() {
   const ctx = new Proxy({}, { get: (_t, key) => (key === 'canvas' ? undefined : () => undefined), set: () => true });
   return { width: 0, height: 0, getContext: () => ctx as never, toDataURL: () => 'data:image/png;base64,UE5H' };
 }
+
+describe('AiController: the Markdown written beside a board', () => {
+  const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: false, supportsKeychain: false, supportsBridgeServer: false, supportsNativeFiles: true };
+
+  function desktop(files: Record<string, string> = {}) {
+    const saves: Array<{ boardPath: string; options: SaveSiblingMarkdownOptions | undefined }> = [];
+    const t = askSetup({
+      info,
+      files,
+      adapter: {
+        openAiRequest: async () => ({ status: 200, contentType: 'application/json', body: JSON.stringify({ choices: [{ message: { content: '# 笔记' } }] }) }),
+        saveSiblingMarkdown: async (boardPath, _content, options) => {
+          saves.push({ boardPath, options });
+          return { path: `${boardPath}.${saves.length}.md`, name: 'x.md', sha256: `sha-${saves.length}` };
+        },
+      },
+    });
+    t.ink(10);
+    return { ...t, saves };
+  }
+
+  it('is updated in place next time: its path and hash are remembered per board', async () => {
+    const t = desktop();
+    t.store.markFileSaved('a', null, '/w/a.sumink');
+    await t.ai.convertDocument();
+    await t.ai.convertDocument();
+    t.store.markFileSaved('b', null, '/w/b.sumink');
+    await t.ai.convertDocument();
+    expect(t.saves).toEqual([
+      { boardPath: '/w/a.sumink', options: { avoidPaths: [], previousPath: null, previousSha256: null } },
+      { boardPath: '/w/a.sumink', options: { avoidPaths: [], previousPath: '/w/a.sumink.1.md', previousSha256: 'sha-1' } },
+      { boardPath: '/w/b.sumink', options: { avoidPaths: [], previousPath: null, previousSha256: null } },
+    ]);
+  });
+
+  it('never lands on an attached reference, however its path was recorded', async () => {
+    const t = desktop({ '/w/a.md': '# 参考', '/other/b.md': '# 参考' });
+    t.store.markFileSaved('a', null, '/w/a.sumink');
+    await t.ai.attachReferenceFiles({ files: [fileDto('/w/a.md', '# 参考'), fileDto('/other/b.md', '# 参考')], truncated: false, skippedCount: 0, skipped: [] });
+    await t.ai.convertDocument();
+    expect([...t.saves[0].options!.avoidPaths!].sort()).toEqual(['/other/b.md', '/w/a.md']);
+  });
+
+  it('a reference not found on this device is protected where the document says it is', async () => {
+    const t = desktop();
+    const source = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    source.setContext({ roots: [{ id: 'root_1', kind: 'file', name: 'a.md', path: 'a.md' }], items: [{ id: 'ref_1', name: 'a.md', kind: 'markdown', sourceKind: 'file', path: 'a.md' }] });
+    t.store.loadJson(source.serialize(), 'a', null, false, '/w/a.sumink');
+    t.ink(10);
+    await settle();
+    await t.ai.convertDocument();
+    expect(t.saves[0].options!.avoidPaths).toEqual(['/w/a.md']);
+  });
+});
+
+describe('AiController: the desktop Bridge follows 设置', () => {
+  const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: true, supportsKeychain: true, supportsBridgeServer: true, supportsNativeFiles: true };
+  const wait = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function desktop(options: { running?: BridgeStatusDto } = {}) {
+    const starts: BridgeStartRequest[] = [];
+    const secrets = new Map<string, string>();
+    const state = { status: options.running ?? ({ running: false, lanUrls: [], lanEnabled: false } as BridgeStatusDto), fail: false };
+    const adapter: PlatformAdapter = {
+      ...createWebAdapter({ storage: null }),
+      acpPresets: async () => [],
+      acpPrune: async () => undefined,
+      getSecret: async (a) => secrets.get(a) ?? null,
+      setSecret: async (a, s) => void secrets.set(a, s),
+      deleteSecret: async (a) => void secrets.delete(a),
+      bridgeStatus: async () => state.status,
+      bridgeStart: async (request) => {
+        starts.push(request);
+        if (state.fail) {
+          state.status = { running: false, lanUrls: [], lanEnabled: false };
+          throw 'address already in use';
+        }
+        state.status = { running: true, localUrl: `http://127.0.0.1:${request.port}`, lanUrls: [], lanEnabled: request.lan, token: request.token ?? 'T' };
+        return state.status;
+      },
+      bridgeStop: async () => (state.status = { running: false, lanUrls: [], lanEnabled: false }),
+    };
+    const store = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    const ai = new AiController({ store, images: new ImageCache(), storage: new MemoryKV(), renderer: fakeRenderer(), platform: adapter, platformInfo: info, bridgeRestartDelay: 5 });
+    const agent = (command: string) => ai.settings.updateProvider('acp.antigravity', { command });
+    return { ai, store, starts, state, agent };
+  }
+
+  const commands = (request: BridgeStartRequest) => request.allowedTargets!.map((t) => t.command);
+
+  it('only runs the configured agents; the private-host rule is sent for a LAN server only', async () => {
+    const t = desktop();
+    await t.ai.startBridgeServer();
+    expect(t.starts[0]).toMatchObject({ lan: false, allowPrivateOpenai: null });
+    expect(commands(t.starts[0])).toEqual(['agy', 'npx', 'npx']);
+    t.ai.settings.updateBridge({ lan: true });
+    await t.ai.startBridgeServer();
+    expect(t.starts[1]).toMatchObject({ lan: true, allowPrivateOpenai: false });
+    t.ai.settings.updateBridge({ allowPrivateOpenai: true });
+    await wait();
+    expect(t.starts[2]).toMatchObject({ lan: true, allowPrivateOpenai: true, token: 'T' });
+  });
+
+  it('a changed agent command restarts the running server once, on the same port, LAN choice and token', async () => {
+    const t = desktop();
+    t.ai.settings.updateBridge({ port: 18500, lan: true });
+    await t.ai.startBridgeServer();
+    t.ai.settings.updateBridge({ port: 18600, lan: false }); // applies when the user starts it again
+    for (const typed of ['/o', '/opt', '/opt/agy']) t.agent(typed);
+    await wait();
+    expect(t.starts).toHaveLength(2);
+    expect(t.starts[1]).toMatchObject({ port: 18500, lan: true, token: 'T' });
+    expect(commands(t.starts[1])).toContain('/opt/agy');
+    expect(t.ai.snapshot().bridgeServer?.running).toBe(true);
+  });
+
+  it('leaves the server alone when nothing it was told changed', async () => {
+    const t = desktop();
+    await t.ai.startBridgeServer();
+    t.ai.settings.updateProvider('acp.antigravity', { name: 'Renamed' });
+    t.ai.settings.updateRoute('check', { model: 'other' });
+    t.agent('other');
+    t.agent('agy'); // changed back before the restart
+    await wait();
+    expect(t.starts).toHaveLength(1);
+  });
+
+  it('never starts a server that is not running', async () => {
+    const t = desktop();
+    t.agent('/opt/agy');
+    await wait();
+    expect(t.starts).toEqual([]);
+    await t.ai.startBridgeServer();
+    await t.ai.stopBridgeServer();
+    t.agent('/opt/agy2');
+    await wait();
+    expect(t.starts).toHaveLength(1);
+  });
+
+  it('updates a server that kept running while the page was reloaded', async () => {
+    const t = desktop({ running: { running: true, localUrl: 'http://127.0.0.1:18777', lanUrls: [], lanEnabled: false, token: 'kept' } });
+    t.agent('/opt/agy');
+    await wait();
+    expect(t.starts).toHaveLength(1);
+    expect(t.starts[0]).toMatchObject({ port: 18777, lan: false, token: 'kept' });
+  });
+
+  it('a restart that fails says so and shows the server as stopped', async () => {
+    const t = desktop();
+    await t.ai.startBridgeServer();
+    t.state.fail = true;
+    t.agent('/opt/agy');
+    await wait();
+    expect(t.store.toasts.at(-1)).toMatchObject({ tone: 'error', message: copy.settings.bridge.connectionFailed('address already in use') });
+    expect(t.ai.snapshot().bridgeServer?.running).toBe(false);
+  });
+});
+
+describe('AiController: keychain trouble', () => {
+  it('is shown once per kind while the message is up', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const denied = () => Promise.reject(new Error('denied'));
+    const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: false, supportsKeychain: true, supportsBridgeServer: false, supportsNativeFiles: true };
+    const t = askSetup({ info, adapter: { getSecret: denied, setSecret: denied, deleteSecret: denied } });
+    await t.ai.settings.apiKey('openai-default');
+    await t.ai.settings.apiKey('openai-default');
+    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.secretReadFailed]);
+    t.ai.settings.updateProvider('openai-default', { apiKey: 'sk-1' });
+    await t.ai.settings.flushSecrets();
+    await t.ai.settings.flushSecrets();
+    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.secretReadFailed, copy.toasts.secretWriteFailed]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe('AiController: what counts as a change to the references', () => {
+  it('reading outlines and page counts of attached files does not mark the board as edited', async () => {
+    const t = askSetup({ files: { '/docs/notes.md': '# 第一章\n正文' } });
+    t.store.markFileSaved('a', null, '/docs/a.sumink');
+    let changed = 0;
+    const original = t.ai.checker.referencesDidChange.bind(t.ai.checker);
+    t.ai.checker.referencesDidChange = () => {
+      changed += 1;
+      original();
+    };
+    const context = (extra: object): BoardContextRecord => ({
+      roots: [{ id: 'root_1', kind: 'file', name: 'notes.md', path: '/docs/notes.md' }],
+      items: [{ id: 'ref_1', name: 'notes.md', kind: 'markdown', sourceKind: 'file', path: '/docs/notes.md', sha256: 'recorded', ...extra }],
+    });
+    const source = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    source.setContext(context({}));
+    t.store.loadJson(source.serialize(), 'a', null, false, '/docs/a.sumink');
+    await settle(12);
+    const items = () => t.store.context?.items ?? [];
+    // What reading a file does to its entry (`ensureLoaded`), without a PDF engine.
+    const patch = (found: object) => (t.referenceStore as unknown as { patchItem(id: string, patch: object): void }).patchItem('ref_1', found);
+    changed = 0;
+    patch({ outline: [{ title: '第一章', page: 1 }], pageCount: 9 });
+    expect(items()[0]).toMatchObject({ outline: [{ title: '第一章' }], pageCount: 9 });
+    expect(t.store.fileDirty).toBe(false);
+    expect(changed).toBe(0);
+    // New content, another place or another file does count.
+    patch({ sha256: 'edited' });
+    expect(changed).toBe(1);
+    expect(t.store.fileDirty).toBe(true);
+    t.store.markFileSaved('a', null, '/docs/a.sumink');
+    t.referenceStore.removeItem('ref_1');
+    expect(changed).toBe(2);
+    expect(t.store.fileDirty).toBe(true);
+  });
+});
 
 describe('copyText (复制 buttons)', () => {
   function clipboardSetup(writeClipboardText: (text: string) => Promise<void>) {

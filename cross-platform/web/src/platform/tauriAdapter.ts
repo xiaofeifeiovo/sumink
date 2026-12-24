@@ -28,6 +28,7 @@ import {
   type AcpPresetDto,
   type AcpSendRequest,
   type AcpTargetRequest,
+  BEFORE_QUIT_EVENT,
   type BridgeStartRequest,
   type BridgeStatusDto,
   type MenuAction,
@@ -41,6 +42,8 @@ import {
   type SaveBinaryOptions,
   type SaveBoardOptions,
   type SavedFile,
+  type SavedSiblingMarkdown,
+  type SaveSiblingMarkdownOptions,
   type SaveTextOptions,
 } from './types';
 
@@ -103,7 +106,16 @@ export const NATIVE_DRAG_EVENTS = {
 
 type DragPayload = { paths?: unknown; position?: { x?: unknown; y?: unknown } } | null | undefined;
 
-/** Physical-pixel drag position → CSS pixels of the webview. */
+/**
+ * Tauri labels every drag position "physical", but wry passes on whatever the OS view reports:
+ * AppKit points on macOS and GTK widget coordinates on Linux are already logical pixels (= CSS
+ * pixels); only WebView2 reports device pixels.
+ */
+export function dragPositionScale(os: PlatformInfo['os'], devicePixelRatio: number): number {
+  return os === 'windows' ? devicePixelRatio : 1;
+}
+
+/** Drag position (in units of `1 / scale` CSS pixels) → CSS pixels of the webview. */
 function cssPosition(payload: DragPayload, scale: number): { x: number; y: number } {
   const x = Number(payload?.position?.x);
   const y = Number(payload?.position?.y);
@@ -161,6 +173,10 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
   };
   const keychain = async () => (await info()).supportsKeychain;
   const nativeFiles = async () => (await info()).supportsNativeFiles;
+  /** `sumink://…` listeners still being registered (`takePendingOpenFiles` waits for them). */
+  const pendingListeners = new Set<Promise<void>>();
+  /** IPC arguments of a call that can be cancelled by `requestId` (sent beside `request`). */
+  const cancellable = (request: object, requestId?: string): Record<string, unknown> => (requestId ? { request, requestId } : { request });
   const pixelRatio = options.devicePixelRatio ?? (() => (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
   const toBytes = (value: number[] | Uint8Array | null): Uint8Array | null =>
     value === null || value === undefined ? null : value instanceof Uint8Array ? value : Uint8Array.from(value);
@@ -181,14 +197,19 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
       await ipc.invoke<void>('keychain_delete', { account });
     },
 
-    openAiRequest: (request: OpenAiProxyRequest) => ipc.invoke<OpenAiProxyResponse>('openai_http_request', { request }),
+    openAiRequest: (request: OpenAiProxyRequest, _fetchFn, requestId) =>
+      ipc.invoke<OpenAiProxyResponse>('openai_http_request', cancellable(request, requestId)),
+    openAiCancel: (requestId: string) => ipc.invoke<void>('openai_cancel', { requestId }),
 
     acpPresets: () => ipc.invoke<AcpPresetDto[]>('acp_presets'),
-    acpCatalog: (request: AcpTargetRequest) => ipc.invoke<AcpModelCatalog>('acp_catalog', { request }),
-    acpSend: (request: AcpSendRequest) => ipc.invoke<string>('acp_send', { request }),
-    acpConversationOpen: (request: AcpConversationOpenRequest) => ipc.invoke<string>('acp_conversation_open', { request }),
-    acpConversationSend: (request: AcpConversationSendRequest) => ipc.invoke<string>('acp_conversation_send', { request }),
+    acpCatalog: (request: AcpTargetRequest, requestId) => ipc.invoke<AcpModelCatalog>('acp_catalog', cancellable(request, requestId)),
+    acpSend: (request: AcpSendRequest, requestId) => ipc.invoke<string>('acp_send', cancellable(request, requestId)),
+    acpConversationOpen: (request: AcpConversationOpenRequest, requestId) =>
+      ipc.invoke<string>('acp_conversation_open', cancellable(request, requestId)),
+    acpConversationSend: (request: AcpConversationSendRequest, requestId) =>
+      ipc.invoke<string>('acp_conversation_send', cancellable(request, requestId)),
     acpConversationClose: (conversationId: string) => ipc.invoke<void>('acp_conversation_close', { conversationId }),
+    acpCancel: (requestId: string) => ipc.invoke<void>('acp_cancel', { requestId }),
     acpPrune: (active: AcpTargetRequest[]) => ipc.invoke<void>('acp_prune', { active }),
 
     bridgeStatus: () => ipc.invoke<BridgeStatusDto>('bridge_status'),
@@ -212,7 +233,15 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
         content: opts.content,
       });
     },
-    saveSiblingMarkdown: (boardPath: string, content: string) => ipc.invoke<SavedFile>('file_save_sibling_markdown', { boardPath, content }),
+    saveSiblingMarkdown: (boardPath: string, content: string, opts: SaveSiblingMarkdownOptions = {}) =>
+      ipc.invoke<SavedSiblingMarkdown>('file_save_sibling_markdown', {
+        boardPath,
+        content,
+        avoidPaths: opts.avoidPaths ?? [],
+        previousPath: opts.previousPath ?? null,
+        previousSha256: opts.previousSha256 ?? null,
+        overwrite: opts.overwrite ?? false,
+      }),
     async saveTextFile(opts: SaveTextOptions) {
       if (!(await nativeFiles())) return web.saveTextFile(opts);
       return ipc.invoke<SavedFile | null>('file_save_text', {
@@ -235,16 +264,25 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
     async exportPdfNative(boardJson: string, options?: PdfExportOptions) {
       return toBytes(await ipc.invoke<number[] | null>('export_pdf_native', { boardJson, options: options ?? null }));
     },
-    takePendingOpenFiles: () => ipc.invoke<string[]>('take_pending_open_files'),
+    async takePendingOpenFiles() {
+      // The app starts sending window events (open-file, before-quit) once this command was called.
+      await Promise.all(pendingListeners);
+      return ipc.invoke<string[]>('take_pending_open_files');
+    },
+    confirmQuitReady: () => ipc.invoke<void>('confirm_quit_ready'),
 
     subscribeEvents(handlers: PlatformEventHandlers) {
       let disposed = false;
       const unlisteners: Array<() => void> = [];
-      const add = (pending: Promise<() => void>) =>
-        pending.then(
-          (off) => (disposed ? off() : unlisteners.push(off)),
-          (error) => console.warn('[sumink] tauri listen failed', error),
-        );
+      const add = (pending: Promise<() => void>) => {
+        const registered: Promise<void> = pending
+          .then(
+            (off) => (disposed ? off() : void unlisteners.push(off)),
+            (error) => console.warn('[sumink] tauri listen failed', error),
+          )
+          .finally(() => pendingListeners.delete(registered));
+        pendingListeners.add(registered);
+      };
       if (handlers.openFile) {
         const onOpen = handlers.openFile;
         add(ipc.listen<{ path?: unknown }>(OPEN_FILE_EVENT, (payload) => typeof payload?.path === 'string' && onOpen(payload.path)));
@@ -252,6 +290,10 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
       if (handlers.menuAction) {
         const onMenu = handlers.menuAction;
         add(ipc.listen<{ action?: unknown }>(MENU_ACTION_EVENT, (payload) => isMenuAction(payload?.action) && onMenu(payload.action)));
+      }
+      if (handlers.beforeQuit) {
+        const onQuit = handlers.beforeQuit;
+        add(ipc.listen<unknown>(BEFORE_QUIT_EVENT, () => onQuit()));
       }
       return () => {
         disposed = true;
@@ -307,20 +349,29 @@ export function createTauriAdapter(options: TauriAdapterOptions): PlatformAdapte
     subscribeNativeDrop(handler: (event: NativeDropEvent) => void) {
       let disposed = false;
       const unlisteners: Array<() => void> = [];
-      const add = <T>(event: string, map: (payload: T) => NativeDropEvent | null) =>
-        ipc
-          .listen<T>(event, (payload) => {
-            const mapped = map(payload);
-            if (mapped && !disposed) handler(mapped);
-          })
-          .then(
-            (off) => (disposed ? off() : unlisteners.push(off)),
-            (error) => console.warn('[sumink] tauri drag-drop listen failed', error),
-          );
-      add<DragPayload>(NATIVE_DRAG_EVENTS.enter, (p) => ({ type: 'enter', paths: stringPaths(p), position: cssPosition(p, pixelRatio()) }));
-      add<DragPayload>(NATIVE_DRAG_EVENTS.over, (p) => ({ type: 'over', position: cssPosition(p, pixelRatio()) }));
-      add<DragPayload>(NATIVE_DRAG_EVENTS.drop, (p) => ({ type: 'drop', paths: stringPaths(p), position: cssPosition(p, pixelRatio()) }));
-      add<DragPayload>(NATIVE_DRAG_EVENTS.leave, () => ({ type: 'leave' }));
+      // What a drag position means depends on the OS, so it is known before the first event arrives.
+      const os = info().then(
+        (value) => value.os,
+        (): PlatformInfo['os'] => 'web',
+      );
+      const add = async <T>(event: string, map: (payload: T, position: { x: number; y: number }) => NativeDropEvent) => {
+        try {
+          const platformOs = await os;
+          if (disposed) return;
+          const off = await ipc.listen<T>(event, (payload) => {
+            const position = cssPosition(payload as DragPayload, dragPositionScale(platformOs, pixelRatio()));
+            if (!disposed) handler(map(payload, position));
+          });
+          if (disposed) off();
+          else unlisteners.push(off);
+        } catch (error) {
+          console.warn('[sumink] tauri drag-drop listen failed', error);
+        }
+      };
+      void add<DragPayload>(NATIVE_DRAG_EVENTS.enter, (p, position) => ({ type: 'enter', paths: stringPaths(p), position }));
+      void add<DragPayload>(NATIVE_DRAG_EVENTS.over, (_p, position) => ({ type: 'over', position }));
+      void add<DragPayload>(NATIVE_DRAG_EVENTS.drop, (p, position) => ({ type: 'drop', paths: stringPaths(p), position }));
+      void add<DragPayload>(NATIVE_DRAG_EVENTS.leave, () => ({ type: 'leave' }));
       return () => {
         disposed = true;
         unlisteners.splice(0).forEach((off) => off());

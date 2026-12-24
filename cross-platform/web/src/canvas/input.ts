@@ -77,6 +77,49 @@ export function isTextInputTarget(target: EventTarget | null): boolean {
   return !['button', 'checkbox', 'radio', 'range', 'color', 'submit', 'reset', 'file'].includes(type);
 }
 
+const INTERACTIVE_SELECTOR = [
+  'button',
+  'a[href]',
+  'summary',
+  'select',
+  'input',
+  'textarea',
+  ...['button', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'switch', 'radio', 'tab', 'option', 'link'].map((r) => `[role="${r}"]`),
+].join(',');
+
+/** A focused control that the browser activates with Space (a button, menu item, checkbox…). */
+export function isInteractiveTarget(target: EventTarget | null): boolean {
+  const closest = (target as Element | null)?.closest;
+  return typeof closest === 'function' && closest.call(target, INTERACTIVE_SELECTOR) !== null;
+}
+
+/** The control got its focus from a mouse click or tap, not from the keyboard. */
+function isPointerFocused(target: EventTarget | null): boolean {
+  try {
+    return (target as Element).matches(':focus-visible') === false;
+  } catch {
+    return false;
+  }
+}
+
+type KeyLike = Pick<KeyboardEvent, 'key' | 'code'>;
+
+/**
+ * Shortcut letters follow the layout: the character the key types decides (⌘Z is the key labelled
+ * Z on AZERTY and Dvorak too). Only a key that types no Latin letter (Cyrillic, Greek, an input
+ * method's `Process`…) falls back to its position on a QWERTY keyboard.
+ */
+export function shortcutLetter(e: KeyLike): string | null {
+  if (/^[a-z]$/i.test(e.key)) return e.key.toLowerCase();
+  const match = /^Key([A-Z])$/.exec(e.code);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/** The comma key; its position counts only when it types no ASCII character (`б`, `，`…). */
+export function isCommaShortcut(e: KeyLike): boolean {
+  return e.key === ',' || (e.code === 'Comma' && !/^[\x20-\x7e]$/.test(e.key));
+}
+
 export class InputController {
   private rect: DOMRect;
   private touches = new Map<number, TrackedTouch>();
@@ -234,6 +277,9 @@ export class InputController {
         return;
       }
     }
+    // The palm often lands before the nib: the pen takes over from a touch pan / pinch at once. The
+    // fingers still on the glass are ignored from here on (their pointer is no longer the gesture's).
+    if (e.pointerType === 'pen' && this.gesture && this.activeType === 'touch') this.cancelGesture();
     if (this.gesture) return; // one gesture at a time
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
 
@@ -305,7 +351,8 @@ export class InputController {
       }
       case 'eraser': {
         store.clearSelection();
-        this.gesture = { kind: 'erase', pointerId: e.pointerId, before: store.board, last: p, changed: false };
+        this.gesture = { kind: 'erase', pointerId: e.pointerId, before: store.board, epoch: store.documentEpoch, last: p, changed: false };
+        store.beginLiveGesture();
         this.eraseAlong(p, p);
         break;
       }
@@ -368,8 +415,9 @@ export class InputController {
     if (g.kind === 'draw') {
       g.session.dispose();
       this.renderer.clearLiveWithNextFrame();
-    } else if (g.kind === 'erase' && g.changed) {
-      this.store.setBoardLive(g.before);
+    } else if (g.kind === 'erase') {
+      if (g.changed && g.epoch === this.store.documentEpoch) this.store.setBoardLive(g.before);
+      this.store.endLiveGesture();
     }
     this.gesture = null;
     this.activeType = null;
@@ -511,7 +559,7 @@ export class InputController {
 
   private eraseAlong(a: Point, b: Point): void {
     const g = this.gesture;
-    if (g?.kind !== 'erase') return;
+    if (g?.kind !== 'erase' || g.epoch !== this.store.documentEpoch) return;
     const radius = this.store.prefs.eraserRadius / this.scale;
     const maxInk = this.engine.strokeRadius(1, 4.5) * 4; // generous: covers any preset or loaded width
     const step = eraseStrokes(this.engine, this.store.board.strokes, a, b, radius, maxInk);
@@ -551,7 +599,9 @@ export class InputController {
         break;
       }
       case 'erase':
-        if (g.changed) store.recordUndo(g.before, 'erase');
+        // `before` belongs to the document the eraser started on.
+        if (g.changed && g.epoch === store.documentEpoch) store.recordUndo(g.before, 'erase');
+        store.endLiveGesture();
         break;
       case 'lasso': {
         if (cancelled) break;
@@ -645,58 +695,58 @@ export class InputController {
     const store = this.store;
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
-    const code = e.code;
+    const letter = shortcutLetter(e);
 
     if (mod && !e.altKey) {
-      if (key === 'z' || code === 'KeyZ') {
+      if (letter === 'z') {
         e.preventDefault();
         if (this.gesture) return;
         if (e.shiftKey) store.redo();
         else store.undo();
         return;
       }
-      if ((key === 'y' || code === 'KeyY') && e.ctrlKey && !e.metaKey) {
+      if (letter === 'y' && e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         if (!this.gesture) store.redo();
         return;
       }
-      if (key === 'o' || code === 'KeyO') {
+      if (letter === 'o') {
         e.preventDefault();
         this.commands.openFile();
         return;
       }
-      if (key === 's' || code === 'KeyS') {
+      if (letter === 's') {
         e.preventDefault();
         this.commands.saveFile(e.shiftKey);
         return;
       }
-      if ((key === 'e' || code === 'KeyE') && e.shiftKey) {
+      if (letter === 'e' && e.shiftKey) {
         e.preventDefault();
         this.commands.exportPng();
         return;
       }
-      if ((key === 'p' || code === 'KeyP') && e.shiftKey && this.commands.exportPdf) {
+      if (letter === 'p' && e.shiftKey && this.commands.exportPdf) {
         e.preventDefault();
         this.commands.exportPdf();
         return;
       }
-      if ((key === 'l' || code === 'KeyL') && e.shiftKey && this.commands.convertSelectionLatex) {
+      if (letter === 'l' && e.shiftKey && this.commands.convertSelectionLatex) {
         e.preventDefault();
         if (!this.gesture) this.commands.convertSelectionLatex();
         return;
       }
-      if ((key === 'k' || code === 'KeyK') && e.shiftKey && this.commands.checkLatest) {
+      if (letter === 'k' && e.shiftKey && this.commands.checkLatest) {
         e.preventDefault();
         this.commands.checkLatest();
         return;
       }
       // ⌘K (never ⇧⌘K, handled above): ask about the selection.
-      if ((key === 'k' || code === 'KeyK') && !e.shiftKey && this.commands.askSelection) {
+      if (letter === 'k' && !e.shiftKey && this.commands.askSelection) {
         e.preventDefault();
         if (!this.gesture) this.commands.askSelection();
         return;
       }
-      if ((key === 'n' || code === 'KeyN') && this.commands.newBoard) {
+      if (letter === 'n' && this.commands.newBoard) {
         // Desktop only (the app passes these commands only where the browser does not own ⌘N).
         if (e.shiftKey && this.commands.newFromReference) {
           e.preventDefault();
@@ -707,12 +757,12 @@ export class InputController {
         }
         return;
       }
-      if ((key === ',' || code === 'Comma') && !e.shiftKey && this.commands.openSettings) {
+      if (isCommaShortcut(e) && !e.shiftKey && this.commands.openSettings) {
         e.preventDefault();
         this.commands.openSettings();
         return;
       }
-      if (key === 'a' || code === 'KeyA') {
+      if (letter === 'a') {
         e.preventDefault();
         store.selectAll();
         return;
@@ -736,7 +786,10 @@ export class InputController {
     }
     if (e.altKey || mod) return;
 
-    if (key === ' ' || code === 'Space') {
+    if (key === ' ' || e.code === 'Space') {
+      // Space activates a focused control. A button that was merely clicked keeps the focus too: with
+      // the pointer back over the canvas, Space means panning again.
+      if (isInteractiveTarget(e.target) && !(this.interaction.hover && isPointerFocused(e.target))) return;
       e.preventDefault();
       if (!e.repeat) this.setSpace(true);
       return;
@@ -757,13 +810,13 @@ export class InputController {
       this.commands.showShortcuts();
       return;
     }
-    if ((key === 'q' || code === 'KeyQ') && this.commands.askSelection) {
+    if (letter === 'q' && this.commands.askSelection) {
       if (e.repeat || this.gesture || this.commands.isOverlayOpen?.()) return;
       e.preventDefault();
       this.commands.askSelection();
       return;
     }
-    const tool = TOOL_KEYS[key] ?? TOOL_KEYS[code.replace(/^Key/, '').toLowerCase()];
+    const tool = letter ? TOOL_KEYS[letter] : undefined;
     if (tool && !e.repeat && !this.gesture) {
       e.preventDefault();
       store.setTool(tool);
@@ -771,8 +824,9 @@ export class InputController {
   }
 
   private onKeyUp(e: KeyboardEvent): void {
-    if (e.key === ' ' || e.code === 'Space') {
-      if (!isTextInputTarget(e.target)) e.preventDefault();
+    // Buttons act on key-up: only a Space that was taken for panning is swallowed.
+    if ((e.key === ' ' || e.code === 'Space') && this.interaction.spaceDown) {
+      e.preventDefault();
       this.setSpace(false);
     }
   }

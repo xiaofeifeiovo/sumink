@@ -38,11 +38,12 @@ import {
   removeItems,
   type Board,
 } from './board';
+import { textDigest } from './hash';
 import { UndoHistory } from './history';
 import { newId } from './ids';
 import { loadPreferences, savePreferences, type KeyValueStorage, type Preferences } from './preferences';
 import { insetRect, maxX, maxY, unionRect } from './rect';
-import type { DocumentStorage } from './storage';
+import type { DocumentStorage, StoredDocument } from './storage';
 import { clampEraserRadius, type SelectionMode, type ToolId } from './tools';
 import type { FileHandleLike } from './fileIO';
 
@@ -162,6 +163,26 @@ export interface AutoSaveFileTarget {
   suggestedName: string;
 }
 
+export interface MarkFileSavedOptions {
+  /** `documentSerial` when the content was taken: another document is open now → nothing changes. */
+  expectedSerial?: number;
+  /** `editSeq` when the content was taken: newer edits keep the document dirty. */
+  expectedEditSeq?: number;
+  /** `textDigest` of the content written (default: of the current document). */
+  syncedHash?: string;
+}
+
+/** How a restored draft bound to a file on disk is reconciled with that file (desktop). */
+export interface RestoreAutosaveOptions {
+  /** Reads the bound file; rejects when it is missing or unreadable. */
+  readDiskFile?: (path: string) => Promise<{ name: string; content: string }>;
+  /**
+   * The file changed on disk while the draft has edits of its own. True: open the file and drop the
+   * draft; false (also without this callback): keep the draft, no longer bound to the file.
+   */
+  confirmOverwriteDraft?: (name: string) => boolean;
+}
+
 /** A committed board change: `addedStroke` is set only when a new pen stroke was written. */
 export type CommitListener = (board: Board, addedStroke: string | null) => void;
 
@@ -213,6 +234,8 @@ export class AppStore {
   /** Desktop (Tauri): the `.sumink` (or `.inkboard`) file's absolute path — 保存 rewrites it, 全局转换 writes a sibling `.md`. */
   filePath: string | null = null;
   fileDirty = false;
+  /** `textDigest` of the file at `filePath` as last read or written; null when unbound or unknown. */
+  lastSyncedHash: string | null = null;
   saveStatus: SaveStatus = 'saved';
   /**
    * Monotonic edit revision: bumped on every dirtying edit and whenever the document is loaded,
@@ -243,6 +266,8 @@ export class AppStore {
   private listeners = new Set<(changes: number) => void>();
   private snapshotCache: UiSnapshot | null = null;
   private toastSeq = 0;
+  /** Board edits arriving from outside while a gesture changes the board live (see `beginLiveGesture`). */
+  private liveGesture: { epoch: number; deferred: Array<() => void> } | null = null;
 
   constructor(options: AppStoreOptions) {
     this.engine = options.engine;
@@ -318,6 +343,24 @@ export class AppStore {
     this.board = next;
     this.growWorld();
     this.emit(Change.board);
+  }
+
+  /**
+   * A gesture is about to change the board through `setBoardLive`. Until `endLiveGesture`, AI
+   * results (`setLabels` / `setGroups`) wait: committed halfway, they would put the half-erased
+   * board on the undo stack and be lost with the gesture's own step.
+   */
+  beginLiveGesture(): void {
+    this.liveGesture = { epoch: this.documentEpoch, deferred: [] };
+  }
+
+  /** Call after `recordUndo` (or after reverting): waiting AI results become their own undo steps. */
+  endLiveGesture(): void {
+    const gesture = this.liveGesture;
+    this.liveGesture = null;
+    // Results for a document that was replaced meanwhile are dropped.
+    if (!gesture || gesture.epoch !== this.documentEpoch) return;
+    for (const apply of gesture.deferred) apply();
   }
 
   /** Registers `previous` as an undo step for changes already applied live. */
@@ -477,11 +520,19 @@ export class AppStore {
 
   /** 识别分块类型: replaces `labels` as one undoable step. */
   setLabels(labels: Board['labels'], actionName = 'labelBlocks'): void {
+    if (this.liveGesture) {
+      this.liveGesture.deferred.push(() => this.setLabels(labels, actionName));
+      return;
+    }
     this.commit({ ...this.board, labels }, actionName);
   }
 
   /** AI 识别分块: replaces `groups` as one undoable step. */
   setGroups(groups: Board['groups'], actionName = 'segmentBlocks'): void {
+    if (this.liveGesture) {
+      this.liveGesture.deferred.push(() => this.setGroups(groups, actionName));
+      return;
+    }
     this.commit({ ...this.board, groups }, actionName);
   }
 
@@ -788,6 +839,7 @@ export class AppStore {
     this.fileHandle = handle;
     this.filePath = path;
     this.fileDirty = markDirty;
+    this.lastSyncedHash = path && !markDirty ? textDigest(jsonText) : null;
     this.editSeq += 1;
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.growWorld();
@@ -813,6 +865,7 @@ export class AppStore {
     this.fileHandle = null;
     this.filePath = null;
     this.fileDirty = false;
+    this.lastSyncedHash = null;
     this.editSeq += 1;
     this.world = { width: MIN_CANVAS.width, height: MIN_CANVAS.height };
     this.layout = null;
@@ -825,15 +878,23 @@ export class AppStore {
   /**
    * The document was just written to `path` / `handle` (保存 / 另存为 / 新建到文件夹). Clears the
    * dirty flag and refreshes the IndexedDB copy; the file itself is not written again.
+   *
+   * Dialogs and writes take time: pass what `documentSerial` / `editSeq` were when the content was
+   * taken. If another document is open by now nothing changes (returns false); if this one was
+   * edited meanwhile it is bound to the file but stays dirty, and autosave writes the newer edits.
    */
-  markFileSaved(name: string, handle: FileHandleLike | null, path: string | null = null): void {
+  markFileSaved(name: string, handle: FileHandleLike | null, path: string | null = null, options: MarkFileSavedOptions = {}): boolean {
+    if (options.expectedSerial !== undefined && options.expectedSerial !== this.documentSerial) return false;
+    const edited = options.expectedEditSeq !== undefined && options.expectedEditSeq !== this.editSeq;
     this.docName = name;
     this.fileHandle = handle;
     this.filePath = path;
-    this.fileDirty = false;
+    this.fileDirty = edited;
+    this.lastSyncedHash = !path ? null : options.syncedHash ?? (edited ? null : textDigest(this.serialize()));
     this.editSeq += 1;
     this.scheduleAutosave();
     this.emit(Change.ui);
+    return true;
   }
 
   /** Edits autosave into a file: a desktop path or a writable File System Access handle. */
@@ -849,20 +910,84 @@ export class AppStore {
   // MARK: - Autosave
 
   /** Restores the autosaved board; false when there is none (or it can't be read). */
-  async restoreAutosave(): Promise<boolean> {
+  async restoreAutosave(options: RestoreAutosaveOptions = {}): Promise<boolean> {
     if (!this.storage) return false;
     try {
       const doc = await this.storage.load();
       if (!doc) return false;
-      const dirty = doc.fileDirty === true;
-      this.loadJson(doc.json, doc.name || null, null, dirty, doc.path || null);
-      // A bound file whose last edits never reached the disk must not claim to be saved.
-      this.saveStatus = dirty && doc.path ? 'unsaved' : 'saved';
-      this.emit(Change.ui);
+      if (doc.path && options.readDiskFile) {
+        await this.restoreBoundDocument(doc, doc.path, options.readDiskFile, options.confirmOverwriteDraft);
+      } else {
+        this.restoreCached(doc, doc.path || null);
+      }
       return true;
     } catch {
       return false;
     }
+  }
+
+  /** Loads the cached copy as it was left, bound to `path`. */
+  private restoreCached(doc: StoredDocument, path: string | null): void {
+    const dirty = doc.fileDirty === true;
+    this.loadJson(doc.json, doc.name || null, null, dirty, path);
+    if (path && doc.syncedHash) this.lastSyncedHash = doc.syncedHash;
+    // A bound file whose last edits never reached the disk must not claim to be saved.
+    this.saveStatus = dirty && path ? 'unsaved' : 'saved';
+    this.emit(Change.ui);
+  }
+
+  /**
+   * The cached document belongs to a file that may have changed, moved or gone since. The file
+   * wins unless the draft has edits it lacks; a draft that no longer matches its file is kept
+   * unbound, so autosave can never write it over the newer file.
+   */
+  private async restoreBoundDocument(
+    doc: StoredDocument,
+    path: string,
+    readDiskFile: NonNullable<RestoreAutosaveOptions['readDiskFile']>,
+    confirmOverwriteDraft: RestoreAutosaveOptions['confirmOverwriteDraft'],
+  ): Promise<void> {
+    const disk = await readDiskFile(path).catch(() => null);
+    const name = doc.name || copy.app.untitledBoard;
+    const keepUnbound = (message: string) => {
+      this.restoreCached({ ...doc, fileDirty: true }, null);
+      this.refreshCacheSoon();
+      this.toast(message, 'info', 8000);
+    };
+    const loadDisk = (content: string) => {
+      this.loadJson(content, doc.name || null, null, false, path);
+      this.saveStatus = 'saved';
+      if (doc.fileDirty === true || content !== doc.json || doc.syncedHash !== this.lastSyncedHash) this.refreshCacheSoon();
+      this.emit(Change.ui);
+    };
+    if (!disk || !this.isReadableBoard(disk.content)) {
+      keepUnbound(copy.toasts.boundFileUnavailable(name));
+    } else if (doc.syncedHash && textDigest(disk.content) === doc.syncedHash && disk.content !== doc.json) {
+      // Untouched since: the cached copy is the file plus its unwritten edits (or, when it is
+      // clean, plus quiet state such as the reader position).
+      this.restoreCached(doc, path);
+    } else if (doc.fileDirty !== true || disk.content === doc.json) {
+      loadDisk(disk.content);
+    } else if (confirmOverwriteDraft?.(name)) {
+      loadDisk(disk.content);
+    } else {
+      keepUnbound(copy.toasts.draftKeptUnbound(name));
+    }
+  }
+
+  private isReadableBoard(content: string): boolean {
+    try {
+      this.engine.decodeSuminkJson(content);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Rewrites the IndexedDB copy after a restore that changed what it should say (status unchanged). */
+  private refreshCacheSoon(): void {
+    if (this.autosaveTimer) clearTimeout(this.autosaveTimer);
+    this.autosaveTimer = setTimeout(() => void this.flushAutosave(), this.autosaveDelay);
   }
 
   private get canAutosave(): boolean {
@@ -927,6 +1052,7 @@ export class AppStore {
   /** One autosave pass: the bound file (when edited), then the IndexedDB crash-recovery copy. */
   private async flushOnce(): Promise<void> {
     const epoch = this.documentEpoch;
+    const serial = this.documentSerial;
     const seq = this.editSeq;
     const wasDirty = this.fileDirty;
     const path = this.filePath;
@@ -943,6 +1069,7 @@ export class AppStore {
       try {
         await writer({ path, handle: path ? null : handle, content: json, suggestedName: name || copy.app.untitledBoard });
         wroteFile = true;
+        if (path && this.documentSerial === serial && this.filePath === path) this.lastSyncedHash = textDigest(json);
         // Edits that arrived while writing keep the document dirty (the next pass saves them).
         if (this.documentEpoch === epoch && this.editSeq === seq) this.fileDirty = false;
       } catch (error) {
@@ -962,6 +1089,7 @@ export class AppStore {
           // This snapshot matches the file on disk when it was just written.
           fileDirty: wasDirty && !wroteFile,
           ...(path ? { path } : {}),
+          ...(path && this.filePath === path && this.lastSyncedHash ? { syncedHash: this.lastSyncedHash } : {}),
         });
       } catch {
         // Only the IndexedDB copy failed: a bound file written above is still saved.

@@ -157,6 +157,57 @@ describe('OpenAICompatibleClient', () => {
   });
 });
 
+describe('OpenAICompatibleClient: giving up on a request', () => {
+  /** A desktop / Bridge route that never answers; keeps the signal it was given. */
+  function stuckEnvelope() {
+    const signals: Array<AbortSignal | undefined> = [];
+    return { signals, envelope: (_request: unknown, signal?: AbortSignal) => (signals.push(signal), new Promise<never>(() => undefined)) };
+  }
+
+  it('a timeout reaches the desktop / Bridge route, so the call stops there too', async () => {
+    const t = stuckEnvelope();
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', envelope: t.envelope, timeoutMs: 10 });
+    await expect(client.send([textPart('x')], { model: 'm' })).rejects.toMatchObject({ kind: 'network', message: '请求超时，请稍后重试。' });
+    expect(t.signals[0]?.aborted).toBe(true);
+  });
+
+  it('cancelling reaches the route as well, and is told apart from a timeout', async () => {
+    const t = stuckEnvelope();
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', envelope: t.envelope, timeoutMs: 10_000 });
+    const controller = new AbortController();
+    const pending = client.send([textPart('x')], { model: 'm', signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(CancelledError);
+    expect(t.signals[0]?.aborted).toBe(true);
+  });
+
+  /** Headers arrive at once, the body never ends. */
+  const stalledBody = () => {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const fetchFn: FetchFn = async (_url, init) => {
+      signals.push(init?.signal);
+      return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"choices":')) }));
+    };
+    return { signals, fetchFn };
+  };
+
+  it('a reply whose body stalls times out', async () => {
+    const t = stalledBody();
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', fetchFn: t.fetchFn, timeoutMs: 10 });
+    await expect(client.send([textPart('x')], { model: 'm' })).rejects.toMatchObject({ kind: 'network', message: '请求超时，请稍后重试。' });
+    expect(t.signals[0]?.aborted).toBe(true);
+  });
+
+  it('a reply whose body stalls can be cancelled', async () => {
+    const t = stalledBody();
+    const client = new OpenAICompatibleClient({ baseUrl: 'https://api.test/v1', fetchFn: t.fetchFn, timeoutMs: 10_000 });
+    const controller = new AbortController();
+    const pending = client.send([textPart('x')], { model: 'm', signal: controller.signal });
+    setTimeout(() => controller.abort(), 5);
+    await expect(pending).rejects.toBeInstanceOf(CancelledError);
+  });
+});
+
 describe('ChatConversation', () => {
   it('keeps the full user / assistant history and closes after a failure', async () => {
     const { calls, fetchFn } = mockFetch([reply('first'), reply('second'), { status: 500, json: { error: 'boom' } }]);

@@ -6,14 +6,15 @@
  */
 import type { OpenAiProxyRequest, OpenAiProxyResponse } from '../platform/types';
 import { normalizeBaseUrl, THOUGHT_LEVELS } from './settings';
-import { CancelledError, type ModelBackend, type ModelCatalog, type ModelConversation, type PromptPart } from './types';
+import { CancelledError, raceAbort, type ModelBackend, type ModelCatalog, type ModelConversation, type PromptPart } from './types';
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 export type { ModelCatalog } from './types';
 
 /**
  * A CORS-free route for the HTTP call: Tauri's `openai_http_request` IPC or the Bridge's
- * `/v1/openai/proxy`. Replies with the contract envelope (upstream status inside).
+ * `/v1/openai/proxy`. Replies with the contract envelope (upstream status inside). `signal` also
+ * aborts when the request times out, so the transport must stop the call it made.
  */
 export type OpenAiEnvelopeTransport = (request: OpenAiProxyRequest, signal?: AbortSignal) => Promise<OpenAiProxyResponse>;
 
@@ -208,25 +209,21 @@ export class OpenAICompatibleClient implements ModelBackend {
   private async viaEnvelope(baseUrl: string, path: string, body: Json | null, signal?: AbortSignal): Promise<{ status: number; text: string }> {
     const request: OpenAiProxyRequest = { baseUrl, path, method: body ? 'POST' : 'GET', apiKey: this.apiKey || null };
     if (body) request.body = body;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort);
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const reply = await Promise.race([
-        this.envelope!(request, signal),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new OpenAIError('network', '请求超时，请稍后重试。')), this.timeoutMs);
-          onAbort = () => reject(new CancelledError());
-          signal?.addEventListener('abort', onAbort);
-        }),
-      ]);
+      const reply = await raceAbort(this.envelope!(request, controller.signal), controller.signal);
       return { status: reply.status, text: reply.body };
     } catch (error) {
       if (signal?.aborted) throw new CancelledError();
+      if (controller.signal.aborted) throw new OpenAIError('network', '请求超时，请稍后重试。');
       if (error instanceof Error) throw error;
       throw new OpenAIError('network', `无法连接到 API。\n\n${String(error)}`);
     } finally {
       clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -240,14 +237,15 @@ export class OpenAICompatibleClient implements ModelBackend {
     const onAbort = () => controller.abort();
     signal?.addEventListener('abort', onAbort);
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    let response: Response;
     try {
-      response = await this.fetchFn(url, {
+      const response = await this.fetchFn(url, {
         method: body ? 'POST' : 'GET',
         headers,
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
+      // Inside the same guard: a reply whose body stalls can still be cancelled and times out.
+      return { status: response.status, text: await raceAbort(response.text(), controller.signal) };
     } catch (error) {
       if (signal?.aborted) throw new CancelledError();
       if (controller.signal.aborted) throw new OpenAIError('network', '请求超时，请稍后重试。');
@@ -259,12 +257,6 @@ export class OpenAICompatibleClient implements ModelBackend {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-    }
-    try {
-      return { status: response.status, text: await response.text() };
-    } catch (error) {
-      if (signal?.aborted) throw new CancelledError();
-      throw error;
     }
   }
 }

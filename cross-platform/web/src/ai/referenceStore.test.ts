@@ -183,7 +183,8 @@ describe('L0 context', () => {
     await store.attachFiles(await fs.platform.scanReferenceSources(['/d/paper.pdf']));
     const pdf = await store.buildL0Context();
     expect(pdf.inlineExcerpt).toBeUndefined();
-    expect(pdf.refs[0]).toMatchObject({ refId: 'ref_1', kind: 'pdf', pageCount: 3 });
+    // ref_1 and ref_2 were the removed files: their ids are not used again.
+    expect(pdf.refs[0]).toMatchObject({ refId: 'ref_3', kind: 'pdf', pageCount: 3 });
     expect(pdf.text).toContain('（PDF，3 页）');
     expect(pdf.text).toContain('    · 2.1 Fixed points（第 2 页）');
   });
@@ -648,6 +649,103 @@ describe('several folders', () => {
       ['a.md', false],
       ['sub/b.md', true],
     ]);
+  });
+});
+
+describe('重新定位 and folders', () => {
+  async function folderStore() {
+    const fs = fakeDesktop({ '/w/x/a.md': 'xa', '/w/x/b.md': 'xb', '/other/a.md': 'new a' });
+    const store = makeStore(fs);
+    await store.attachFolder({ path: '/w/x', name: 'x' });
+    const relocate = async (refId: string, path: string) => store.relocateItem(refId, await fs.platform.scanReferenceSources([path]));
+    return { fs, store, relocate };
+  }
+
+  it('a file picked outside the folder becomes a file of its own, which refreshing the folder keeps', async () => {
+    const { fs, store, relocate } = await folderStore();
+    fs.files.delete('/w/x/a.md');
+    expect(await relocate('ref_1', '/other/a.md')).toBe(true);
+    const item = store.item('ref_1')!;
+    expect(item).toMatchObject({ sourceKind: 'file', localPath: '/other/a.md', path: '/other/a.md', missing: false });
+    expect(item.relativePath).toBeUndefined();
+    expect(item.rootId).toBe('root_2');
+    expect(store.toContextRecord()!.roots).toEqual([
+      expect.objectContaining({ id: 'root_1', kind: 'folder' }),
+      expect.objectContaining({ id: 'root_2', kind: 'file', path: '/other/a.md', name: 'a.md' }),
+    ]);
+    expect(await store.refreshFolders()).toMatchObject({ added: 0, removed: 0 });
+    expect(store.snapshot().items.map((i) => [i.id, i.localPath])).toEqual([
+      ['ref_1', '/other/a.md'],
+      ['ref_2', '/w/x/b.md'],
+    ]);
+    // Removing the folder leaves the relocated file attached.
+    store.removeRoot('root_1');
+    expect(store.snapshot().items.map((i) => i.id)).toEqual(['ref_1']);
+  });
+
+  it('a file renamed inside its folder stays in it and is not attached twice', async () => {
+    const { fs, store, relocate } = await folderStore();
+    fs.files.delete('/w/x/a.md');
+    fs.write('/w/x/sub/renamed.md', 'xa');
+    expect(await relocate('ref_1', '/w/x/sub/renamed.md')).toBe(true);
+    expect(store.item('ref_1')).toMatchObject({ rootId: 'root_1', sourceKind: 'folder', relativePath: 'sub/renamed.md' });
+    expect(await store.refreshFolders()).toMatchObject({ added: 0, removed: 0, changed: 0 });
+    expect(store.snapshot().items.map((i) => i.id)).toEqual(['ref_1', 'ref_2']);
+  });
+
+  it('a path that only starts like the folder is outside of it', async () => {
+    const { fs, store, relocate } = await folderStore();
+    fs.write('/w/x-old/a.md', 'xa');
+    await relocate('ref_1', '/w/x-old/a.md');
+    expect(store.item('ref_1')).toMatchObject({ rootId: 'root_2', sourceKind: 'file' });
+  });
+
+  it('refreshing keeps an entry that is gone from the folder but found next to the moved board', async () => {
+    const fs = fakeDesktop({ '/w/x/a.md': 'xa', '/w/x/b.md': 'xb' });
+    const registry = new MemoryAuthorizationRegistry();
+    const first = makeStore(fs, undefined, registry);
+    await first.loadContext(null, '/w/board.sumink');
+    await first.attachFolder({ path: '/w/x', name: 'x' });
+    const saved = first.toContextRecord()!;
+    // The board was copied elsewhere with `a.md`; the recorded folder still exists without it.
+    fs.files.delete('/w/x/a.md');
+    fs.write('/copy/x/a.md', 'xa');
+    registry.add(['/copy']);
+    const copy = makeStore(fs, undefined, registry);
+    await copy.loadContext(saved, '/copy/board.sumink');
+    expect(copy.item('ref_1')).toMatchObject({ localPath: '/copy/x/a.md', missing: false });
+    expect(await copy.refreshFolders()).toMatchObject({ removed: 0 });
+    expect(copy.item('ref_1')).toMatchObject({ localPath: '/copy/x/a.md', missing: false });
+  });
+});
+
+describe('reference ids', () => {
+  it('are not reused after 全部移除: an old citation can never point at new material', async () => {
+    const fs = fakeDesktop({ '/w/a.md': 'a', '/w/b.md': 'b', '/w/x/c.md': 'c' });
+    const store = makeStore(fs);
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/a.md']));
+    const frozen = store.freeze();
+    store.clear();
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/b.md']));
+    await store.attachFolder({ path: '/w/x', name: 'x' });
+    expect(store.snapshot().items.map((i) => [i.id, i.rootId])).toEqual([
+      ['ref_2', 'root_2'],
+      ['ref_3', 'root_3'],
+    ]);
+    expect(store.item('ref_1')).toBeUndefined();
+    await expect(frozen.readTextSlice('ref_1', 0, 10)).rejects.toThrow();
+  });
+
+  it('start over in another document, past the ones it uses', async () => {
+    const fs = fakeDesktop({ '/w/a.md': 'a', '/w/b.md': 'b' });
+    const store = makeStore(fs);
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/a.md', '/w/b.md']));
+    await store.loadContext(null, '/w/new.sumink');
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/a.md']));
+    expect(store.snapshot().items.map((i) => [i.id, i.rootId])).toEqual([['ref_1', 'root_1']]);
+    await store.loadContext({ roots: [{ id: 'root_4', kind: 'file', name: 'a.md', path: '/w/a.md' }], items: [{ id: 'ref_7', name: 'a.md', kind: 'markdown', sourceKind: 'file', path: '/w/a.md' }] }, '/w/old.sumink');
+    await store.attachFiles(await fs.platform.scanReferenceSources(['/w/b.md']));
+    expect(store.snapshot().items.map((i) => i.id)).toEqual(['ref_7', 'ref_8']);
   });
 });
 
