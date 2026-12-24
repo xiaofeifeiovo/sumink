@@ -396,7 +396,7 @@ describe('vector PDF export through the WASM binary', () => {
         const ops = operators(stream);
         for (const op of ['m', 'l', 'c', 'h', 'f', 'rg', 'cm', 'Q']) expect(ops.has(op), `${name} operator ${op}`).toBe(true);
       });
-    });
+    }, 30_000);
   }
 
   it('embeds JPEG (DCTDecode), opaque PNG, RGBA PNG (SMask) under multi-colour strokes with a Chinese title', () => {

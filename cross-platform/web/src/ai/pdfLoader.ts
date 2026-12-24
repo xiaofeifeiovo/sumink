@@ -82,27 +82,16 @@ function assetDir(name: string): string | undefined {
   }
 }
 
-/** Ensures `Promise.try` (ES2025, used by `pdfjs-dist` v6) exists on Node 22 and older WebViews. */
-function ensurePromiseTry(): void {
-  const ctor = Promise as PromiseConstructor & {
-    try?: <T, A extends unknown[]>(fn: (...args: A) => T | PromiseLike<T>, ...args: A) => Promise<T>;
-  };
-  if (typeof ctor.try !== 'function') {
-    ctor.try = function promiseTry<T, A extends unknown[]>(fn: (...args: A) => T | PromiseLike<T>, ...args: A): Promise<T> {
-      return new Promise<T>((resolve) => resolve(fn(...args)));
-    };
-  }
-}
-
-/** Loads `pdfjs-dist` once and points it at the locally bundled worker. */
+/** Loads the `pdfjs-dist` legacy build once and points it at the locally bundled legacy worker. */
 export function loadPdfJs(): Promise<PdfJs> {
   pdfjsPromise ??= (async () => {
-    ensurePromiseTry();
-    const pdfjs = await import('pdfjs-dist');
+    // Use the legacy build so ES2025/2026 helpers (`Promise.try`, `Uint8Array.prototype.toHex`, …)
+    // are polyfilled on Node 22/24 LTS as well as older Safari / WebKitGTK / WebView2 runtimes.
+    const pdfjs = (await import('pdfjs-dist/legacy/build/pdf.mjs')) as PdfJs;
     if (hasDom() && !pdfjs.GlobalWorkerOptions.workerSrc) {
       // `?url` makes Vite emit the worker as a hashed same-origin asset (a bare specifier inside
       // `new URL(…, import.meta.url)` is not resolved by Vite, so that form would 404 in builds).
-      const worker = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+      const worker = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url');
       pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
     }
     return pdfjs;
