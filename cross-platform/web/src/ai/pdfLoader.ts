@@ -82,9 +82,22 @@ function assetDir(name: string): string | undefined {
   }
 }
 
+/** Ensures `Promise.try` (ES2025, used by `pdfjs-dist` v6) exists on Node 22 and older WebViews. */
+function ensurePromiseTry(): void {
+  const ctor = Promise as PromiseConstructor & {
+    try?: <T, A extends unknown[]>(fn: (...args: A) => T | PromiseLike<T>, ...args: A) => Promise<T>;
+  };
+  if (typeof ctor.try !== 'function') {
+    ctor.try = function promiseTry<T, A extends unknown[]>(fn: (...args: A) => T | PromiseLike<T>, ...args: A): Promise<T> {
+      return new Promise<T>((resolve) => resolve(fn(...args)));
+    };
+  }
+}
+
 /** Loads `pdfjs-dist` once and points it at the locally bundled worker. */
 export function loadPdfJs(): Promise<PdfJs> {
   pdfjsPromise ??= (async () => {
+    ensurePromiseTry();
     const pdfjs = await import('pdfjs-dist');
     if (hasDom() && !pdfjs.GlobalWorkerOptions.workerSrc) {
       // `?url` makes Vite emit the worker as a hashed same-origin asset (a bare specifier inside
