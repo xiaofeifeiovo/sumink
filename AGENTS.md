@@ -24,7 +24,7 @@ cargo check -p sumink-wasm --target wasm32-unknown-unknown
 cd cross-platform/web
 npm run build:wasm           # 编译 crates/sumink-wasm -> web/src/wasm/pkg（全新检出或改 Rust core/wasm 后必跑）
 npm run typecheck            # TypeScript 类型检查
-npm test                     # Vitest 全量测试（27 个测试文件：几何/WASM Golden、状态与自动保存、压感、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、Bridge/ACP Mock）
+npm test                     # Vitest 全量测试（35 个测试文件：几何/WASM Golden、状态与自动保存/多标签草稿/冲突恢复、压感与输入、剪贴板、局部提问/参考资料/工具循环、便签光栅化、Markdown+MathML、SW 缓存、Bridge/ACP Mock）
 npm run build                # tsc + vite build -> web/dist
 npm run dev                  # 本地 Web / PWA 开发服务器
 ```
@@ -100,10 +100,10 @@ gh run watch "$run_id" --exit-status &&
 
 - **应用标识与钥匙串**：Bundle ID / macOS `codesign --identifier` 为 `local.sumink.crossplatform`；桌面端系统钥匙串服务名为 `local.sumink.crossplatform.api-key`（`keychain.rs`）。
 - **文稿类型与兼容**：主扩展名 `.sumink`（MIME `application/x-sumink+json`，macOS UTI `local.sumink.board`），向下兼容打开 `.inkboard`（`application/x-inkboard+json`）；`version: 2` 顶层可选扩展包含 `asks`（局部提问记录）、`notes`（画布便签）与 `context`（参考资料上下文与面板状态）。
-- **Tauri 事件、IPC 与压感桥接**：桌面端向 WebView 发送 `sumink://open-file` 与 `sumink://menu-action`（19 项 `MenuAction`，见 `menu.rs` / `platform/types.ts`，含 `new-in-folder`、`new-from-reference`、`toggle-reference-panel`、`ask-selection`、`ask-history`），并监听 Tauri 原生拖放事件（`tauri://drag-enter|over|drop|leave`，支持 `.sumink`/`.inkboard`、参考资料与本地图片经 `read_image_bytes` 插入画布）；参考资料/沙箱/图片/菜单/剪贴板 IPC（`pick_reference_files`、`pick_reference_folder`、`scan_reference_sources`、`read_reference_bytes`、`read_image_bytes`、`create_board_file`、`suggest_board_name`、`prepare_acp_sandbox`、`cleanup_acp_sandbox`、`compute_relative_path`、`resolve_reference_path`、`reveal_in_folder`、`menu_set_enabled`、`clipboard_write_text`）；macOS 原生压感推送全局对象 `window.__SUMINK_NATIVE_PRESSURE__`。
+- **Tauri 事件、IPC 与压感桥接**：桌面端向 WebView 发送 `sumink://open-file`、`sumink://before-quit`（窗口关闭及 macOS `⌘Q` / Dock 退出前等待前端刷盘并回应 `confirm_quit_ready`）与 `sumink://menu-action`（19 项 `MenuAction`，见 `menu.rs` / `platform/types.ts`，含 `new-in-folder`、`new-from-reference`、`toggle-reference-panel`、`ask-selection`、`ask-history`），并监听 Tauri 原生拖放事件（`tauri://drag-enter|over|drop|leave`，支持 `.sumink`/`.inkboard`、参考资料与本地图片经 `read_image_bytes` 插入画布；仅 Windows 物理像素坐标需除以 `devicePixelRatio`，macOS 与 Linux GTK 已是逻辑坐标）；参考资料/沙箱/图片/菜单/剪贴板/取消/退出 IPC（`pick_reference_files`、`pick_reference_folder`、`scan_reference_sources`、`read_reference_bytes`、`read_image_bytes`、`create_board_file`、`suggest_board_name`、`prepare_acp_sandbox`、`cleanup_acp_sandbox`、`compute_relative_path`、`resolve_reference_path`、`reveal_in_folder`、`menu_set_enabled`、`clipboard_write_text`、`openai_cancel`、`acp_cancel`、`confirm_quit_ready`）；macOS 原生压感推送全局对象 `window.__SUMINK_NATIVE_PRESSURE__`。
 - **新增 IPC 或插件时的同步点**：命令实现在 `commands.rs`，在 `lib.rs` 的 `generate_handler!` 注册，由 `web/src/platform/tauriAdapter.ts` 调用（接口在 `platform/types.ts`，浏览器实现在 `webAdapter.ts`），并登记到 `contracts/STAGE3_CONTRACT.md`；插件还需在 `lib.rs` 的 `run()` 中注册，权限写入 `capabilities/default.json`（现有 `core:default`、`dialog:default`、`clipboard-manager:allow-write-text`）。
-- **Web 本地存储、构建打包与离线缓存**：`localStorage` 键前缀 `sumink.*`（偏好 `sumink.tools.*` / `sumink.canvas.*` / `sumink.layout.*` / `sumink.input.*`、AI 配置 `sumink.ai.v2.config` / `catalogs`、Web 密钥 `sumink.secret.*`、本机已授权参考路径 `sumink.references.authorized`）；IndexedDB 库名 `sumink`（v3，含 `documents`、`references`、`pdfRenders` 三个 store）；`cross-platform/web/vite.config.ts` 的 `pdfjsAssets` 插件在开发与构建期将 `pdfjs-dist` 的 `cmaps` / `standard_fonts` / `wasm` / `iccs` 本地零 CDN 复制至 `pdfjs/` 并生成 `sw-manifest.json`；Service Worker 缓存 `sumink-shell-v2`（安装期预缓存 `sw-manifest.json` 构建产物及 `pdf.worker`，运行期按需缓存 `pdfjs/` 静态资源）。
-- **外部元数据与沙箱**：PDF `/Creator (Sumink)`；ACP `clientInfo.name = "Sumink"`，默认隔离目录 `$TMPDIR/Sumink-ACP`，每文档只读参考资料沙箱位于 `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/`（仅桌面本地 ACP 可用，Bridge 远程调用强制剥离 `sandboxDir`）；Companion Bridge 服务名 `Sumink Bridge`。
+- **Web 本地存储、构建打包与离线缓存**：`localStorage` 键前缀 `sumink.*`（偏好 `sumink.tools.*` / `sumink.canvas.*` / `sumink.layout.*` / `sumink.input.*`、AI 配置 `sumink.ai.v2.config` / `catalogs`、Web 密钥 `sumink.secret.*`、本机已授权参考路径 `sumink.references.authorized`、同目录转写稿记录 `sumink.transcripts.v1`）；`sessionStorage` 键 `sumink.draftSlotId` 配合 Web Locks 隔离多标签页草稿槽位；IndexedDB 库名 `sumink`（v3，含 `documents`、`references`、`pdfRenders` 三个 store）；`cross-platform/web/vite.config.ts` 的 `pdfjsAssets` 插件在开发与构建期将 `pdfjs-dist` 的 `cmaps` / `standard_fonts` / `wasm` / `iccs` 本地零 CDN 复制至 `pdfjs/`、生成 `sw-manifest.json` 并将构建哈希注入 `sw.js`；Service Worker 使用按构建版本化的缓存名 `sumink-shell-<hash>`（安装期原子预缓存壳页、`sw-manifest.json` 构建产物及 `pdf.worker`，激活期清理旧缓存，运行期按需缓存 `pdfjs/` 静态资源）。
+- **外部元数据与沙箱**：PDF `/Creator (Sumink)`；ACP `clientInfo.name = "Sumink"`，非沙箱会话隔离工作目录位于 `$TMPDIR/Sumink-ACP/work/<uuid>`（绝非 `docs/` 的父目录），每文档只读参考资料沙箱位于 `$TMPDIR/Sumink-ACP/docs/p<pid>/<doc-hash>/ref/`（按桌面进程隔离，退出时仅清理本进程的 `p<pid>` 目录；仅桌面本地 ACP 可用，Bridge 远程调用强制剥离 `sandboxDir`）；Companion Bridge 服务名 `Sumink Bridge`。
 
 ## 架构概览
 
@@ -120,8 +120,8 @@ gh run watch "$run_id" --exit-status &&
   - `latex_mathml.rs` / `latex_symbols.rs` / `grapheme.rs`：零依赖 LaTeX → 原生 MathML 转换器（供自动检查详情、局部提问、画布便签、公式预览与 Markdown 参考面板渲染公式）。
   - `pdf.rs`：纯 Rust 矢量 PDF 1.4 生成器（A4 纵向，底层贴图 + 矢量笔迹 + 前景 `overlayImages` 便签层；`overlayImages` 参与分页排版且支持纯便签画板导出，WASM 与桌面原生共用）。
 - `sumink-wasm`：`wasm-bindgen` 桥接层，向前端暴露冻结契约 `InkEngineApi`（`web/src/wasm/contract.ts`，含 `decodeSuminkJson` / `encodeSuminkJson`，产物位于 `web/src/wasm/pkg/sumink_wasm.*`）。
-- `sumink-acp`：纯 Rust 通用 ACP 客户端（stdio JSON-RPC、Antigravity / Claude Code / Codex 预设探测、按 `(Target, sandbox)` 隔离的进程池（删除沙箱前先 `release_sandboxes` 停掉其中的 agent）、`npx` 防静默下载、零文件/终端默认权限拒绝与 `$TMPDIR/Sumink-ACP/docs/` 每会话只读白名单校验）。
-- `sumink-bridge`：Local Companion Bridge 受鉴权 REST 服务与独立 CLI（默认 `127.0.0.1:18420`，`--lan` 启用局域网与 Bearer Token 鉴权），转发桌面 ACP（强制剥离远程 `sandboxDir`）与免 CORS OpenAI 请求。
+- `sumink-acp`：纯 Rust 通用 ACP 客户端（stdio JSON-RPC、Antigravity / Claude Code / Codex 预设探测、按 `(Target, sandbox)` 隔离的进程池（删除沙箱前先 `release_sandboxes` 停掉其中的 agent）、每进程独立空目录 `$TMPDIR/Sumink-ACP/work/<uuid>`、30 分钟空闲会话回收、`CancellationToken` 真取消、`npx` 防静默下载、零文件/终端默认权限拒绝与 `$TMPDIR/Sumink-ACP/docs/` 每会话只读白名单校验）。
+- `sumink-bridge`：Local Companion Bridge 受鉴权 REST 服务与独立 CLI（默认 `127.0.0.1:18420`，`--lan` 启用局域网与 Bearer Token 鉴权并提示明文 HTTP 风险），仅允许内置预设与桌面端配置的 `allowedTargets`（CLI 支持 `--allow-target` / `--allow-arg`），强制剥离远程 `sandboxDir`，转发免 CORS OpenAI 请求（30s 连接 / 600s 总超时，拒绝链路本地与云元数据地址，LAN 模式默认禁止内网/回环目标除非启用 `allowPrivateOpenai` / `--allow-private-openai`）。
 
 ### 2. Web / PWA 前端（`cross-platform/web/src/`）
 
@@ -136,10 +136,10 @@ gh run watch "$run_id" --exit-status &&
 - 自动保存（`model/store.ts` + `App.tsx`），改动文档读写时须保持：
   - `hasBoundFile` 为真（桌面端有 `filePath`，或浏览器持有带 `createWritable` 的文件句柄）时，编辑经约 600 ms 防抖写回原文件，同时更新 IndexedDB 副本；否则只写 IndexedDB，`fileDirty` 保持为真。文件写入函数由 `App.tsx` 通过 `setAutoSaveFile` 注入，不得弹出对话框或触发下载，写入失败必须抛错。
   - 各轮保存串行执行，不会并发写盘。产生修改的代码路径要递增 `editSeq`，写入期间又有新编辑时才能保持 `fileDirty` 并再存一轮；文档被替换时由 `documentEpoch` 使旧的一轮失效。判断「是不是另一份文稿」用 `documentSerial`（只在新建 / 打开时递增；清空画板只递增 `documentEpoch`）。
-  - 手动写同一文件前先 `await store.waitForAutosave()`，取消或失败后调用 `scheduleAutosave()` 恢复。替换当前文档（新建、打开、拖入，以及 PWA 经 `launchQueue` 从系统打开）前先 `await confirmDiscard()`。
+  - 手动写同一文件前先 `await store.waitForAutosave()`，并在写盘前快照 `documentSerial` / `editSeq`，写完后仅在未切文稿且无新编辑时清除 `fileDirty`；取消或失败后调用 `scheduleAutosave()` 恢复。重启恢复时对照磁盘内容哈希（`syncedHash`）：干净缓存直接从磁盘重载，脏缓存若磁盘已外部修改则弹窗让用户选择，绝不静默覆盖新版文件。替换当前文档（新建、打开、拖入，以及 PWA 经 `launchQueue` 从系统打开）前先 `await confirmDiscard()`。桌面端关闭窗口或退出（含 macOS `⌘Q` / Dock）通过 `sumink://before-quit` 刷盘并回应 `confirm_quit_ready`。
   - 状态栏文案由 `ui/StatusBar.tsx` 的 `saveIndicator` 决定：「已自动保存」只用于内容已写入文件或没有待保存内容，仅存于缓存的未绑定画板显示「草稿已暂存」。浏览器文件句柄不持久化，刷新页面后画板恢复为未绑定状态。
 - 参考资料（`ai/referenceStore.ts` + `ai/controller.ts`），改动时须保持：
-  - `refId` 在每份文稿里都从 `ref_1` 开始。`await` 之后写状态或缓存前，先确认列表没有被替换（`generation` / `contentGuard`）；控制器只在 `referenceDocument === store.documentSerial` 时把列表写回 `store.context`，否则会覆盖新文稿的参考资料并自动保存。
+  - `refId` 在每份文稿里都从 `ref_1` 开始，同一文稿内「清空参考资料」后保持单调递增以避免旧问答引用错指新文件。`await` 之后写状态或缓存前，先确认列表没有被替换（`generation` / `contentGuard`）；控制器只在 `referenceDocument === store.documentSerial` 时把列表写回 `store.context`，且仅加载 `pageCount`/`charCount`/`outline` 等元数据时不标脏画板也不重置自动检查会话。
   - 缓存键取自实际读到的字节，不用文稿里记录的 SHA-256（文件可能已在磁盘上改动）。
   - 刷新文件夹时，只有扫描能证明文件已不存在才移除条目；目录读不到时保留并标记缺失，扫描被上限截断时保持原样。
   - PDF 文档经 `acquirePdfDocument` 取得并在用完后 `release()`；使用中的文档不得销毁，否则 pdf.js 的请求永远不会返回。
@@ -150,9 +150,9 @@ gh run watch "$run_id" --exit-status &&
 ### 3. Tauri v2 壳层（`cross-platform/apps/tauri/`）
 
 - `src-tauri/src/`：
-  - `lib.rs` / `commands.rs` / `files.rs` / `references.rs` / `keychain.rs` / `menu.rs` / `clipboard.rs`：桌面端（macOS / Windows / Linux）链接 `sumink-core`、`sumink-acp`、`sumink-bridge` 与 OS 钥匙串，支持 `.sumink` / `.inkboard` 文件关联（`BOARD_EXTENSIONS`）、同目录 `.md` 落盘、原生菜单与动态启用态、参考资料安全扫描（`pdf`/`md`/`markdown`/`txt`/`tex`，跳过符号链接并限制深度/文件数/体积）、只读沙箱（退出时自动清理）、相对路径解析、原生图片读取（`read_image_bytes`）与原生 PDF 导出；移动端（iOS / Android）自动裁剪桌面能力。
+  - `lib.rs` / `commands.rs` / `files.rs` / `references.rs` / `keychain.rs` / `menu.rs` / `clipboard.rs` / `inflight.rs` / `quit.rs` / `terminate.rs`：桌面端（macOS / Windows / Linux）链接 `sumink-core`、`sumink-acp`、`sumink-bridge` 与 OS 钥匙串，支持 `.sumink` / `.inkboard` 文件关联（`BOARD_EXTENSIONS`）、安全不覆盖用户文件/参考资料的同目录 `.md` 落盘、原生菜单与动态启用态、在途 AI 请求真取消（`openai_cancel` / `acp_cancel`）、窗口关闭及 macOS AppKit `terminate:` 退出刷盘协调（`sumink://before-quit` / `confirm_quit_ready`）、参考资料安全扫描（`pdf`/`md`/`markdown`/`txt`/`tex`，跳过符号链接并限制深度/文件数/体积）、按进程隔离的只读沙箱（退出时仅清理本进程目录）、相对路径解析、原生图片读取（`read_image_bytes`）与原生 PDF 导出；移动端（iOS / Android）自动裁剪桌面能力。
   - 打开和保存文件复用 `files.rs` 的 `file_dialog`。设置父窗口（`set_parent`）和恢复最小化窗口（`unminimize`）只在 `#[cfg(desktop)]` 内调用；移动端通过系统文件选择器处理。
-  - 写用户文件（文稿、Markdown、PNG、PDF）统一走 `files.rs` 的 `write_bytes_file`：先写同目录隐藏临时文件 `.{文件名}.{pid}-{序号}.sumink-tmp`，再重命名覆盖目标。每次写入使用独立的临时文件名，避免自动保存与手动保存互相覆盖。
+  - 写用户文件（文稿、Markdown、PNG、PDF）统一走 `files.rs` 的 `write_bytes_file`：先解析符号链接目标并保留既有文件权限，在目标目录写隐藏临时文件 `.{文件名}.{pid}-{序号}.sumink-tmp`，再重命名覆盖目标（不破坏符号链接本身）。每次写入使用独立的临时文件名，避免自动保存与手动保存互相覆盖。
   - `clipboard.rs` 定义可注入的 `ClipboardWriter`，正式运行时使用 `tauri-plugin-clipboard-manager`，桌面端与移动端均可用。
   - `pressure.rs`（仅 `#[cfg(target_os = "macos")]`）：通过 `objc2-app-kit` 注册主线程 `NSEvent` 本地事件监听（`LeftMouseDown/Dragged/Up`、`TabletPoint`、`TabletProximity`、`Pressure`、`MouseCancelled`），仅按事件类型安全读取合法属性并过滤主窗口；在事件送达 `WKWebView` 前直接调用 `WKWebView::evaluateJavaScript_completionHandler` 同步推送 `window.__SUMINK_NATIVE_PRESSURE__`（变化阈值 `0.004`，普通鼠标拖动零开销；抬笔保留末值与 `down: false` 供尾帧平滑过渡）。
 
