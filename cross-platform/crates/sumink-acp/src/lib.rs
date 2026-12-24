@@ -3,7 +3,7 @@ pub mod config;
 mod connection;
 mod pool;
 
-pub use agent::{AcpAgent, AcpSession};
+pub use agent::{canonical_sandbox, AcpAgent, AcpSession};
 pub use pool::AcpPool;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

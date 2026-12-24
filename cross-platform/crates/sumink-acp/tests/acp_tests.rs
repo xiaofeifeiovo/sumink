@@ -1,4 +1,8 @@
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use sumink_acp::*;
 fn target(env: &[(&str, &str)]) -> AcpTargetRequest {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mock_agent.py");
@@ -458,4 +462,275 @@ async fn releasing_a_sandbox_stops_only_its_agents() {
     assert_ne!(pid(Some("b")).await, b);
     assert_eq!(pid(None).await, plain);
     pool.shutdown_all().await;
+}
+
+// MARK: - Isolated working directory
+
+#[derive(serde::Deserialize)]
+struct Cwd {
+    session: PathBuf,
+    process: PathBuf,
+    entries: Vec<String>,
+}
+
+/// The working folder must not give an agent any path down to the reference copies.
+fn assert_outside_docs(dir: &Path) {
+    let docs = std::env::temp_dir()
+        .join("Sumink-ACP/docs")
+        .canonicalize()
+        .unwrap();
+    let dir = dir.canonicalize().unwrap();
+    assert!(!docs.starts_with(&dir), "{dir:?} contains {docs:?}");
+    assert!(!dir.starts_with(&docs), "{dir:?} is inside {docs:?}");
+    assert!(!dir.join("docs").exists());
+}
+
+#[tokio::test]
+async fn agents_without_a_sandbox_work_in_an_empty_folder_outside_docs() {
+    // A document's reference copy exists while the agents run.
+    let fixture = TestSandboxes::new();
+    let pool = AcpPool::new();
+    let t = target(&[]);
+    let cwd = |text: String| serde_json::from_str::<Cwd>(&text).unwrap();
+
+    let once = cwd(pool.send(request(&t, "CWD")).await.unwrap());
+    let id = pool.open_conversation(open(&t)).await.unwrap();
+    let conversation = cwd(pool.send_conversation(&id, parts("CWD")).await.unwrap());
+    for c in [&once, &conversation] {
+        assert_outside_docs(&c.session);
+        assert_outside_docs(&c.process);
+        assert_eq!(c.entries, Vec::<String>::new());
+    }
+
+    // An agent with a sandbox works in it, but its process does not start above it either.
+    let mut req = request(&t, "CWD");
+    let sandbox = fixture.0.join("a");
+    req.sandbox_dir = Some(sandbox.to_string_lossy().into_owned());
+    let sandboxed = cwd(pool.send(req).await.unwrap());
+    assert_eq!(sandboxed.session, sandbox);
+    assert_outside_docs(&sandboxed.process);
+    // Every agent process has a folder of its own, which goes away with it.
+    assert_ne!(sandboxed.process, once.process);
+    pool.shutdown_all().await;
+    assert!(!once.process.exists() && !sandboxed.process.exists());
+}
+
+#[test]
+fn only_folders_strictly_inside_docs_are_sandboxes() {
+    let fixture = TestSandboxes::new();
+    let docs = fixture.0.parent().unwrap();
+    // `docs/p<pid>/<doc-hash>/ref`, as the desktop app lays them out.
+    let nested = fixture.0.join("a/ref");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert_eq!(canonical_sandbox(&nested).unwrap(), nested);
+    for bad in [
+        docs,
+        docs.parent().unwrap(),
+        &docs.parent().unwrap().join("work"),
+        &std::env::temp_dir(),
+        &docs.join("missing"),
+        &nested.join("../../../.."),
+    ] {
+        assert!(
+            matches!(canonical_sandbox(bad), Err(AcpError::InvalidSandbox)),
+            "{bad:?}"
+        );
+    }
+}
+
+// MARK: - Cancellation
+
+/// Runs `work` with a token cancelled after `delay` and checks that it ends right then.
+async fn cancelled_after<T: std::fmt::Debug>(
+    delay: u64,
+    work: impl AsyncFnOnce(CancellationToken) -> Result<T, AcpError>,
+) {
+    let token = CancellationToken::new();
+    let trigger = token.clone();
+    let started = Instant::now();
+    let (_, result) = tokio::join!(
+        async {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            trigger.cancel();
+        },
+        work(token)
+    );
+    assert!(matches!(result, Err(AcpError::Cancelled)), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_running_turn_keeps_the_agent_and_drops_the_session() {
+    let pool = AcpPool::new();
+    let t = target(&[]);
+    let keeper = pool.open_conversation(open(&t)).await.unwrap();
+    let pid = pool.send_conversation(&keeper, parts("PID")).await.unwrap();
+
+    cancelled_after(150, async |cancel| {
+        pool.send_with_cancel(request(&t, "SLOW"), cancel).await
+    })
+    .await;
+    let id = pool.open_conversation(open(&t)).await.unwrap();
+    cancelled_after(150, async |cancel| {
+        pool.send_conversation_with_cancel(&id, parts("SLOW"), cancel)
+            .await
+    })
+    .await;
+    // A cancelled turn ends its conversation; the others and the agent live on.
+    assert!(matches!(
+        pool.close_conversation(&id).await,
+        Err(AcpError::UnknownConversation)
+    ));
+    assert_eq!(
+        pool.send_conversation(&keeper, parts("PID")).await.unwrap(),
+        pid
+    );
+    assert_eq!(
+        pool.send_conversation(&keeper, parts("SESSIONS"))
+            .await
+            .unwrap(),
+        "s1"
+    );
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn cancelling_before_a_conversation_opens_leaves_no_session_behind() {
+    let pool = AcpPool::new();
+    let t = target(&[("MOCK_SLOW_NEW", "0.6")]);
+    let keeper = pool.open_conversation(open(&t)).await.unwrap();
+    // The agent answers `session/new` only after the request was cancelled.
+    cancelled_after(150, async |cancel| {
+        pool.open_conversation_with_cancel(open(&t), cancel).await
+    })
+    .await;
+    cancelled_after(150, async |cancel| {
+        pool.catalog_with_cancel(t.clone(), cancel).await
+    })
+    .await;
+    // Messages are answered in order: once this turn ends, both late answers have arrived and
+    // their sessions were told to close.
+    pool.send_conversation(&keeper, parts("SESSIONS"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.send_conversation(&keeper, parts("SESSIONS"))
+            .await
+            .unwrap(),
+        "s1"
+    );
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn cancelling_agent_startup_returns_at_once_and_the_next_request_starts_over() {
+    let pool = AcpPool::new();
+    let t = target(&[("MOCK_SLOW_INIT", "0.5")]);
+    let done = CancellationToken::new();
+    done.cancel();
+    assert!(matches!(
+        pool.send_with_cancel(request(&t, "hello"), done).await,
+        Err(AcpError::Cancelled)
+    ));
+    cancelled_after(100, async |cancel| {
+        pool.open_conversation_with_cancel(open(&t), cancel).await
+    })
+    .await;
+    assert!(pool
+        .send(request(&t, "hello"))
+        .await
+        .unwrap()
+        .contains("permission=no"));
+    pool.shutdown_all().await;
+}
+
+// MARK: - Idle conversations
+
+#[tokio::test]
+async fn idle_conversations_expire_and_close_their_session() {
+    let pool = AcpPool::with_idle_timeout(Duration::from_millis(300));
+    let t = target(&[]);
+    let idle = pool.open_conversation(open(&t)).await.unwrap();
+    assert_eq!(pool.reap_idle_conversations(), 0);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Any request reaps first, so the forgotten session is gone by the time a new one answers.
+    let next = pool.open_conversation(open(&t)).await.unwrap();
+    assert_eq!(
+        pool.send_conversation(&next, parts("SESSIONS"))
+            .await
+            .unwrap(),
+        "s2"
+    );
+    assert!(matches!(
+        pool.send_conversation(&idle, parts("late")).await,
+        Err(AcpError::UnknownConversation)
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(pool.reap_idle_conversations(), 1);
+    assert_eq!(pool.reap_idle_conversations(), 0);
+    pool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn used_and_busy_conversations_do_not_expire() {
+    let pool = Arc::new(AcpPool::with_idle_timeout(Duration::from_millis(1200)));
+    let t = target(&[]);
+    let id = pool.open_conversation(open(&t)).await.unwrap();
+    for turn in ["", "turn=2"] {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let reply = pool.send_conversation(&id, parts("still here")).await;
+        assert!(reply.unwrap().contains(turn));
+    }
+
+    // A turn longer than the timeout is in use, not idle.
+    let cancel = CancellationToken::new();
+    let turn = tokio::spawn({
+        let (pool, id, cancel) = (pool.clone(), id.clone(), cancel.clone());
+        async move {
+            pool.send_conversation_with_cancel(&id, parts("SLOW"), cancel)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert_eq!(pool.reap_idle_conversations(), 0);
+    assert!(!turn.is_finished());
+    cancel.cancel();
+    assert!(matches!(turn.await.unwrap(), Err(AcpError::Cancelled)));
+    pool.shutdown_all().await;
+}
+
+// MARK: - Resolved targets
+
+#[test]
+fn targets_resolve_to_one_program_and_argument_list() {
+    let command = python();
+    let resolve = |command: &str, arguments: &str| {
+        config::resolve_target(&AcpTargetRequest {
+            command: command.into(),
+            arguments: arguments.into(),
+        })
+    };
+    let (path, args) = resolve(&command, "-B 'two words'").unwrap();
+    assert_eq!(path, PathBuf::from(&command));
+    assert_eq!(args, ["-B", "two words"]);
+    // Spelled differently, still the same process.
+    assert_eq!(
+        resolve(&format!(" {command} "), "  \"-B\"  \"two words\"").unwrap(),
+        (path, args)
+    );
+    assert!(matches!(
+        resolve("sumink-nonexistent-test-command", ""),
+        Err(AcpError::LaunchFailed(_))
+    ));
+    // Whatever `presets()` offers is one of the built-in command lines.
+    let known = config::preset_targets();
+    for preset in config::default_presets() {
+        assert!(known
+            .iter()
+            .any(|t| t.command == preset.command && t.arguments == preset.arguments));
+    }
 }

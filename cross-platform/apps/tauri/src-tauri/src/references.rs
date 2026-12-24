@@ -93,7 +93,7 @@ pub struct SandboxFileDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxDto {
-    /// Canonical `…/Sumink-ACP/docs/<doc-hash>/ref` — the `sandboxDir` handed to ACP.
+    /// Canonical `…/Sumink-ACP/docs/p<pid>/<doc-hash>/ref` — the `sandboxDir` handed to ACP.
     pub sandbox_dir: String,
     pub files: Vec<SandboxFileDto>,
     /// Entries rejected (bad relative path, symlink, missing, oversized, over the total budget).
@@ -484,9 +484,17 @@ pub fn resolve_reference_path(
 
 // MARK: - ACP sandbox
 
-/// `$TMPDIR/Sumink-ACP/docs` — every document sandbox lives below it.
+/// `$TMPDIR/Sumink-ACP/docs` — every document sandbox lives below it, those of other running
+/// Sumink processes included. Never delete it: see [`process_sandbox_root`].
 pub fn sandbox_root() -> PathBuf {
     std::env::temp_dir().join("Sumink-ACP").join("docs")
+}
+
+/// `$TMPDIR/Sumink-ACP/docs/p<pid>` — this process's own part of [`sandbox_root`]. Two windows of
+/// the app opened as separate processes may work on the same document; neither may delete copies an
+/// agent of the other is reading.
+pub fn process_sandbox_root() -> PathBuf {
+    sandbox_root().join(format!("p{}", std::process::id()))
 }
 
 /// Keeps `[A-Za-z0-9_-]`, at most 64 characters; `None` when nothing usable remains.
@@ -696,7 +704,7 @@ pub fn cleanup_acp_sandbox_in(root: &Path, doc_hash: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Removes every document sandbox (app exit).
+/// Removes every document sandbox below `root` (app exit, with [`process_sandbox_root`]).
 pub fn cleanup_all_sandboxes_in(root: &Path) {
     if fs::symlink_metadata(root).is_ok() {
         remove_tree(root);
@@ -704,11 +712,11 @@ pub fn cleanup_all_sandboxes_in(root: &Path) {
 }
 
 pub fn prepare_acp_sandbox(doc_hash: &str, entries: &[SandboxEntry]) -> Result<SandboxDto, String> {
-    prepare_acp_sandbox_in(&sandbox_root(), doc_hash, entries)
+    prepare_acp_sandbox_in(&process_sandbox_root(), doc_hash, entries)
 }
 
 pub fn cleanup_acp_sandbox(doc_hash: &str) -> Result<(), String> {
-    cleanup_acp_sandbox_in(&sandbox_root(), doc_hash)
+    cleanup_acp_sandbox_in(&process_sandbox_root(), doc_hash)
 }
 
 // MARK: - Reveal

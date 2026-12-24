@@ -1,4 +1,4 @@
-import sys, json, os
+import sys, json, os, time
 sessions = {}
 serial = 0
 permissions = {}
@@ -7,6 +7,9 @@ effort_id = os.environ.get("MOCK_EFFORT_ID", "thought_level")
 effort_category = os.environ.get("MOCK_EFFORT_CATEGORY", "thought_level")
 image_cap = os.environ.get("MOCK_IMAGE_CAP", "true") == "true"
 fail_model = os.environ.get("MOCK_FAIL_MODEL", "")
+slow_init = float(os.environ.get("MOCK_SLOW_INIT", "0"))
+slow_new = float(os.environ.get("MOCK_SLOW_NEW", "0"))
+closed = set()
 def levels(state):
     return ["low", "high"] if state["model"] == "alpha" else ["low"]
 def options(state):
@@ -48,10 +51,13 @@ for line in sys.stdin:
         chunk(sid, "\n```")
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
     elif method == "initialize":
+        time.sleep(slow_init)
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1,
               "agentCapabilities": {"promptCapabilities": {"image": image_cap}, "sessionCapabilities": {"close": {}}}}})
     elif method == "session/new":
         serial += 1
+        # The first session is quick, so a test can keep one open next to a slow one.
+        time.sleep(slow_new if serial > 1 else 0)
         sid = "s%d" % serial
         state = sessions[sid] = {"model": "alpha", "level": "low", "turn": 0, "cwd": p["cwd"]}
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": options(state)}})
@@ -72,6 +78,14 @@ for line in sys.stdin:
         text = blocks[0]["text"]
         if text == "PID":
             chunk(sid, str(os.getpid()))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if text == "CWD":
+            chunk(sid, json.dumps({"session": state["cwd"], "process": os.getcwd(), "entries": os.listdir(state["cwd"])}))
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if text == "SESSIONS":
+            chunk(sid, " ".join(s for s in sessions if s not in closed))
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
         if text == "SLOW":
@@ -96,6 +110,7 @@ for line in sys.stdin:
         if sid in waiting:
             send({"jsonrpc": "2.0", "id": waiting.pop(sid), "result": {"stopReason": "cancelled"}})
     elif method == "session/close":
+        closed.add(sid)
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown method"}})

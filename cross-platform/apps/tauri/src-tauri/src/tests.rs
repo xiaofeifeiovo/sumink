@@ -5,6 +5,7 @@
 use super::*;
 use crate::keychain::MemorySecretStore;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tauri::{
     ipc::{CallbackFn, InvokeBody},
     test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY},
@@ -157,6 +158,7 @@ async fn bridge_lifecycle_on_ephemeral_port() {
             port: 0,
             lan: false,
             token: Some("test-token".into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -203,6 +205,7 @@ async fn bridge_lifecycle_on_ephemeral_port() {
             port: 0,
             lan: false,
             token: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -386,9 +389,28 @@ fn ipc_files_and_native_pdf() {
     )
     .unwrap();
     assert_eq!(md["name"], "多元 统计.md");
+    let written = md["sha256"].clone();
+    assert_eq!(written, references::sha256_bytes("# 转写".as_bytes()));
     assert_eq!(
         std::fs::read_to_string(dir.join("多元 统计.md")).unwrap(),
         "# 转写"
+    );
+
+    // The next conversion updates its own file, and leaves an attached one alone.
+    let mut next = json!({
+        "boardPath": board, "content": "# 转写 2",
+        "avoidPaths": [], "previousPath": md["path"], "previousSha256": written, "overwrite": false,
+    });
+    let again = invoke(&window, "file_save_sibling_markdown", next.clone()).unwrap();
+    assert_eq!(again["path"], md["path"]);
+    next["previousSha256"] = again["sha256"].clone();
+    next["avoidPaths"] = json!([md["path"]]);
+    next["overwrite"] = json!(true);
+    let moved = invoke(&window, "file_save_sibling_markdown", next).unwrap();
+    assert_eq!(moved["name"], "多元 统计（转写）.md");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("多元 统计.md")).unwrap(),
+        "# 转写 2"
     );
 
     // `file_save_text` with a known path writes in place (no dialog) — the adapter's ⌘S path.
@@ -399,6 +421,7 @@ fn ipc_files_and_native_pdf() {
     )
     .unwrap();
     assert_eq!(saved["path"], board.to_string_lossy().as_ref());
+    assert!(saved.get("sha256").is_none());
     assert_eq!(std::fs::read_to_string(&board).unwrap(), "{}");
 
     let json = std::fs::read_to_string(SAMPLE).unwrap();
@@ -447,6 +470,243 @@ fn ipc_openai_proxy_validates_requests() {
     assert!(err.as_str().unwrap().contains("不支持"), "{err}");
 }
 
+/// Starts `cmd` on another thread, cancels it with `cancel` once `started` returns, and gives back
+/// its result. Fails when the cancel does not end the request at once.
+fn invoke_and_cancel(
+    window: &WebviewWindow<MockRuntime>,
+    (cmd, args): (&str, Value),
+    cancel: &str,
+    started: impl FnOnce(),
+) -> Result<Value, Value> {
+    let mut args = args;
+    args["requestId"] = json!("req-1");
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| invoke(window, cmd, args));
+        started();
+        let at = std::time::Instant::now();
+        invoke(window, cancel, json!({ "requestId": "req-1" })).unwrap();
+        let result = request.join().unwrap();
+        assert!(
+            at.elapsed() < Duration::from_secs(5),
+            "{cmd}: {:?}",
+            at.elapsed()
+        );
+        assert_eq!(window.state::<AppState>().inflight.running(), 0);
+        result
+    })
+}
+
+#[test]
+fn ipc_openai_cancel_aborts_the_http_request() {
+    use std::io::Read;
+    let (_app, window) = mock_app();
+    // A model server that accepts the request and never answers.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.local_addr().unwrap());
+    let request = json!({ "request": { "baseUrl": base, "path": "chat/completions", "method": "POST", "apiKey": null, "body": {} } });
+    let mut connection = None;
+    let result = invoke_and_cancel(
+        &window,
+        ("openai_http_request", request),
+        "openai_cancel",
+        || {
+            let (mut stream, _) = server.accept().unwrap();
+            assert!(stream.read(&mut [0; 64]).unwrap() > 0);
+            connection = Some(stream);
+        },
+    );
+    assert_eq!(result, Err(json!(REQUEST_CANCELLED)));
+    // The connection itself is closed, so the server stops generating.
+    let mut stream = connection.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
+
+    // Unknown and finished requests: nothing to do.
+    for id in ["req-1", "never-started"] {
+        invoke(&window, "openai_cancel", json!({ "requestId": id })).unwrap();
+        invoke(&window, "acp_cancel", json!({ "requestId": id })).unwrap();
+    }
+    assert!(invoke(&window, "openai_cancel", json!({})).is_err());
+}
+
+#[test]
+fn ipc_openai_proxy_refuses_metadata_hosts() {
+    let (_app, window) = mock_app();
+    let err = invoke(
+        &window,
+        "openai_http_request",
+        json!({ "request": { "baseUrl": "http://169.254.169.254/latest", "path": "models", "method": "GET", "body": null } }),
+    )
+    .unwrap_err();
+    assert!(err.as_str().unwrap().contains("元数据"), "{err}");
+}
+
+#[test]
+fn ipc_acp_cancel_stops_requests_at_any_stage() {
+    let Some(target) = python_target() else {
+        return;
+    };
+    let (_app, window) = mock_app();
+    assert_eq!(
+        sumink_acp::AcpError::Cancelled.to_string(),
+        REQUEST_CANCELLED
+    );
+    let mut open = target.clone();
+    open["model"] = json!("alpha");
+    open["thoughtLevel"] = json!("high");
+    let wait = || std::thread::sleep(Duration::from_millis(300));
+    let slow = json!([{ "type": "text", "text": "SLOW" }]);
+
+    let mut send = open.clone();
+    send["parts"] = slow.clone();
+    assert_eq!(
+        invoke_and_cancel(
+            &window,
+            ("acp_send", json!({ "request": send })),
+            "acp_cancel",
+            wait
+        ),
+        Err(json!(REQUEST_CANCELLED))
+    );
+
+    let id = invoke(&window, "acp_conversation_open", json!({ "request": open })).unwrap();
+    let turn = json!({ "request": { "conversationId": id, "parts": slow } });
+    assert_eq!(
+        invoke_and_cancel(
+            &window,
+            ("acp_conversation_send", turn.clone()),
+            "acp_cancel",
+            wait
+        ),
+        Err(json!(REQUEST_CANCELLED))
+    );
+    // The cancelled turn ended its conversation.
+    assert_eq!(
+        invoke(&window, "acp_conversation_send", turn),
+        Err(json!("找不到会话"))
+    );
+
+    // Agents that take their time to start.
+    let program = target["command"].as_str().unwrap();
+    let sleepy = json!({ "command": program, "arguments": "-c \"import time; time.sleep(30)\"" });
+    let mut sleepy_open = sleepy.clone();
+    sleepy_open["model"] = json!("");
+    sleepy_open["thoughtLevel"] = json!("");
+    for (cmd, request) in [
+        ("acp_catalog", sleepy),
+        ("acp_conversation_open", sleepy_open),
+    ] {
+        assert_eq!(
+            invoke_and_cancel(
+                &window,
+                (cmd, json!({ "request": request })),
+                "acp_cancel",
+                wait
+            ),
+            Err(json!(REQUEST_CANCELLED)),
+            "{cmd}"
+        );
+    }
+    invoke(&window, "acp_shutdown", json!({})).unwrap();
+}
+
+// MARK: - Quitting
+
+mod quit_tests {
+    use super::*;
+    use crate::quit::{hold_quit, QuitStep};
+    use std::sync::mpsc;
+    use tauri::Listener;
+
+    #[test]
+    fn nobody_to_ask_quits_at_once() {
+        let gate = QuitGate::default();
+        for _ in 0..2 {
+            assert_eq!(gate.begin(false), QuitStep::Proceed);
+        }
+        // … even while a flush runs whose window is gone.
+        assert_eq!(gate.begin(true), QuitStep::Flush);
+        assert_eq!(gate.begin(false), QuitStep::Proceed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_flush_until_the_frontend_confirms() {
+        let state = Arc::new(test_state());
+        // A confirmation nobody asked for does not skip the flush.
+        state.quit.confirm();
+        assert_eq!(state.quit.begin(true), QuitStep::Flush);
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { state.quit.wait(Duration::from_secs(30)).await }
+        });
+        // More close / quit signals meanwhile join the running flush.
+        for _ in 0..3 {
+            assert_eq!(state.quit.begin(true), QuitStep::Wait);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        state.quit.confirm();
+        assert!(waiting.await.unwrap());
+        assert_eq!(state.quit.begin(true), QuitStep::Proceed);
+        state.quit.confirm();
+        assert_eq!(state.quit.begin(true), QuitStep::Proceed);
+    }
+
+    #[tokio::test]
+    async fn a_silent_frontend_is_not_waited_for_longer_than_the_timeout() {
+        let gate = QuitGate::default();
+        assert_eq!(gate.begin(true), QuitStep::Flush);
+        assert!(!gate.wait(Duration::from_millis(50)).await);
+        assert_eq!(gate.begin(true), QuitStep::Proceed);
+
+        // Confirmed before anybody waits: not lost.
+        let gate = QuitGate::default();
+        assert_eq!(gate.begin(true), QuitStep::Flush);
+        gate.confirm();
+        assert!(gate.wait(Duration::ZERO).await);
+    }
+
+    #[test]
+    fn app_quit_announces_the_flush_once_and_leaves_after_the_confirmation() {
+        let (app, window) = mock_app();
+        let handle = app.handle();
+        let (announced, announcements) = mpsc::channel();
+        window.listen(quit::BEFORE_QUIT_EVENT, move |_| {
+            announced.send(()).unwrap();
+        });
+        let (left, leaving) = mpsc::channel();
+        let signal = || {
+            let left = left.clone();
+            hold_quit(handle, move |_| left.send(()).unwrap())
+        };
+
+        // The page has not loaded yet: nothing to flush.
+        assert!(!signal());
+        invoke(&window, "take_pending_open_files", json!({})).unwrap();
+        assert!(signal());
+        assert!(signal());
+        announcements.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(leaving.recv_timeout(Duration::from_millis(100)).is_err());
+
+        invoke(&window, "confirm_quit_ready", json!({})).unwrap();
+        leaving.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The exit it triggers goes through, and neither step happened twice.
+        assert!(!signal());
+        assert!(announcements.try_recv().is_err() && leaving.try_recv().is_err());
+    }
+
+    #[test]
+    fn closing_without_a_main_window_is_not_held_back() {
+        let app = register(mock_builder(), test_state())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        app.state::<AppState>().take_pending_open_files();
+        assert!(!hold_quit(app.handle(), |_| panic!("must not run")));
+    }
+}
+
 #[test]
 fn ipc_bridge_and_acp_commands() {
     let (_app, window) = mock_app();
@@ -461,7 +721,7 @@ fn ipc_bridge_and_acp_commands() {
     let started = invoke(
         &window,
         "bridge_start",
-        json!({ "request": { "port": 0, "lan": false, "token": null } }),
+        json!({ "request": { "port": 0, "lan": false, "token": null, "allowedTargets": [{ "command": "my-agent", "arguments": "acp" }], "allowPrivateOpenai": null } }),
     )
     .unwrap();
     assert_eq!(started["running"], true);
@@ -898,6 +1158,43 @@ mod reference_tests {
         fs::remove_dir_all(big).unwrap();
     }
 
+    #[test]
+    fn processes_do_not_touch_each_others_sandboxes() {
+        assert_eq!(
+            references::process_sandbox_root().parent(),
+            Some(references::sandbox_root().as_path())
+        );
+        // Two instances of the app with the same document open, below the real `docs` so that the
+        // ACP client's own check applies.
+        let src = scratch("instances-src");
+        write(&src.join("a.md"), b"# a");
+        let entries = [SandboxEntry {
+            ref_id: "ref_1".into(),
+            source_path: src.join("a.md").to_string_lossy().into_owned(),
+            relative_path: "a.md".into(),
+        }];
+        let root =
+            |n: u32| references::sandbox_root().join(format!("test{}-p{n}", std::process::id()));
+        let (p1, p2) = (root(1), root(2));
+        let prepare = |root: &Path| {
+            let dto = references::prepare_acp_sandbox_in(root, "doc", &entries).unwrap();
+            let dir = PathBuf::from(dto.sandbox_dir);
+            assert_eq!(sumink_acp::canonical_sandbox(&dir).unwrap(), dir);
+            dir
+        };
+        let (first, second) = (prepare(&p1), prepare(&p2));
+        assert_ne!(first, second);
+
+        references::cleanup_acp_sandbox_in(&p1, "doc").unwrap();
+        assert!(!first.exists() && second.join("a.md").is_file());
+        prepare(&p1);
+        // One instance quits.
+        references::cleanup_all_sandboxes_in(&p1);
+        assert!(!p1.exists() && second.join("a.md").is_file());
+        references::cleanup_all_sandboxes_in(&p2);
+        fs::remove_dir_all(src).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn sandbox_refuses_symlinked_sources() {
@@ -1041,6 +1338,14 @@ mod reference_tests {
         assert_eq!(sandbox["files"][0]["refId"], "ref_1");
         let sandbox_dir = PathBuf::from(sandbox["sandboxDir"].as_str().unwrap());
         assert!(sandbox_dir.join("manifest.json").is_file());
+        assert_eq!(
+            sandbox_dir,
+            references::process_sandbox_root()
+                .join(&doc)
+                .join("ref")
+                .canonicalize()
+                .unwrap()
+        );
         invoke(&window, "cleanup_acp_sandbox", json!({ "docHash": doc })).unwrap();
         assert!(!sandbox_dir.exists());
 

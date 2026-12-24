@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -21,11 +22,15 @@ pub struct NativeFile {
     pub content: String,
 }
 
-/// `{ path, name }` (contract `SavedFile`).
+/// `{ path, name, sha256? }` (contract `SavedFile`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedFile {
     pub path: String,
     pub name: String,
+    /// Digest of what was written, for transcripts only ([`save_sibling_markdown`]): handed back
+    /// with the next conversion it proves that nobody edited the file since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl SavedFile {
@@ -33,8 +38,21 @@ impl SavedFile {
         Self {
             path: path.to_string_lossy().into_owned(),
             name: file_name(path),
+            sha256: None,
         }
     }
+}
+
+/// What [`save_sibling_markdown`] has to know to never overwrite a file that is not its own.
+#[derive(Debug, Clone, Default)]
+pub struct SiblingMarkdownOptions {
+    /// Files never written to, whatever else is asked: the attached references.
+    pub avoid_paths: Vec<PathBuf>,
+    /// The transcript the last conversion of this board wrote, with the `sha256` it returned.
+    pub previous_path: Option<PathBuf>,
+    pub previous_sha256: Option<String>,
+    /// The user agreed to replace `<stem>.md`.
+    pub overwrite: bool,
 }
 
 /// Contract `PdfExportOptions`: every field optional; missing ones keep
@@ -82,15 +100,41 @@ pub fn sibling_markdown_path(board_path: &Path) -> PathBuf {
     board_path.with_extension("md")
 }
 
-/// Appends `.ext` (the filter's first extension) when the chosen name has no extension, e.g. a
-/// Linux save dialog where the user typed `笔记`.
+/// Appends the filter's first extension unless the name already ends in one of the filter's, e.g. a
+/// Linux save dialog where the user typed `笔记`. What follows another dot is part of the name:
+/// `笔记.v2` becomes `笔记.v2.sumink`.
 pub fn ensure_extension(path: PathBuf, extensions: &[String]) -> PathBuf {
-    match extensions.first() {
-        Some(ext) if path.extension().is_none() && !ext.is_empty() => {
-            path.with_extension(ext.trim_start_matches('.'))
-        }
-        _ => path,
+    let bare = |ext: &str| ext.trim_start_matches('.').to_owned();
+    let Some(first) = extensions
+        .first()
+        .map(|e| bare(e))
+        .filter(|e| !e.is_empty())
+    else {
+        return path;
+    };
+    let known = path
+        .extension()
+        .is_some_and(|own| extensions.iter().any(|e| own.eq_ignore_ascii_case(bare(e))));
+    if known {
+        return path;
     }
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(first);
+    name.into()
+}
+
+/// The file a save panel's answer stands for. The panel only asked about replacing `chosen`: when
+/// the extension added here leads to another file that exists, nothing is written.
+fn save_target(chosen: PathBuf, extensions: &[String]) -> Result<PathBuf, String> {
+    let target = ensure_extension(chosen.clone(), extensions);
+    if target != chosen && fs::symlink_metadata(&target).is_ok() {
+        return Err(format!(
+            "「{}」已存在，请换一个名字，或在存储面板里直接选择它",
+            file_name(&target)
+        ));
+    }
+    Ok(target)
 }
 
 /// Board file extensions, primary first. `.inkboard` is the legacy (pre-rename) extension and is
@@ -129,21 +173,50 @@ fn temp_sibling(dir: &Path, path: &Path) -> PathBuf {
     ))
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// The file a write to `path` must replace: the end of the chain when `path` is a symlink, which
+/// may not exist yet, else `path` itself.
+fn write_target(path: &Path) -> std::io::Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        if !fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(target);
+        }
+        if let Ok(real) = fs::canonicalize(&target) {
+            return Ok(real);
+        }
+        let link = fs::read_link(&target)?;
+        target = parent_dir(&target).join(link);
+    }
+    Err(std::io::Error::other("符号链接层数过多"))
+}
+
 /// Writes through a hidden temporary sibling and renames it over the target, so a crash or full
 /// disk never leaves a half-written board behind. Every call uses its own temp file, so an
 /// autosave and a manual save racing on the same board can never clobber each other's bytes.
+/// A symlink stays one (the file it points at is replaced) and an existing file keeps its
+/// permissions.
 pub fn write_bytes_file(path: &Path, bytes: &[u8]) -> Result<SavedFile, String> {
     let fail = |e: std::io::Error| format!("无法写入「{}」：{e}", file_name(path));
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let tmp = temp_sibling(dir, path);
+    let target = write_target(path).map_err(fail)?;
+    let tmp = temp_sibling(parent_dir(&target), &target);
     let result = (|| {
         let mut file = fs::File::create(&tmp)?;
+        // Before the content, so a private file is never readable by others for a moment. Windows
+        // only has the read-only flag, and refuses to replace such a file anyway.
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(&target) {
+            let _ = file.set_permissions(meta.permissions());
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, &target)
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
@@ -156,11 +229,104 @@ pub fn write_text_file(path: &Path, content: &str) -> Result<SavedFile, String> 
     write_bytes_file(path, content.as_bytes())
 }
 
-pub fn save_sibling_markdown(board_path: &Path, content: &str) -> Result<SavedFile, String> {
+/// One spelling per file: canonical when it exists, else its canonical folder plus its name.
+fn file_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        let dir = fs::canonicalize(parent_dir(path)).unwrap_or_else(|_| parent_dir(path).into());
+        let name = path.file_name().unwrap_or_default();
+        // The default file systems there ignore case.
+        if cfg!(any(target_os = "macos", windows)) {
+            dir.join(name.to_string_lossy().to_lowercase())
+        } else {
+            dir.join(name)
+        }
+    })
+}
+
+/// `<stem>.md`, `<stem>（转写）.md`, `<stem>（转写 2）.md`, … next to the board.
+fn transcript_names(board_path: &Path) -> impl Iterator<Item = PathBuf> {
+    let first = sibling_markdown_path(board_path);
+    let stem = board_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let dir = board_path.with_file_name("");
+    let numbered = (1..1000).map(move |n| match n {
+        1 => dir.join(format!("{stem}（转写）.md")),
+        n => dir.join(format!("{stem}（转写 {n}）.md")),
+    });
+    std::iter::once(first).chain(numbered)
+}
+
+/// The last transcript, if it is still exactly what the last conversion wrote next to this board.
+fn unmodified_transcript<'a>(
+    board_path: &Path,
+    options: &'a SiblingMarkdownOptions,
+) -> Option<&'a Path> {
+    let previous = options.previous_path.as_deref()?;
+    let expected = options.previous_sha256.as_deref()?.trim();
+    let real = fs::canonicalize(previous).ok()?;
+    let same_dir = real.parent()? == fs::canonicalize(parent_dir(board_path)).ok()?;
+    let markdown = previous
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    let ours = same_dir
+        && markdown
+        && real.is_file()
+        && crate::references::sha256_file(&real).is_ok_and(|s| s.eq_ignore_ascii_case(expected));
+    ours.then_some(previous)
+}
+
+/// Writes a board's transcript next to it without ever replacing a file that is not its own.
+///
+/// The last transcript is updated in place while nobody edited it. Otherwise it goes to
+/// `<stem>.md`, or to the first free `<stem>（转写 n）.md` when that name belongs to somebody else;
+/// `overwrite` allows replacing `<stem>.md`. Nothing ever replaces one of `avoid_paths`.
+pub fn save_sibling_markdown(
+    board_path: &Path,
+    content: &str,
+    options: &SiblingMarkdownOptions,
+) -> Result<SavedFile, String> {
     if board_path.as_os_str().is_empty() {
         return Err("文稿尚未存储，无法确定 Markdown 的位置".into());
     }
-    write_text_file(&sibling_markdown_path(board_path), content)
+    let avoid: HashSet<_> = options
+        .avoid_paths
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| file_identity(p))
+        .collect();
+    let avoided = |path: &Path| avoid.contains(&file_identity(path));
+    let write = |path: &Path| {
+        let mut saved = write_text_file(path, content)?;
+        saved.sha256 = Some(crate::references::sha256_bytes(content.as_bytes()));
+        Ok(saved)
+    };
+
+    if let Some(previous) = unmodified_transcript(board_path, options).filter(|p| !avoided(p)) {
+        return write(previous);
+    }
+    let first = sibling_markdown_path(board_path);
+    if options.overwrite && !avoided(&first) {
+        return write(&first);
+    }
+    for path in transcript_names(board_path) {
+        if avoided(&path) {
+            continue;
+        }
+        // Creating the file claims the name: one that appeared a moment ago is not replaced.
+        match fs::File::create_new(&path) {
+            Ok(_) => {
+                return write(&path).inspect_err(|_| {
+                    let _ = fs::remove_file(&path);
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法写入「{}」：{e}", file_name(&path))),
+        }
+    }
+    Err(format!("「{}」旁边的转写文件过多", file_name(board_path)))
 }
 
 // MARK: - PDF
@@ -232,7 +398,7 @@ pub async fn save_dialog<R: Runtime>(
     });
     match rx.await.map_err(|_| "存储面板已关闭".to_string())? {
         None => Ok(None),
-        Some(file) => Ok(Some(ensure_extension(into_path(file)?, extensions))),
+        Some(file) => save_target(into_path(file)?, extensions).map(Some),
     }
 }
 
@@ -317,7 +483,7 @@ pub async fn create_board_file<R: Runtime>(
     let Some(file) = rx.await.map_err(|_| "存储面板已关闭".to_string())? else {
         return Ok(None);
     };
-    let target = ensure_extension(into_path(file)?, &["sumink".to_string()]);
+    let target = save_target(into_path(file)?, &["sumink".to_string()])?;
     tauri::async_runtime::spawn_blocking(move || write_text_file(&target, &content).map(Some))
         .await
         .map_err(|e| format!("内部错误：{e}"))?
@@ -377,6 +543,24 @@ mod tests {
             ensure_extension(PathBuf::from("/t/a"), &[]),
             PathBuf::from("/t/a")
         );
+        // A dot in the name is not an extension of ours, and nothing of the name gets lost.
+        let boards = vec!["sumink".to_string(), ".inkboard".to_string()];
+        for (chosen, expected) in [
+            ("/t/笔记.v2", "/t/笔记.v2.sumink"),
+            ("/t/2026.12.24 讲义", "/t/2026.12.24 讲义.sumink"),
+            ("/t/a.SUMINK", "/t/a.SUMINK"),
+            ("/t/a.inkboard", "/t/a.inkboard"),
+            ("/t/dir.sumink/笔记", "/t/dir.sumink/笔记.sumink"),
+        ] {
+            assert_eq!(
+                ensure_extension(PathBuf::from(chosen), &boards),
+                PathBuf::from(expected)
+            );
+        }
+        assert_eq!(
+            ensure_extension(PathBuf::from("/t/图.v2"), &[".png".to_string()]),
+            PathBuf::from("/t/图.v2.png")
+        );
         assert!(is_board_path(Path::new("/x/草稿.sumink")));
         assert!(is_board_path(Path::new("/x/草稿.SUMINK")));
         // Backward compatibility: legacy `.inkboard` boards are still recognised.
@@ -398,7 +582,7 @@ mod tests {
         assert_eq!(read.content, "{\"version\":2,\"strokes\":[]}");
         assert_eq!(read.name, "测试 白板.sumink");
 
-        let md = save_sibling_markdown(&board, "# 标题\n").unwrap();
+        let md = save_sibling_markdown(&board, "# 标题\n", &Default::default()).unwrap();
         assert_eq!(md.name, "测试 白板.md");
         assert_eq!(
             fs::read_to_string(dir.join("测试 白板.md")).unwrap(),
@@ -419,8 +603,274 @@ mod tests {
             .unwrap_err()
             .contains("缺失.sumink"));
         assert!(write_text_file(&dir.join("不存在的目录").join("x.md"), "x").is_err());
-        assert!(save_sibling_markdown(Path::new(""), "x").is_err());
+        assert!(save_sibling_markdown(Path::new(""), "x", &Default::default()).is_err());
         fs::remove_dir_all(scratch("rw")).unwrap();
+    }
+
+    #[test]
+    fn an_added_extension_never_leads_to_another_existing_file() {
+        let dir = scratch("save-target");
+        let exts = vec!["sumink".to_string()];
+        fs::write(dir.join("笔记.v2.sumink"), "old").unwrap();
+        // The panel asked about 「笔记.v2」, not about the file it would end up replacing.
+        assert!(save_target(dir.join("笔记.v2"), &exts)
+            .unwrap_err()
+            .contains("笔记.v2.sumink"));
+        assert_eq!(
+            save_target(dir.join("笔记.v3"), &exts).unwrap(),
+            dir.join("笔记.v3.sumink")
+        );
+        // Chosen by its full name: the panel did ask.
+        assert_eq!(
+            save_target(dir.join("笔记.v2.sumink"), &exts).unwrap(),
+            dir.join("笔记.v2.sumink")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn transcript_goes_to_a_free_sibling_and_updates_itself() {
+        let dir = scratch("md-fresh");
+        let board = dir.join("notes.sumink");
+        let first = save_sibling_markdown(&board, "一", &Default::default()).unwrap();
+        assert_eq!(first.name, "notes.md");
+        assert_eq!(
+            first.sha256.as_deref(),
+            Some(crate::references::sha256_bytes("一".as_bytes()).as_str())
+        );
+
+        // Our own transcript, untouched since: updated in place, again and again.
+        let mut last = first;
+        for text in ["二", "三"] {
+            let options = SiblingMarkdownOptions {
+                previous_path: Some(last.path.clone().into()),
+                previous_sha256: last.sha256.clone(),
+                ..Default::default()
+            };
+            last = save_sibling_markdown(&board, text, &options).unwrap();
+            assert_eq!(last.name, "notes.md");
+            assert_eq!(fs::read_to_string(dir.join("notes.md")).unwrap(), text);
+        }
+        assert_eq!(names(&dir), ["notes.md"]);
+
+        // The user edited it: their version stays, the new transcript gets a name of its own …
+        fs::write(dir.join("notes.md"), "三，加上我的批注").unwrap();
+        let options = SiblingMarkdownOptions {
+            previous_path: Some(last.path.clone().into()),
+            previous_sha256: last.sha256.clone(),
+            ..Default::default()
+        };
+        let moved = save_sibling_markdown(&board, "四", &options).unwrap();
+        assert_eq!(moved.name, "notes（转写）.md");
+        assert_eq!(
+            fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "三，加上我的批注"
+        );
+        // … and is the one updated from then on.
+        let options = SiblingMarkdownOptions {
+            previous_path: Some(moved.path.clone().into()),
+            previous_sha256: moved.sha256.map(|s| s.to_uppercase()),
+            ..Default::default()
+        };
+        assert_eq!(
+            save_sibling_markdown(&board, "五", &options).unwrap().path,
+            moved.path
+        );
+        assert_eq!(names(&dir), ["notes.md", "notes（转写）.md"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_markdown_is_replaced_only_when_asked() {
+        let dir = scratch("md-unknown");
+        let board = dir.join("notes.sumink");
+        fs::write(dir.join("notes.md"), "my own notes").unwrap();
+        let write = |text: &str, options: SiblingMarkdownOptions| {
+            save_sibling_markdown(&board, text, &options).unwrap().name
+        };
+        assert_eq!(write("a", Default::default()), "notes（转写）.md");
+        assert_eq!(write("b", Default::default()), "notes（转写 2）.md");
+        assert_eq!(write("c", Default::default()), "notes（转写 3）.md");
+        // A previous path without its digest, or with a wrong one, proves nothing.
+        for sha256 in [None, Some("0".repeat(64)), Some(String::new())] {
+            let options = SiblingMarkdownOptions {
+                previous_path: Some(dir.join("notes.md")),
+                previous_sha256: sha256,
+                ..Default::default()
+            };
+            assert!(write("d", options).starts_with("notes（转写 "));
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "my own notes"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("notes（转写）.md")).unwrap(),
+            "a"
+        );
+
+        let overwrite = SiblingMarkdownOptions {
+            overwrite: true,
+            ..Default::default()
+        };
+        assert_eq!(write("e", overwrite), "notes.md");
+        assert_eq!(fs::read_to_string(dir.join("notes.md")).unwrap(), "e");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn attached_references_are_never_written_to() {
+        let dir = scratch("md-reference");
+        let board = dir.join("notes.sumink");
+        let reference = dir.join("notes.md");
+        fs::write(&reference, "reference").unwrap();
+        let sha256 = Some(crate::references::sha256_bytes(b"reference"));
+        // Neither `overwrite` nor a matching digest makes an attached file fair game, and another
+        // spelling of its path does not hide it.
+        for avoid in [
+            reference.clone(),
+            dir.join("sub").join("..").join("notes.md"),
+        ] {
+            fs::create_dir_all(dir.join("sub")).unwrap();
+            let options = SiblingMarkdownOptions {
+                avoid_paths: vec![PathBuf::new(), avoid],
+                previous_path: Some(reference.clone()),
+                previous_sha256: sha256.clone(),
+                overwrite: true,
+            };
+            let saved = save_sibling_markdown(&board, "transcript", &options).unwrap();
+            assert_eq!(saved.name, "notes（转写）.md");
+            assert_eq!(fs::read_to_string(&reference).unwrap(), "reference");
+            fs::remove_file(saved.path).unwrap();
+        }
+
+        // Attached but missing right now (moved, unmounted): its name is still not taken over.
+        fs::remove_file(&reference).unwrap();
+        let options = SiblingMarkdownOptions {
+            avoid_paths: vec![reference.clone(), dir.join("notes（转写）.md")],
+            ..Default::default()
+        };
+        let saved = save_sibling_markdown(&board, "transcript", &options).unwrap();
+        assert_eq!(saved.name, "notes（转写 2）.md");
+        assert!(!reference.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_markdown_next_to_the_board_counts_as_its_transcript() {
+        let dir = scratch("md-elsewhere");
+        let board = dir.join("a").join("notes.sumink");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        let sha256 = Some(crate::references::sha256_bytes(b"same"));
+        for previous in [
+            dir.join("b").join("notes.md"),
+            dir.join("a").join("notes.txt"),
+        ] {
+            fs::write(&previous, "same").unwrap();
+            let options = SiblingMarkdownOptions {
+                previous_path: Some(previous.clone()),
+                previous_sha256: sha256.clone(),
+                ..Default::default()
+            };
+            let saved = save_sibling_markdown(&board, "new", &options).unwrap();
+            assert_eq!(saved.name, "notes.md");
+            assert_eq!(fs::read_to_string(&previous).unwrap(), "same");
+            fs::remove_file(saved.path).unwrap();
+        }
+        // A folder that cannot be written to is an error, not an endless search for a name.
+        assert!(save_sibling_markdown(
+            &dir.join("missing").join("x.sumink"),
+            "x",
+            &Default::default()
+        )
+        .is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_reference_protects_the_reference() {
+        let dir = scratch("md-link");
+        let board = dir.join("notes.sumink");
+        let reference = dir.join("paper.md");
+        fs::write(&reference, "reference").unwrap();
+        std::os::unix::fs::symlink(&reference, dir.join("notes.md")).unwrap();
+        let options = SiblingMarkdownOptions {
+            avoid_paths: vec![reference.clone()],
+            overwrite: true,
+            ..Default::default()
+        };
+        let saved = save_sibling_markdown(&board, "transcript", &options).unwrap();
+        assert_eq!(saved.name, "notes（转写）.md");
+        assert_eq!(fs::read_to_string(&reference).unwrap(), "reference");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_through_a_symlink_keeps_the_link_and_the_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch("write-link");
+        fs::create_dir_all(dir.join("vault")).unwrap();
+        let real = dir.join("vault").join("真实.sumink");
+        fs::write(&real, "old").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        // A chain of two links, the first one relative.
+        symlink(&real, dir.join("second.sumink")).unwrap();
+        let link = dir.join("link.sumink");
+        symlink("second.sumink", &link).unwrap();
+
+        let is_link = |p: &Path| fs::symlink_metadata(p).unwrap().file_type().is_symlink();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let saved = write_text_file(&link, "new").unwrap();
+        assert_eq!(saved.path, link.to_string_lossy());
+        assert_eq!(saved.name, "link.sumink");
+        assert!(is_link(&link) && is_link(&dir.join("second.sumink")) && !is_link(&real));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(mode(&real), 0o600);
+        assert_eq!(names(&dir.join("vault")), ["真实.sumink"]);
+
+        // Plain files keep theirs too, read-only ones included.
+        let plain = dir.join("plain.sumink");
+        fs::write(&plain, "old").unwrap();
+        for bits in [0o640, 0o444] {
+            fs::set_permissions(&plain, fs::Permissions::from_mode(bits)).unwrap();
+            write_text_file(&plain, "new").unwrap();
+            assert_eq!(mode(&plain), bits);
+        }
+
+        // A dangling link gets its target created.
+        fs::remove_file(&real).unwrap();
+        write_text_file(&link, "again").unwrap();
+        assert!(is_link(&link));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "again");
+
+        // A loop is an error and leaves nothing behind.
+        symlink("loop-b", dir.join("loop-a")).unwrap();
+        symlink("loop-a", dir.join("loop-b")).unwrap();
+        assert!(write_text_file(&dir.join("loop-a"), "x").is_err());
+        assert_eq!(
+            names(&dir),
+            [
+                "link.sumink",
+                "loop-a",
+                "loop-b",
+                "plain.sumink",
+                "second.sumink",
+                "vault"
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,15 +1,21 @@
-use crate::{config::Target, connection::Connection, *};
+use crate::{
+    config::Target,
+    connection::{Connection, WorkDir},
+    *,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StateLock},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 
 pub struct AcpAgent {
     conn: Connection,
     init: Value,
+    /// The agent's own empty folder: the `cwd` of its process and of every session without a
+    /// sandbox.
     cwd: PathBuf,
 }
 
@@ -55,7 +61,9 @@ fn levels(opts: &Value) -> Vec<AcpConfigValue> {
         .unwrap_or_default()
 }
 
-pub(crate) fn canonical_sandbox(path: &Path) -> Result<PathBuf, AcpError> {
+/// `path` as a canonical folder strictly inside `$TMPDIR/Sumink-ACP/docs`, the only place an agent
+/// may be given read access to.
+pub fn canonical_sandbox(path: &Path) -> Result<PathBuf, AcpError> {
     let temp = std::env::temp_dir()
         .canonicalize()
         .map_err(|_| AcpError::InvalidSandbox)?;
@@ -73,8 +81,9 @@ impl AcpAgent {
         Self::start(&Target::try_from(target)?).await
     }
     pub(crate) async fn start(target: &Target) -> Result<Arc<Self>, AcpError> {
-        let cwd = std::env::temp_dir().join("Sumink-ACP");
-        let conn = Connection::launch(target, &cwd)?;
+        let work = WorkDir::create()?;
+        let cwd = work.path().to_path_buf();
+        let conn = Connection::launch(target, work)?;
         let hello = json!({
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
@@ -83,6 +92,12 @@ impl AcpAgent {
         let init = tokio::time::timeout(Duration::from_secs(60), conn.request("initialize", hello))
             .await
             .map_err(|_| AcpError::LaunchFailed("initialize 超时".into()))??;
+        if init
+            .pointer("/agentCapabilities/sessionCapabilities/close")
+            .is_some()
+        {
+            conn.enable_session_close();
+        }
         Ok(Arc::new(Self { conn, init, cwd }))
     }
     pub(crate) fn alive(&self) -> bool {
@@ -94,12 +109,21 @@ impl AcpAgent {
     pub(crate) async fn wait_stopped(&self) {
         self.conn.wait_stopped().await;
     }
+    async fn request_session(&self, params: Value) -> Result<Value, AcpError> {
+        let mut pending = PendingSession {
+            conn: &self.conn,
+            reply: self.conn.start("session/new", params)?,
+        };
+        (&mut pending.reply)
+            .await
+            .map_err(|_| AcpError::Cancelled)?
+    }
     async fn new_session(
         self: &Arc<Self>,
         sandbox: Option<PathBuf>,
     ) -> Result<(AcpSession, Value), AcpError> {
         let params = json!({"cwd":sandbox.as_deref().unwrap_or(&self.cwd),"mcpServers":[]});
-        let result = match self.conn.request("session/new", params.clone()).await {
+        let result = match self.request_session(params.clone()).await {
             Err(AcpError::Rpc { code: -32000, .. }) => {
                 let method = self.init["authMethods"][0]["id"]
                     .as_str()
@@ -108,8 +132,7 @@ impl AcpAgent {
                     .request("authenticate", json!({"methodId":method}))
                     .await
                     .map_err(|_| AcpError::AuthenticationRequired)?;
-                self.conn
-                    .request("session/new", params)
+                self.request_session(params)
                     .await
                     .map_err(|_| AcpError::AuthenticationRequired)?
             }
@@ -273,17 +296,7 @@ impl AcpSession {
             self.agent.conn.take_text(&self.id);
             *prompting = false;
         }
-        if self
-            .agent
-            .init
-            .pointer("/agentCapabilities/sessionCapabilities/close")
-            .is_some()
-        {
-            let _ = self
-                .agent
-                .conn
-                .start("session/close", json!({"sessionId":self.id}));
-        }
+        self.agent.conn.close_remote_session(&self.id);
     }
     pub async fn turn(
         &self,
@@ -352,6 +365,23 @@ impl AcpSession {
             Some("refusal") => Err(AcpError::Refused),
             _ if text.trim().is_empty() => Err(AcpError::EmptyReply),
             _ => Ok(text),
+        }
+    }
+}
+
+// A `session/new` on its way. Dropped by a cancelled request, it closes the session the agent may
+// already have answered with; `dispatch` closes one that is answered later.
+struct PendingSession<'a> {
+    conn: &'a Connection,
+    reply: oneshot::Receiver<Result<Value, AcpError>>,
+}
+impl Drop for PendingSession<'_> {
+    fn drop(&mut self) {
+        self.reply.close();
+        if let Ok(Ok(result)) = self.reply.try_recv() {
+            if let Some(id) = result["sessionId"].as_str() {
+                self.conn.close_remote_session(id);
+            }
         }
     }
 }

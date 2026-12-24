@@ -1,4 +1,6 @@
+mod allow;
 mod proxy;
+use allow::AllowList;
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
@@ -8,13 +10,17 @@ use axum::{
     Json, Router,
 };
 use sumink_acp::*;
-pub use proxy::{forward_openai_request, OpenAiProxyRequest, OpenAiProxyResponse};
+pub use proxy::{forward_openai_request, openai_client, OpenAiProxyRequest, OpenAiProxyResponse};
+/// Re-exported for the mobile shells, which link this crate but not `sumink-acp` itself.
+pub use sumink_acp::CancellationToken;
+use proxy::ProxyError;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::Arc,
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -25,6 +31,12 @@ pub struct BridgeStartRequest {
     pub port: u16,
     pub lan: bool,
     pub token: Option<String>,
+    /// ACP command lines remote clients may run besides the built-in presets: the providers
+    /// configured on the desktop.
+    pub allowed_targets: Vec<AcpTargetRequest>,
+    /// Whether `/v1/openai/proxy` may reach this machine and its local networks. Unset, that is
+    /// allowed only while the Bridge itself listens on this machine alone.
+    pub allow_private_openai: Option<bool>,
 }
 impl Default for BridgeStartRequest {
     fn default() -> Self {
@@ -32,9 +44,13 @@ impl Default for BridgeStartRequest {
             port: 18420,
             lan: false,
             token: None,
+            allowed_targets: Vec::new(),
+            allow_private_openai: None,
         }
     }
 }
+/// How often abandoned conversations are looked for.
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatusDto {
@@ -50,7 +66,25 @@ struct App {
     pool: Arc<AcpPool>,
     token: Arc<str>,
     http: reqwest::Client,
+    allow_private_openai: bool,
+    allowed: Arc<AllowList>,
     stop: CancellationToken,
+}
+impl App {
+    fn check_target(&self, command: &str, arguments: &str) -> Result<(), ApiError> {
+        let target = AcpTargetRequest {
+            command: command.into(),
+            arguments: arguments.into(),
+        };
+        if self.allowed.permits(&target) {
+            Ok(())
+        } else {
+            Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "该 ACP 命令未在桌面端允许列表中".into(),
+            ))
+        }
+    }
 }
 pub struct BridgeServer;
 pub struct BridgeHandle {
@@ -125,13 +159,13 @@ impl BridgeServer {
             token: token.clone(),
         };
         let stop = CancellationToken::new();
+        let allow_private_openai = req.allow_private_openai.unwrap_or(!req.lan);
         let state = App {
-            pool,
+            allowed: Arc::new(AllowList::new(&pool, &req.allowed_targets)),
+            pool: pool.clone(),
             token: token.into(),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?,
+            http: openai_client(allow_private_openai).map_err(|e| e.to_string())?,
+            allow_private_openai,
             stop: stop.clone(),
         };
         let app = Router::new()
@@ -150,6 +184,17 @@ impl BridgeServer {
             .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(state.clone(), access))
             .with_state(state);
+        let closing = stop.clone();
+        tokio::spawn(async move {
+            // A client that vanished never closes its conversations.
+            let mut tick = tokio::time::interval(REAP_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = closing.cancelled() => break,
+                    _ = tick.tick() => pool.reap_idle_conversations(),
+                };
+            }
+        });
         let signal = stop.clone();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -224,6 +269,16 @@ impl From<AcpError> for ApiError {
         Self(status, e.to_string())
     }
 }
+impl From<ProxyError> for ApiError {
+    fn from(e: ProxyError) -> Self {
+        let status = match e {
+            ProxyError::Invalid(_) => StatusCode::BAD_REQUEST,
+            ProxyError::Blocked(_) => StatusCode::FORBIDDEN,
+            ProxyError::Upstream(_) => StatusCode::BAD_GATEWAY,
+        };
+        Self(status, e.to_string())
+    }
+}
 impl From<JsonRejection> for ApiError {
     fn from(e: JsonRejection) -> Self {
         Self(StatusCode::BAD_REQUEST, e.body_text())
@@ -232,16 +287,20 @@ impl From<JsonRejection> for ApiError {
 type Input<T> = Result<Json<T>, JsonRejection>;
 type Output<T> = Result<Json<T>, ApiError>;
 async fn catalog(State(s): State<App>, req: Input<AcpTargetRequest>) -> Output<AcpModelCatalog> {
-    Ok(Json(s.pool.catalog(req?.0).await?))
+    let target = req?.0;
+    s.check_target(&target.command, &target.arguments)?;
+    Ok(Json(s.pool.catalog(target).await?))
 }
 async fn send(State(s): State<App>, req: Input<AcpSendRequest>) -> Output<Value> {
     let mut request = req?.0;
+    s.check_target(&request.command, &request.arguments)?;
     // Remote clients cannot grant access to desktop reference copies.
     request.sandbox_dir = None;
     Ok(Json(json!({"text":s.pool.send(request).await?})))
 }
 async fn open(State(s): State<App>, req: Input<AcpConversationOpenRequest>) -> Output<Value> {
     let mut request = req?.0;
+    s.check_target(&request.command, &request.arguments)?;
     request.sandbox_dir = None;
     Ok(Json(
         json!({"conversationId":s.pool.open_conversation(request).await?}),
@@ -264,12 +323,7 @@ async fn openai(
     State(s): State<App>,
     req: Input<OpenAiProxyRequest>,
 ) -> Output<OpenAiProxyResponse> {
-    let req = req?.0;
-    let (method, url) =
-        proxy::destination(&req).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(
-        proxy::forward(&s.http, req, method, url)
-            .await
-            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?,
+        proxy::forward(&s.http, req?.0, s.allow_private_openai).await?,
     ))
 }

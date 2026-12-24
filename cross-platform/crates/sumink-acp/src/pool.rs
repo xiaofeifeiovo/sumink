@@ -4,11 +4,29 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
 use uuid::Uuid;
+
+/// How long an open conversation may go unused before the pool closes it.
+const CONVERSATION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Runs `work` until `cancel` fires. Every step of a request cleans up after itself when its future
+/// is dropped: a starting agent is killed, a session on its way or a running turn is closed.
+async fn cancellable<T>(
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<T, AcpError>>,
+) -> Result<T, AcpError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AcpError::Cancelled),
+        result = work => result,
+    }
+}
 
 #[derive(Default)]
 struct Slot {
@@ -31,10 +49,22 @@ impl Slot {
         }
     }
 }
+struct Conversation {
+    slot: Arc<Slot>,
+    session: Arc<AcpSession>,
+    last_used: Instant,
+}
+impl Conversation {
+    /// Each running `send_conversation` holds its own clone of the session (taken under the
+    /// registry lock), so a turn that outlasts the idle timeout is never cut off.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.session) > 1
+    }
+}
 #[derive(Default)]
 struct Registry {
     agents: HashMap<(Target, Option<PathBuf>), Arc<Slot>>,
-    conversations: HashMap<String, (Arc<Slot>, Arc<AcpSession>)>,
+    conversations: HashMap<String, Conversation>,
 }
 impl Registry {
     fn clean(
@@ -51,9 +81,9 @@ impl Registry {
                 false
             }
         });
-        self.conversations.retain(|_, (slot, session)| {
-            if slot.stop.is_cancelled() {
-                session.close();
+        self.conversations.retain(|_, c| {
+            if c.slot.stop.is_cancelled() {
+                c.session.close();
                 false
             } else {
                 true
@@ -62,13 +92,40 @@ impl Registry {
         retired
     }
 }
-#[derive(Default)]
 pub struct AcpPool {
     registry: Mutex<Registry>,
+    idle_timeout: Duration,
+}
+impl Default for AcpPool {
+    fn default() -> Self {
+        Self::with_idle_timeout(CONVERSATION_IDLE_TIMEOUT)
+    }
 }
 impl AcpPool {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// A pool that closes conversations unused for `idle_timeout` (30 minutes by default).
+    pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            registry: Mutex::default(),
+            idle_timeout,
+        }
+    }
+    /// Closes every conversation left unused for longer than the idle timeout and returns how many.
+    /// Runs before each request; the Bridge also calls it on a timer, since a client that vanished
+    /// sends no more requests.
+    pub fn reap_idle_conversations(&self) -> usize {
+        let mut registry = self.registry.lock().unwrap();
+        let before = registry.conversations.len();
+        registry.conversations.retain(|_, c| {
+            let keep = c.in_use() || c.last_used.elapsed() < self.idle_timeout;
+            if !keep {
+                c.session.close();
+            }
+            keep
+        });
+        before - registry.conversations.len()
     }
     pub fn presets(&self) -> Vec<AcpPresetDto> {
         config::default_presets()
@@ -79,6 +136,7 @@ impl AcpPool {
         sandbox: Option<&Path>,
     ) -> Result<(Arc<Slot>, Arc<AcpAgent>), AcpError> {
         let key = Target::try_from(&req)?;
+        self.reap_idle_conversations();
         let slot = {
             let mut state = self.registry.lock().unwrap();
             state.clean(|_, _, s| s.agent.get().is_none_or(|a| a.alive()));
@@ -100,7 +158,18 @@ impl AcpPool {
         Ok((slot, agent))
     }
     pub async fn catalog(&self, target: AcpTargetRequest) -> Result<AcpModelCatalog, AcpError> {
-        self.agent(target, None).await?.1.model_catalog().await
+        self.catalog_with_cancel(target, CancellationToken::new())
+            .await
+    }
+    pub async fn catalog_with_cancel(
+        &self,
+        target: AcpTargetRequest,
+        cancel: CancellationToken,
+    ) -> Result<AcpModelCatalog, AcpError> {
+        cancellable(&cancel, async {
+            self.agent(target, None).await?.1.model_catalog().await
+        })
+        .await
     }
     async fn session(
         &self,
@@ -121,47 +190,77 @@ impl AcpPool {
         Ok((slot, session))
     }
     pub async fn send(&self, req: AcpSendRequest) -> Result<String, AcpError> {
-        let target = AcpTargetRequest {
-            command: req.command,
-            arguments: req.arguments,
-        };
-        let (slot, session) = self
-            .session(
-                target,
-                &req.model,
-                &req.thought_level,
-                req.sandbox_dir.as_deref(),
-            )
-            .await?;
-        session
-            .turn(req.parts, CancellationToken::new())
-            .await
-            .map_err(|e| slot.failure(e))
+        self.send_with_cancel(req, CancellationToken::new()).await
     }
-    pub async fn open_conversation(
+    /// Like [`Self::send`]; `cancel` stops it at any point (agent startup, session or turn) with
+    /// [`AcpError::Cancelled`].
+    pub async fn send_with_cancel(
         &self,
-        req: AcpConversationOpenRequest,
+        req: AcpSendRequest,
+        cancel: CancellationToken,
     ) -> Result<String, AcpError> {
         let target = AcpTargetRequest {
             command: req.command,
             arguments: req.arguments,
         };
-        let (slot, session) = self
-            .session(
+        cancellable(&cancel, async {
+            let (slot, session) = self
+                .session(
+                    target,
+                    &req.model,
+                    &req.thought_level,
+                    req.sandbox_dir.as_deref(),
+                )
+                .await?;
+            session
+                .turn(req.parts, cancel.clone())
+                .await
+                .map_err(|e| slot.failure(e))
+        })
+        .await
+    }
+    pub async fn open_conversation(
+        &self,
+        req: AcpConversationOpenRequest,
+    ) -> Result<String, AcpError> {
+        self.open_conversation_with_cancel(req, CancellationToken::new())
+            .await
+    }
+    /// Like [`Self::open_conversation`]. Cancelled before it returns an id, it leaves no
+    /// conversation behind: the session is closed on the agent as well.
+    pub async fn open_conversation_with_cancel(
+        &self,
+        req: AcpConversationOpenRequest,
+        cancel: CancellationToken,
+    ) -> Result<String, AcpError> {
+        let target = AcpTargetRequest {
+            command: req.command,
+            arguments: req.arguments,
+        };
+        let (slot, session) = cancellable(
+            &cancel,
+            self.session(
                 target,
                 &req.model,
                 &req.thought_level,
                 req.sandbox_dir.as_deref(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
         let mut registry = self.registry.lock().unwrap();
-        if slot.stop.is_cancelled() {
+        if cancel.is_cancelled() || slot.stop.is_cancelled() {
+            // Dropping `session` closes it.
             return Err(AcpError::Cancelled);
         }
         let id = Uuid::new_v4().to_string();
-        registry
-            .conversations
-            .insert(id.clone(), (slot, Arc::new(session)));
+        registry.conversations.insert(
+            id.clone(),
+            Conversation {
+                slot,
+                session: Arc::new(session),
+                last_used: Instant::now(),
+            },
+        );
         Ok(id)
     }
     pub async fn send_conversation(
@@ -169,17 +268,32 @@ impl AcpPool {
         id: &str,
         parts: Vec<PromptPart>,
     ) -> Result<String, AcpError> {
-        let session = self
-            .registry
-            .lock()
-            .unwrap()
-            .conversations
-            .get(id)
-            .map(|(_, s)| s.clone())
-            .ok_or(AcpError::UnknownConversation)?;
-        let result = session.turn(parts, CancellationToken::new()).await;
+        self.send_conversation_with_cancel(id, parts, CancellationToken::new())
+            .await
+    }
+    /// Any failure ends the conversation, a cancelled turn included: the agent may still be
+    /// answering it.
+    pub async fn send_conversation_with_cancel(
+        &self,
+        id: &str,
+        parts: Vec<PromptPart>,
+        cancel: CancellationToken,
+    ) -> Result<String, AcpError> {
+        self.reap_idle_conversations();
+        let session = {
+            let mut registry = self.registry.lock().unwrap();
+            let conversation = registry
+                .conversations
+                .get_mut(id)
+                .ok_or(AcpError::UnknownConversation)?;
+            conversation.last_used = Instant::now();
+            conversation.session.clone()
+        };
+        let result = session.turn(parts, cancel).await;
         if result.is_err() {
             let _ = self.close_conversation(id).await;
+        } else if let Some(c) = self.registry.lock().unwrap().conversations.get_mut(id) {
+            c.last_used = Instant::now();
         }
         result
     }
@@ -190,7 +304,7 @@ impl AcpPool {
             .conversations
             .remove(id)
             .ok_or(AcpError::UnknownConversation)?
-            .1
+            .session
             .close();
         Ok(())
     }

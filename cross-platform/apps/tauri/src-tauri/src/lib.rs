@@ -9,17 +9,23 @@
 pub mod clipboard;
 mod commands;
 pub mod files;
+pub mod inflight;
 pub mod keychain;
 #[cfg(desktop)]
 mod menu;
 #[cfg(target_os = "macos")]
 mod pressure;
+pub mod quit;
 pub mod references;
+#[cfg(target_os = "macos")]
+mod terminate;
 
 #[cfg(desktop)]
 use sumink_bridge::BridgeStatusDto;
 use clipboard::ClipboardWriter;
+use inflight::InflightRequests;
 use keychain::SecretStore;
+use quit::QuitGate;
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
@@ -33,6 +39,9 @@ use tauri::{Emitter, Manager, Runtime};
 pub const MAIN_WINDOW: &str = "main";
 pub const OPEN_FILE_EVENT: &str = "sumink://open-file";
 
+/// The error of a request stopped with `openai_cancel` / `acp_cancel` (same text as
+/// `sumink_acp::AcpError::Cancelled`).
+pub const REQUEST_CANCELLED: &str = "请求已取消";
 /// Shown when a mobile shell is asked for a desktop-only service.
 pub const ACP_UNSUPPORTED: &str =
     "此平台无法运行本地 ACP agent，请在设置里连接桌面端的 Companion Bridge";
@@ -80,8 +89,13 @@ pub struct OpenFilePayload {
 
 /// State shared by every IPC command.
 pub struct AppState {
-    /// OpenAI-compatible proxy client (rustls; same redirect policy as the Bridge's proxy).
+    /// OpenAI-compatible proxy client ([`sumink_bridge::openai_client`]: bounded waiting, no
+    /// redirects, local model servers allowed).
     pub http_client: reqwest::Client,
+    /// Running AI requests the frontend may cancel by id.
+    pub inflight: InflightRequests,
+    /// Holds quitting back until the frontend has saved.
+    pub quit: QuitGate,
     #[cfg(desktop)]
     pub acp_pool: Arc<sumink_acp::AcpPool>,
     /// Held while a document's ACP sandbox is built or removed: requests started together share one
@@ -104,10 +118,9 @@ pub struct AppState {
 impl AppState {
     pub fn new(keychain: Arc<dyn SecretStore>) -> Self {
         Self {
-            http_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("TLS backend initializes"),
+            http_client: sumink_bridge::openai_client(true).expect("TLS backend initializes"),
+            inflight: InflightRequests::default(),
+            quit: QuitGate::default(),
             #[cfg(desktop)]
             acp_pool: Arc::new(sumink_acp::AcpPool::new()),
             #[cfg(desktop)]
@@ -144,6 +157,11 @@ impl AppState {
         let mut pending = self.pending_open_files.lock().unwrap();
         self.frontend_ready.store(true, Ordering::SeqCst);
         std::mem::take(&mut *pending)
+    }
+
+    /// The frontend has loaded and listens to app events.
+    pub fn frontend_ready(&self) -> bool {
+        self.frontend_ready.load(Ordering::SeqCst)
     }
 
     // MARK: Bridge
@@ -246,6 +264,9 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>, state: AppState) -> taur
             commands::acp_conversation_close,
             commands::acp_prune,
             commands::acp_shutdown,
+            commands::acp_cancel,
+            commands::openai_cancel,
+            commands::confirm_quit_ready,
             commands::bridge_status,
             commands::bridge_start,
             commands::bridge_stop,
@@ -286,6 +307,11 @@ pub fn run() {
         if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
             pressure::install(&window);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = app.handle().clone();
+            terminate::install(move || quit::hold_quit(&handle, quit::leave));
+        }
         let cwd = std::env::current_dir().unwrap_or_default();
         let paths = board_paths_from_args(std::env::args_os().skip(1), &cwd);
         if !paths.is_empty() {
@@ -296,7 +322,16 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .menu(menu::build)
-        .on_menu_event(|app, event| menu::handle_event(app, event.id().as_ref()));
+        .on_menu_event(|app, event| menu::handle_event(app, event.id().as_ref()))
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == MAIN_WINDOW
+                    && quit::hold_quit(window.app_handle(), quit::leave)
+                {
+                    api.prevent_close();
+                }
+            }
+        });
 
     let app = builder
         .build(tauri::generate_context!())
@@ -314,14 +349,21 @@ pub fn run() {
                 deliver_open_files(app, paths);
             }
         }
+        #[cfg(desktop)]
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if quit::hold_quit(app, quit::leave) {
+                api.prevent_exit();
+            }
+        }
         tauri::RunEvent::Exit => {
             #[cfg(target_os = "macos")]
             pressure::uninstall();
             let state = app.state::<AppState>();
             tauri::async_runtime::block_on(state.shutdown());
-            // Read-only reference copies handed to ACP agents never outlive the app.
+            // Read-only reference copies handed to ACP agents never outlive the app. Only this
+            // process's own: another running instance has agents reading theirs.
             #[cfg(desktop)]
-            references::cleanup_all_sandboxes_in(&references::sandbox_root());
+            references::cleanup_all_sandboxes_in(&references::process_sandbox_root());
         }
         _ => {}
     });

@@ -24,7 +24,34 @@ struct State {
     pending: HashMap<u64, (String, Waiter)>,
     chunks: HashMap<String, String>,
     sessions: HashMap<String, Option<PathBuf>>,
+    /// The agent advertised `session/close`.
+    closes_sessions: bool,
     failure: Option<AcpError>,
+}
+
+/// An empty folder of its own for one agent process (`$TMPDIR/Sumink-ACP/work/<uuid>`), deleted
+/// once the process is gone. Agents take their working directory for the project they may read, so
+/// it must never contain the reference copies under `$TMPDIR/Sumink-ACP/docs`.
+pub(crate) struct WorkDir(PathBuf);
+
+impl WorkDir {
+    pub fn create() -> Result<Self, AcpError> {
+        let dir = std::env::temp_dir()
+            .join("Sumink-ACP")
+            .join("work")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).map_err(|e| AcpError::LaunchFailed(e.to_string()))?;
+        Ok(Self(dir))
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub(crate) struct Connection {
@@ -41,8 +68,7 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    pub fn launch(target: &Target, cwd: &Path) -> Result<Self, AcpError> {
-        std::fs::create_dir_all(cwd).map_err(|e| AcpError::LaunchFailed(e.to_string()))?;
+    pub fn launch(target: &Target, cwd: WorkDir) -> Result<Self, AcpError> {
         let mut cmd = Command::new(&target.path);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
@@ -51,7 +77,7 @@ impl Connection {
         let mut child = cmd
             .args(&target.args)
             .env("PATH", path)
-            .current_dir(cwd)
+            .current_dir(cwd.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -111,6 +137,8 @@ impl Connection {
             {
                 err_task.abort();
             }
+            // Only now: Windows refuses to delete a folder a process works in.
+            drop(cwd);
             let error =
                 AcpError::AgentExited(String::from_utf8_lossy(&tail.lock().unwrap()).into_owned());
             let mut state = reader_state.lock().unwrap();
@@ -162,6 +190,15 @@ impl Connection {
         let _ = self
             .out
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}));
+    }
+    /// The agent understands `session/close`, so a session nobody waits for any more gets closed.
+    pub fn enable_session_close(&self) {
+        self.state.lock().unwrap().closes_sessions = true;
+    }
+    pub fn close_remote_session(&self, id: &str) {
+        if self.state.lock().unwrap().closes_sessions {
+            let _ = self.start("session/close", json!({"sessionId": id}));
+        }
     }
     pub fn register_session(&self, id: &str, sandbox: Option<PathBuf>) -> Result<(), AcpError> {
         let mut state = self.state.lock().unwrap();
@@ -275,6 +312,7 @@ fn dispatch(msg: Value, state: &mut State, out: &mpsc::UnboundedSender<Value>) {
             }
         }
     } else if let Some((method, tx)) = msg["id"].as_u64().and_then(|id| state.pending.remove(&id)) {
+        let opened = method == "session/new";
         let result = if let Some(err) = msg.get("error") {
             Err(AcpError::Rpc {
                 method,
@@ -284,6 +322,13 @@ fn dispatch(msg: Value, state: &mut State, out: &mpsc::UnboundedSender<Value>) {
         } else {
             Ok(msg["result"].clone())
         };
-        let _ = tx.send(result);
+        let unread = tx.send(result).err();
+        // The request was cancelled before the agent answered: do not leave its session open.
+        if let (true, Some(Ok(result))) = (opened && state.closes_sessions, unread) {
+            if let Some(sid) = result["sessionId"].as_str() {
+                state.serial += 1;
+                let _ = out.send(json!({"jsonrpc":"2.0","id":state.serial,"method":"session/close","params":{"sessionId":sid}}));
+            }
+        }
     }
 }

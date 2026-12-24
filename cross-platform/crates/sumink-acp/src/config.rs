@@ -122,13 +122,38 @@ pub(crate) struct Target {
 impl TryFrom<&AcpTargetRequest> for Target {
     type Error = AcpError;
     fn try_from(req: &AcpTargetRequest) -> Result<Self, AcpError> {
-        let path =
-            locate(&req.command).ok_or_else(|| AcpError::LaunchFailed(req.command.clone()))?;
-        Ok(Self {
-            path,
-            args: split_arguments(&req.arguments),
-        })
+        let (path, args) = resolve_target(req)?;
+        Ok(Self { path, args })
     }
+}
+
+/// What launching `req` would execute: the located program and its split arguments. Two requests
+/// that resolve to the same pair run the same agent, however their command lines were spelled.
+pub fn resolve_target(req: &AcpTargetRequest) -> Result<(PathBuf, Vec<String>), AcpError> {
+    let path = locate(&req.command).ok_or_else(|| AcpError::LaunchFailed(req.command.clone()))?;
+    Ok((path, split_arguments(&req.arguments)))
+}
+
+const CLAUDE_NPX_ARGS: &str = "-y @agentclientprotocol/claude-agent-acp";
+const CODEX_NPX_ARGS: &str = "-y @agentclientprotocol/codex-acp";
+
+/// Every command line a built-in preset can take, installed or not. [`default_presets`] offers the
+/// one that fits this machine right now; a client may have saved another one earlier.
+pub fn preset_targets() -> Vec<AcpTargetRequest> {
+    [
+        ("agy", "acp"),
+        ("claude-agent-acp", ""),
+        ("claude-code-acp", ""),
+        ("npx", CLAUDE_NPX_ARGS),
+        ("codex-acp", ""),
+        ("npx", CODEX_NPX_ARGS),
+    ]
+    .into_iter()
+    .map(|(command, arguments)| AcpTargetRequest {
+        command: command.into(),
+        arguments: arguments.into(),
+    })
+    .collect()
 }
 
 pub fn default_presets() -> Vec<AcpPresetDto> {
@@ -138,13 +163,8 @@ pub fn default_presets() -> Vec<AcpPresetDto> {
     let codex = locate("codex-acp").map(|_| "codex-acp");
     [
         ("antigravity", "Antigravity", Some("agy"), "acp"),
-        (
-            "claude-code",
-            "Claude Code",
-            claude,
-            "-y @agentclientprotocol/claude-agent-acp",
-        ),
-        ("codex", "Codex", codex, "-y @agentclientprotocol/codex-acp"),
+        ("claude-code", "Claude Code", claude, CLAUDE_NPX_ARGS),
+        ("codex", "Codex", codex, CODEX_NPX_ARGS),
     ]
     .into_iter()
     .map(|(id, name, cmd, fallback)| {

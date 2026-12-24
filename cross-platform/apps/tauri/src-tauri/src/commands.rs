@@ -3,7 +3,7 @@
 //! parameters). Errors cross the IPC boundary as plain localized strings.
 
 use crate::{
-    files::{self, NativeFile, PdfExportOptions, SavedFile},
+    files::{self, NativeFile, PdfExportOptions, SavedFile, SiblingMarkdownOptions},
     AppState, PlatformInfoDto,
 };
 use sumink_bridge::{
@@ -82,15 +82,38 @@ pub async fn keychain_delete(state: State<'_, AppState>, account: String) -> Cmd
 
 // MARK: - OpenAI-compatible proxy (same code path as the Bridge's `/v1/openai/proxy`)
 
+/// `request_id` (unique per request) makes it cancellable with `openai_cancel`, which aborts the
+/// HTTP call.
 #[tauri::command]
 pub async fn openai_http_request(
     state: State<'_, AppState>,
     request: OpenAiProxyRequest,
+    request_id: Option<String>,
 ) -> CmdResult<OpenAiProxyResponse> {
-    sumink_bridge::forward_openai_request(&state.http_client, request).await
+    let call = state.inflight.register(request_id);
+    let cancel = call.token();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(crate::REQUEST_CANCELLED.into()),
+        response = sumink_bridge::forward_openai_request(&state.http_client, request) => response,
+    }
 }
 
-// MARK: - ACP
+/// Aborts the `openai_http_request` started with this id; a no-op when it is unknown or finished.
+#[tauri::command]
+pub fn openai_cancel(state: State<'_, AppState>, request_id: String) {
+    state.inflight.cancel(&request_id);
+}
+
+// MARK: - ACP (each `request_id` makes its request cancellable with `acp_cancel`)
+
+/// Stops the ACP request started with this id, whatever it is doing (agent startup, opening the
+/// session, waiting for the answer); a no-op when it is unknown or finished. A cancelled
+/// `acp_conversation_send` ends its conversation.
+#[tauri::command]
+pub fn acp_cancel(state: State<'_, AppState>, request_id: String) {
+    state.inflight.cancel(&request_id);
+}
 
 #[tauri::command]
 pub async fn acp_presets(state: State<'_, AppState>) -> CmdResult<Vec<AcpPresetDto>> {
@@ -111,23 +134,36 @@ pub async fn acp_presets(state: State<'_, AppState>) -> CmdResult<Vec<AcpPresetD
 pub async fn acp_catalog(
     state: State<'_, AppState>,
     request: AcpTargetRequest,
+    request_id: Option<String>,
 ) -> CmdResult<AcpModelCatalog> {
     #[cfg(desktop)]
-    return state.acp_pool.catalog(request).await.map_err(acp_error);
+    {
+        let call = state.inflight.register(request_id);
+        let work = state.acp_pool.catalog_with_cancel(request, call.token());
+        work.await.map_err(acp_error)
+    }
     #[cfg(mobile)]
     {
-        let _ = (state, request);
+        let _ = (state, request, request_id);
         Err(crate::ACP_UNSUPPORTED.into())
     }
 }
 
 #[tauri::command]
-pub async fn acp_send(state: State<'_, AppState>, request: AcpSendRequest) -> CmdResult<String> {
+pub async fn acp_send(
+    state: State<'_, AppState>,
+    request: AcpSendRequest,
+    request_id: Option<String>,
+) -> CmdResult<String> {
     #[cfg(desktop)]
-    return state.acp_pool.send(request).await.map_err(acp_error);
+    {
+        let call = state.inflight.register(request_id);
+        let work = state.acp_pool.send_with_cancel(request, call.token());
+        work.await.map_err(acp_error)
+    }
     #[cfg(mobile)]
     {
-        let _ = (state, request);
+        let _ = (state, request, request_id);
         Err(crate::ACP_UNSUPPORTED.into())
     }
 }
@@ -136,16 +172,18 @@ pub async fn acp_send(state: State<'_, AppState>, request: AcpSendRequest) -> Cm
 pub async fn acp_conversation_open(
     state: State<'_, AppState>,
     request: AcpConversationOpenRequest,
+    request_id: Option<String>,
 ) -> CmdResult<String> {
     #[cfg(desktop)]
-    return state
-        .acp_pool
-        .open_conversation(request)
-        .await
-        .map_err(acp_error);
+    {
+        let call = state.inflight.register(request_id);
+        let pool = &state.acp_pool;
+        let work = pool.open_conversation_with_cancel(request, call.token());
+        work.await.map_err(acp_error)
+    }
     #[cfg(mobile)]
     {
-        let _ = (state, request);
+        let _ = (state, request, request_id);
         Err(crate::ACP_UNSUPPORTED.into())
     }
 }
@@ -154,16 +192,19 @@ pub async fn acp_conversation_open(
 pub async fn acp_conversation_send(
     state: State<'_, AppState>,
     request: AcpConversationSendRequest,
+    request_id: Option<String>,
 ) -> CmdResult<String> {
     #[cfg(desktop)]
-    return state
-        .acp_pool
-        .send_conversation(&request.conversation_id, request.parts)
-        .await
-        .map_err(acp_error);
+    {
+        let call = state.inflight.register(request_id);
+        let id = &request.conversation_id;
+        let pool = &state.acp_pool;
+        let work = pool.send_conversation_with_cancel(id, request.parts, call.token());
+        work.await.map_err(acp_error)
+    }
     #[cfg(mobile)]
     {
-        let _ = (state, request);
+        let _ = (state, request, request_id);
         Err(crate::ACP_UNSUPPORTED.into())
     }
 }
@@ -276,12 +317,29 @@ pub async fn file_save_text<R: Runtime>(
     blocking(move || files::write_text_file(&target, &content).map(Some)).await
 }
 
+/// Writes the transcript next to the board and returns where it went, with its `sha256`. It never
+/// replaces a file it does not own: see [`files::save_sibling_markdown`].
 #[tauri::command]
 pub async fn file_save_sibling_markdown(
     board_path: String,
     content: String,
+    avoid_paths: Option<Vec<String>>,
+    previous_path: Option<String>,
+    previous_sha256: Option<String>,
+    overwrite: Option<bool>,
 ) -> CmdResult<SavedFile> {
-    blocking(move || files::save_sibling_markdown(&PathBuf::from(board_path), &content)).await
+    let options = SiblingMarkdownOptions {
+        avoid_paths: avoid_paths
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+        previous_path: previous_path.map(PathBuf::from),
+        previous_sha256,
+        overwrite: overwrite.unwrap_or(false),
+    };
+    blocking(move || files::save_sibling_markdown(&PathBuf::from(board_path), &content, &options))
+        .await
 }
 
 #[tauri::command]
@@ -311,6 +369,12 @@ pub async fn export_pdf_native(
 #[tauri::command]
 pub fn take_pending_open_files(state: State<'_, AppState>) -> Vec<String> {
     state.take_pending_open_files()
+}
+
+/// The answer to `sumink://before-quit`: autosave and secrets are written, the app may leave.
+#[tauri::command]
+pub fn confirm_quit_ready(state: State<'_, AppState>) {
+    state.quit.confirm();
 }
 
 // MARK: - Reference material (参考资料)
@@ -400,7 +464,7 @@ pub async fn suggest_board_name(
     .await
 }
 
-/// Atomically (re)builds `$TMPDIR/Sumink-ACP/docs/<doc-hash>/ref/` (≤ 150 MB, `manifest.json`).
+/// Atomically (re)builds `$TMPDIR/Sumink-ACP/docs/p<pid>/<doc-hash>/ref/` (≤ 150 MB, `manifest.json`).
 #[tauri::command]
 pub async fn prepare_acp_sandbox(
     state: State<'_, AppState>,
@@ -426,7 +490,7 @@ pub async fn cleanup_acp_sandbox(state: State<'_, AppState>, doc_hash: String) -
     let _guard = state.sandbox_lock.lock().await;
     #[cfg(desktop)]
     if let Some(hash) = references::sanitize_doc_hash(&doc_hash) {
-        let dir = references::sandbox_root().join(hash);
+        let dir = references::process_sandbox_root().join(hash);
         state.acp_pool.release_sandboxes(&dir).await;
     }
     #[cfg(mobile)]
