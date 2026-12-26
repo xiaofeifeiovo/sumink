@@ -1,5 +1,3 @@
-import { useRef } from 'react';
-import type { AppStore } from '../model/store';
 import type { Preferences } from '../model/preferences';
 import { colorToCss, colorToRgbHex, isLightColor, parseHexColor, sameColor } from '../model/color';
 import { ERASER_PRESETS, ERASER_RANGE, PEN_COLORS, PEN_WIDTHS, eraserPreset } from '../model/tools';
@@ -11,8 +9,13 @@ export const keepFocus = (e: React.PointerEvent | React.MouseEvent) => {
   if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
 };
 
-export function PenOptions({ store, prefs }: { store: AppStore; prefs: Preferences }) {
-  const colorInput = useRef<HTMLInputElement>(null);
+export interface ToolOptionsProps {
+  prefs: Preferences;
+  /** The toolbar also switches to the tool; 设置 only changes its defaults. */
+  onChange: (patch: Partial<Preferences>) => void;
+}
+
+export function PenOptions({ prefs, onChange }: ToolOptionsProps) {
   const custom = !PEN_COLORS.some((c) => sameColor(c.color, prefs.penColor));
   return (
     <div className="tool-options">
@@ -28,7 +31,7 @@ export function PenOptions({ store, prefs }: { store: AppStore; prefs: Preferenc
               aria-checked={active}
               className={`segmented__item${active ? ' is-active' : ''}`}
               onPointerDown={keepFocus}
-              onClick={() => store.setPenWidth(w.value)}
+              onClick={() => onChange({ penWidth: w.value })}
             >
               <span className="width-dot" style={{ width: w.dot, height: w.dot, background: colorToCss(prefs.penColor) }} />
               <span>{copy.penOptions[w.id]}</span>
@@ -52,7 +55,7 @@ export function PenOptions({ store, prefs }: { store: AppStore; prefs: Preferenc
               className={`swatch${active ? ' is-active' : ''}`}
               style={{ ['--swatch' as string]: c.hex }}
               onPointerDown={keepFocus}
-              onClick={() => store.setPenColor(c.color)}
+              onClick={() => onChange({ penColor: c.color })}
             >
               {active && <CheckIcon size={14} className="swatch__check" />}
             </button>
@@ -69,13 +72,12 @@ export function PenOptions({ store, prefs }: { store: AppStore; prefs: Preferenc
         </span>
         <span>{copy.penOptions.customColor}</span>
         <input
-          ref={colorInput}
           type="color"
           className="visually-hidden"
           value={colorToRgbHex(prefs.penColor)}
           onChange={(e) => {
             const color = parseHexColor(e.target.value);
-            if (color) store.setPenColor({ ...color, alpha: 255 });
+            if (color) onChange({ penColor: { ...color, alpha: 255 } });
           }}
         />
       </label>
@@ -83,7 +85,7 @@ export function PenOptions({ store, prefs }: { store: AppStore; prefs: Preferenc
   );
 }
 
-export function EraserOptions({ store, prefs }: { store: AppStore; prefs: Preferences }) {
+export function EraserOptions({ prefs, onChange }: ToolOptionsProps) {
   const active = eraserPreset(prefs.eraserRadius);
   const radius = prefs.eraserRadius;
   return (
@@ -98,7 +100,7 @@ export function EraserOptions({ store, prefs }: { store: AppStore; prefs: Prefer
             aria-checked={active?.id === p.id}
             className={`segmented__item${active?.id === p.id ? ' is-active' : ''}`}
             onPointerDown={keepFocus}
-            onClick={() => store.setEraserRadius(p.radius)}
+            onClick={() => onChange({ eraserRadius: p.radius })}
           >
             <span className="eraser-dot" style={{ width: Math.min(22, 4 + p.radius * 0.62), height: Math.min(22, 4 + p.radius * 0.62) }} />
             <span>{copy.eraserOptions.presets[p.id]}</span>
@@ -113,7 +115,7 @@ export function EraserOptions({ store, prefs }: { store: AppStore; prefs: Prefer
           step={1}
           value={Math.round(radius)}
           aria-label={copy.eraserOptions.sizeLabel}
-          onChange={(e) => store.setEraserRadius(Number(e.target.value))}
+          onChange={(e) => onChange({ eraserRadius: Number(e.target.value) })}
           style={{ ['--fill' as string]: `${((radius - ERASER_RANGE.min) / (ERASER_RANGE.max - ERASER_RANGE.min)) * 100}%` }}
         />
         <output className="slider-row__value">
@@ -129,7 +131,7 @@ export function EraserOptions({ store, prefs }: { store: AppStore; prefs: Prefer
   );
 }
 
-export function LassoOptions({ store, prefs }: { store: AppStore; prefs: Preferences }) {
+export function LassoOptions({ prefs, onChange }: ToolOptionsProps) {
   const modes = [
     { id: 'freeform' as const, title: copy.lassoOptions.freeform, hint: copy.lassoOptions.freeformHint, Icon: LassoIcon },
     { id: 'rectangle' as const, title: copy.lassoOptions.rectangle, hint: copy.lassoOptions.rectangleHint, Icon: MarqueeIcon },
@@ -148,7 +150,7 @@ export function LassoOptions({ store, prefs }: { store: AppStore; prefs: Prefere
               aria-checked={active}
               className={`mode-item${active ? ' is-active' : ''}`}
               onPointerDown={keepFocus}
-              onClick={() => store.setSelectionMode(id)}
+              onClick={() => onChange({ selectionMode: id })}
             >
               <span className="mode-item__icon">
                 <Icon size={22} />

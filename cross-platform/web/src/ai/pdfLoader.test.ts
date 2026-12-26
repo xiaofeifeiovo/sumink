@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { acquirePdfDocument, extractPdfMetadata, resetPdfCachesForTests } from './pdfLoader';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { stubIndexedDb } from '../platform/idbTestUtils';
+import { PdfRenderUnavailableError, acquirePdfDocument, clearPdfRenderCache, extractPdfMetadata, renderPdfPagePng, resetPdfCachesForTests } from './pdfLoader';
 
 /** A minimal text PDF with `pages` pages saying 「<tag> page N」. */
 function pdf(tag: string, pages: number): Uint8Array {
@@ -55,5 +56,55 @@ describe('open PDF documents', () => {
     const fixed = await acquirePdfDocument(pdf('ok', 1), 'broken');
     expect(fixed.doc.numPages).toBe(1);
     fixed.release();
+  }, 20_000);
+});
+
+describe('clearPdfRenderCache', () => {
+  afterEach(async () => {
+    await resetPdfCachesForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it('forgets the rendered pages, in memory and in the database, and nothing else', async () => {
+    const page = { base64: 'UE5H', width: 10, height: 20, storedAt: 1 };
+    const db = stubIndexedDb({
+      documents: { 'draft:a': { json: '{}', name: 'a', updatedAt: 1 } },
+      references: { abc: { sha256: 'abc' } },
+      pdfRenders: { 'v2:paper:1:1600:full': page, 'v2:paper:2:1600:full': page, 'v2:book:7:1600:full': page },
+    });
+    const paper = pdf('paper', 2);
+    // Read from the database once, then from memory: counted once.
+    expect(await renderPdfPagePng(paper, 'paper', 1)).toEqual({ base64: 'UE5H', width: 10, height: 20 });
+    expect(await clearPdfRenderCache()).toBe(3);
+    expect(db.records.pdfRenders.size).toBe(0);
+    expect([...db.written]).toEqual(['pdfRenders']);
+    expect(db.records.documents.size).toBe(1);
+    expect(db.records.references.size).toBe(1);
+    // Drawn again on next use (which takes a canvas, so not here).
+    await expect(renderPdfPagePng(paper, 'paper', 1)).rejects.toThrow(PdfRenderUnavailableError);
+    expect(await clearPdfRenderCache()).toBe(0);
+    db.close();
+  }, 20_000);
+
+  it('never closes a document in use, only idle ones', async () => {
+    const reader = await acquirePdfDocument(pdf('reader', 2), 'reader');
+    const idle = await acquirePdfDocument(pdf('idle', 1), 'idle');
+    const outline = reader.doc.getOutline(); // on its way while the cache is cleared
+    idle.release();
+    expect(await clearPdfRenderCache()).toBe(0);
+    expect(idle.doc.loadingTask.destroyed).toBe(true);
+    expect(reader.doc.loadingTask.destroyed).toBe(false);
+    expect(await outline).toBeNull();
+    expect((await reader.doc.getPage(2)).pageNumber).toBe(2);
+    // Still shared, and closed like any other once released.
+    const again = await acquirePdfDocument(pdf('reader', 2), 'reader');
+    expect(again.doc).toBe(reader.doc);
+    again.release();
+    reader.release();
+    await clearPdfRenderCache();
+    expect(reader.doc.loadingTask.destroyed).toBe(true);
+    const reopened = await acquirePdfDocument(pdf('idle', 1), 'idle');
+    expect(reopened.doc.numPages).toBe(1);
+    reopened.release();
   }, 20_000);
 });

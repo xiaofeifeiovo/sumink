@@ -6,11 +6,13 @@ import { AiController } from './controller';
 import { CONFIG_KEY } from './settings';
 import { fakeRenderer, testEngine } from './testHarness';
 import type { FetchFn } from './openai';
+import { MemoryReferenceCache } from '../platform/referenceCache';
 import { createWebAdapter } from '../platform/webAdapter';
 import type { AcpPresetDto, BridgeStartRequest, BridgeStatusDto, PlatformAdapter, PlatformInfo, ReferenceFileDto, ReferenceScanResult, SaveSiblingMarkdownOptions } from '../platform/types';
 import type { BoardContextRecord } from '../wasm/contract';
 import { MemoryAuthorizationRegistry, ReferenceStore, type ReferencePlatform } from './referenceStore';
 import { copy } from '../ui/copy';
+import { createSettingsNavigator } from '../model/settingsNavigator';
 
 class MemoryKV {
   map = new Map<string, string>();
@@ -115,12 +117,13 @@ describe('AiController', () => {
     expect(JSON.parse(t.storage.getItem(CONFIG_KEY)!).segmentationMode).toBe('geometric');
   });
 
-  it('refuses to switch 自动检查 on without a configured model and opens 设置', () => {
+  it('refuses to switch 自动检查 on without a configured model and opens 设置 on its card', () => {
     const t = setup(async () => reply(''));
     t.ai.settings.updateRoute('check', { model: '' });
+    expect(t.ai.settingsNavigator.snapshot().open).toBe(false);
     t.ai.toggleAutoCheck();
     expect(t.ai.checker.state.enabled).toBe(false);
-    expect(t.ai.snapshot().settingsOpen).toBe(true);
+    expect(t.ai.settingsNavigator.snapshot()).toMatchObject({ open: true, target: { section: 'ai-modules', module: 'check' } });
   });
 
   it('desktop 全局转换 also writes <name>.md next to a saved board', async () => {
@@ -150,6 +153,11 @@ describe('AiController', () => {
     expect(saved).toEqual([{ boardPath: '/Users/me/notes.sumink', content: '# 笔记\n' }]);
     expect(t.ai.snapshot().documentResult?.savedTo).toBe('/Users/me/notes.md');
     expect(t.store.snapshot().toasts.some((toast) => toast.message.includes('notes.md'))).toBe(true);
+    // Switched off in 设置 → 文档与导出: the result still opens, no file is written.
+    t.store.updatePrefs({ siblingMarkdown: false });
+    expect((await t.ai.convertDocument())?.markdown).toBe('# 笔记\n');
+    expect(saved).toHaveLength(1);
+    expect(t.ai.snapshot().documentResult?.savedTo).toBeNull();
     // Desktop lists the built-in ACP presets; routing a module to one prunes the other agents.
     expect(t.ai.settings.settings.providers.some((p) => p.id === 'acp.antigravity')).toBe(true);
     t.ai.settings.updateRoute('check', { providerId: 'acp.antigravity' });
@@ -272,6 +280,198 @@ function askSetup(options: { info?: PlatformInfo; adapter?: Partial<PlatformAdap
     )!;
   return { store, ai, ink, requests, replies, referenceStore };
 }
+
+describe('AiController: the way to 设置', () => {
+  type Setup = ReturnType<typeof askSetup>;
+  /** Where the window is, once an attempt (or the button of its toast) opened it. */
+  const target = (t: Setup) => {
+    const { open, target: shown } = t.ai.settingsNavigator.snapshot();
+    return open ? shown : null;
+  };
+  const unconfigured = (module: 'ask' | 'formula' | 'document' | 'segmentation' | 'check') => {
+    const t = askSetup();
+    const s = t.ink(0);
+    t.store.setSelection([s.id]);
+    t.ai.settings.updateRoute(module, { model: '' });
+    return t;
+  };
+
+  it('「AI 设置…」 opens 功能与模型; a page or card can be named', () => {
+    const t = askSetup();
+    t.ai.openSettings();
+    expect(target(t)).toEqual({ section: 'ai-modules' });
+    t.ai.openSettings({ section: 'ai-providers', providerId: 'openai-default' });
+    expect(target(t)).toEqual({ section: 'ai-providers', providerId: 'openai-default' });
+  });
+
+  it('shares the navigator of the app', () => {
+    const settingsNavigator = createSettingsNavigator();
+    const store = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    const ai = new AiController({ store, images: new ImageCache(), storage: null, renderer: fakeRenderer(), settingsNavigator });
+    ai.openSettings({ section: 'about' });
+    expect(settingsNavigator.snapshot()).toMatchObject({ open: true, target: { section: 'about' } });
+  });
+
+  it.each([
+    ['ask', (t: Setup) => t.ai.askSelection()],
+    ['formula', (t: Setup) => t.ai.convertSelectionLatex()],
+    ['check', (t: Setup) => t.ai.toggleAutoCheck()],
+  ] as const)('asking for %s without a model opens its card at once', async (module, attempt) => {
+    const t = unconfigured(module);
+    await attempt(t);
+    expect(target(t)).toEqual({ section: 'ai-modules', module });
+    expect(t.store.toasts.at(-1)?.message).toBe(copy.toasts.aiNotConfigured);
+    expect(t.requests).toHaveLength(0);
+  });
+
+  it.each([
+    ['formula', (t: Setup) => t.ai.convertFormula({ x: 0, y: 0, width: 200, height: 200 })],
+    ['document', (t: Setup) => t.ai.convertDocument()],
+    ['segmentation', (t: Setup) => t.ai.runLabeling()],
+    ['segmentation', (t: Setup) => t.ai.runSegmentation(false)],
+  ] as const)('a %s job without a model says so, with 「前往设置」 to its card', async (module, attempt) => {
+    const t = unconfigured(module);
+    await attempt(t);
+    expect(target(t)).toBeNull(); // the toast must not interrupt the writing
+    const toast = t.store.toasts.at(-1)!;
+    expect(toast).toMatchObject({ message: copy.toasts.aiNotConfigured, tone: 'error', action: { label: copy.actions.goToSettings } });
+    toast.action!.onClick();
+    expect(target(t)).toEqual({ section: 'ai-modules', module });
+  });
+
+  it('an agent that cannot run here leads to its service', async () => {
+    const t = askSetup();
+    t.ink(0);
+    const { id } = t.ai.settings.addProvider('acp');
+    t.ai.settings.updateProvider(id, { command: 'some-agent' });
+    t.ai.settings.updateRoute('document', { providerId: id, model: 'm' });
+    expect(await t.ai.convertDocument()).toBeNull();
+    t.store.toasts.at(-1)!.action!.onClick();
+    expect(target(t)).toEqual({ section: 'ai-providers', providerId: id });
+  });
+
+  it('other failures offer no settings', async () => {
+    const t = askSetup();
+    t.ink(0);
+    t.ai.transcriber.transcribeDocument = async () => {
+      throw new Error('HTTP 500');
+    };
+    await t.ai.convertDocument();
+    const toast = t.store.toasts.at(-1)!;
+    expect(toast.message).toBe(copy.toasts.aiRequestFailed('HTTP 500'));
+    expect(toast.action).toBeUndefined();
+  });
+});
+
+describe('AiController: 移除全部服务连接', () => {
+  it('leaves one unused service in a browser, keeps the Bridge and says so', async () => {
+    const t = askSetup();
+    t.ai.settings.addProvider('openAI');
+    t.ai.settings.updateBridge({ url: 'http://127.0.0.1:18420', token: 'pair', enabled: false });
+    await t.ai.removeAllProviders();
+    const { providers, routes, bridge } = t.ai.settings.settings;
+    expect(providers.map((p) => [p.id, p.baseUrl, p.apiKey])).toEqual([['openai-default', expect.any(String), '']]);
+    expect(Object.values(routes).every((r) => r.model === '')).toBe(true);
+    expect(bridge).toMatchObject({ url: 'http://127.0.0.1:18420', token: 'pair' });
+    expect(t.store.toasts.at(-1)?.message).toBe(copy.toasts.providersRemoved);
+  });
+
+  it('asks the desktop for its agents again, without starting one', async () => {
+    const calls: string[] = [];
+    const preset: AcpPresetDto = { id: 'acp.claude-code', name: 'Claude Code (ACP)', command: '/opt/bin/claude-agent-acp', arguments: '', available: true, isNpx: false };
+    const refuse = (name: string) => async (): Promise<never> => {
+      calls.push(name);
+      throw new Error('must not run');
+    };
+    const adapter: Partial<PlatformAdapter> = {
+      acpPresets: async () => {
+        calls.push('acpPresets');
+        return [preset];
+      },
+      acpPrune: async () => undefined,
+      acpCatalog: refuse('acpCatalog'),
+      acpSend: refuse('acpSend'),
+      acpConversationOpen: refuse('acpConversationOpen'),
+      bridgeStart: refuse('bridgeStart'),
+      getSecret: async () => null,
+      setSecret: async () => undefined,
+      deleteSecret: async () => undefined,
+    };
+    const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: true, supportsKeychain: true, supportsBridgeServer: true, supportsNativeFiles: true };
+    const t = askSetup({ info, adapter });
+    await settle();
+    calls.length = 0;
+    await t.ai.removeAllProviders();
+    await settle();
+    expect(calls).toEqual(['acpPresets']);
+    expect(t.ai.settings.settings.providers.find((p) => p.id === 'acp.claude-code')?.command).toBe('/opt/bin/claude-agent-acp');
+  });
+
+  it('is done only when the keychain has deleted the keys; a refusal is reported as one', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const secrets = new Map<string, string>();
+    let locked = false;
+    let answer = Promise.resolve();
+    const guard = async () => {
+      await answer;
+      if (locked) throw new Error('errSecInteractionNotAllowed');
+    };
+    const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: false, supportsKeychain: true, supportsBridgeServer: false, supportsNativeFiles: true };
+    const t = askSetup({
+      info,
+      adapter: {
+        getSecret: async (account) => secrets.get(account) ?? null,
+        setSecret: async (account, secret) => void secrets.set(account, secret),
+        deleteSecret: async (account) => {
+          await guard();
+          secrets.delete(account);
+        },
+      },
+    });
+    const messages = () => t.store.toasts.map((x) => [x.tone, x.message]);
+    t.ai.settings.updateProvider('openai-default', { apiKey: 'sk-1' });
+    await t.ai.settings.flushSecrets();
+
+    locked = true;
+    await t.ai.removeAllProviders();
+    expect(messages()).toEqual([['error', copy.toasts.secretDeleteFailed]]);
+    expect([...secrets.values()]).toEqual(['sk-1']);
+
+    // Unlocked and tried again: said to be done when it is, not before.
+    locked = false;
+    let release!: () => void;
+    answer = new Promise((resolve) => (release = resolve));
+    const removing = t.ai.removeAllProviders();
+    await settle();
+    expect(messages()).toHaveLength(1);
+    release();
+    await removing;
+    expect(messages().at(-1)).toEqual(['success', copy.toasts.providersRemoved]);
+    expect(secrets.size).toBe(0);
+    vi.restoreAllMocks();
+  });
+
+  it('in a browser, the presets of a Bridge that was replaced while it answered are ignored', async () => {
+    const answers = new Map<string, (command: string) => void>();
+    const t = setup(async (url) => {
+      const { host, pathname } = new URL(String(url));
+      if (!pathname.endsWith('/presets')) return reply('');
+      const command = await new Promise<string>((resolve) => answers.set(host, resolve));
+      return new Response(JSON.stringify({ presets: [{ id: 'acp.claude-code', name: 'Claude Code (ACP)', command, arguments: '', available: true, isNpx: false }] }));
+    });
+    const command = () => t.ai.settings.settings.providers.find((p) => p.id === 'acp.claude-code')?.command;
+    t.ai.settings.updateBridge({ enabled: true, url: 'http://192.168.1.10:18420', token: 'a' });
+    await t.ai.removeAllProviders();
+    t.ai.settings.updateBridge({ url: 'http://192.168.1.20:18420' });
+    answers.get('192.168.1.10:18420')!('claude-from-a');
+    await settle();
+    expect(command()).toBe('npx');
+    await t.ai.removeAllProviders();
+    answers.get('192.168.1.20:18420')!('claude-from-b');
+    await settle();
+    expect(command()).toBe('claude-from-b');
+  });
+});
 
 describe('AiController: 局部提问', () => {
   it('without a selection: switches to the lasso and asks to select first', () => {
@@ -418,6 +618,120 @@ describe('AiController: 参考资料', () => {
     expect(prepared).toHaveLength(2);
     t.store.newBoard();
     expect(cleaned).toEqual(prepared);
+  });
+});
+
+describe('AiController: 存储与数据', () => {
+  const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: true, supportsKeychain: false, supportsBridgeServer: false, supportsNativeFiles: true };
+  const scan = (...files: ReferenceFileDto[]): ReferenceScanResult => ({ files, truncated: false, skippedCount: 0, skipped: [] });
+
+  /** A desktop with these files attached whose 局部提问 goes to an agent, which reads them in a sandbox. */
+  async function withAgent(...names: string[]) {
+    const paths = names.map((name) => `/docs/${name}`);
+    const sandboxes = new Map<string, string[]>();
+    const t = askSetup({
+      info,
+      files: Object.fromEntries(paths.map((path) => [path, `# ${path}`])),
+      adapter: {
+        acpPresets: async () => [],
+        prepareAcpSandbox: async (hash, entries) => {
+          sandboxes.set(hash, entries.map((e) => e.sourcePath));
+          return { sandboxDir: `/tmp/Sumink-ACP/docs/${hash}/ref`, files: entries.map((e) => ({ ...e, size: 1, sha256: 's' })), skipped: [], totalBytes: 1 };
+        },
+        cleanupAcpSandbox: async (hash) => void sandboxes.delete(hash),
+        acpSend: async () => '答',
+      },
+    });
+    const { id } = t.ai.settings.addProvider('acp');
+    t.ai.settings.updateProvider(id, { command: 'agy', arguments: 'acp' });
+    t.ai.settings.updateRoute('ask', { providerId: id, model: 'g' });
+    await t.ai.attachReferenceFiles(scan(...paths.map((path) => fileDto(path, `# ${path}`))));
+    const revoked = vi.spyOn(t.ai.checker, 'revokeReferenceTools');
+    return {
+      ...t,
+      toolsRevoked: () => revoked.mock.calls.length,
+      /** The files agents have a copy of now. */
+      copies: () => [...sandboxes.values()].flat(),
+      ask: async () => {
+        t.store.setSelection([t.ink(0).id]);
+        const ask = t.ai.askSelection('?')!;
+        await settle(10);
+        expect(t.store.ask(ask)?.status).toBe('ready');
+      },
+    };
+  }
+
+  it('撤销 an authorized path: agents lose their copies, and the board is not edited', async () => {
+    const t = await withAgent('a.md', 'b.md');
+    await t.ask();
+    t.store.markFileSaved('notes', null, '/docs/notes.sumink');
+    expect(t.copies()).toEqual(['/docs/a.md', '/docs/b.md']);
+    const before = { editSeq: t.store.editSeq, fileDirty: t.store.fileDirty, context: t.store.context };
+    expect(before.fileDirty).toBe(false);
+
+    t.ai.revokeReferencePath('/docs/a.md');
+    expect(t.store.toasts.at(-1)).toMatchObject({ message: copy.settings.storage.revoked, tone: 'success' });
+    expect(t.copies()).toEqual([]);
+    expect(t.toolsRevoked()).toBe(1);
+    expect(t.referenceStore.item('ref_1')).toMatchObject({ needsAuthorization: true });
+    expect(t.referenceStore.authorizedPathList()).toEqual(['/docs/b.md']);
+    expect({ editSeq: t.store.editSeq, fileDirty: t.store.fileDirty, context: t.store.context }).toEqual(before);
+
+    // The next question goes on with what is still allowed.
+    await t.ask();
+    expect(t.copies()).toEqual(['/docs/b.md']);
+  });
+
+  it('撤销 also takes back a file that was detached from the board after an agent got it', async () => {
+    const t = await withAgent('a.md', 'b.md');
+    await t.ask();
+    t.ai.removeReferenceItem('ref_2');
+    expect(t.copies()).toEqual(['/docs/a.md', '/docs/b.md']); // nothing else takes it away
+    t.ai.revokeReferencePath('/docs/b.md');
+    expect(t.copies()).toEqual([]);
+    expect(t.toolsRevoked()).toBe(1);
+    await t.ask();
+    expect(t.copies()).toEqual(['/docs/a.md']);
+  });
+
+  it('撤销 of a path no agent ever got anything from disturbs nothing that runs', async () => {
+    const t = await withAgent('a.md', 'b.md');
+    t.ai.removeReferenceItem('ref_2');
+    await t.ask();
+    t.ai.revokeReferencePath('/docs/b.md');
+    expect(t.store.toasts.at(-1)).toMatchObject({ message: copy.settings.storage.revoked, tone: 'success' });
+    expect(t.copies()).toEqual(['/docs/a.md']);
+    expect(t.toolsRevoked()).toBe(0);
+  });
+
+  it('says when a revocation could not be saved', async () => {
+    const t = askSetup({ info, files: { '/docs/a.md': '# A' }, adapter: { acpPresets: async () => [] } });
+    t.referenceStore.revokeAuthorization = () => ({ lost: [], saved: false });
+    t.ai.revokeReferencePath('/docs/a.md');
+    expect(t.store.toasts.at(-1)).toMatchObject({ message: copy.settings.storage.revokedForNow, tone: 'error' });
+  });
+
+  it('the clean-up of reference copies knows what the open board refers to, also while it loads', async () => {
+    const cache = new MemoryReferenceCache();
+    const t = askSetup({ files: {} });
+    const context = t.ai.copyCleanupContext(cache, async () => []);
+    expect([...context.openBoard()]).toEqual([]);
+    const source = new AppStore({ engine: testEngine(), initialPreferences: defaultPreferences(false) });
+    source.setContext({
+      roots: [{ id: 'root_1', kind: 'file', name: 'a.md' }, { id: 'root_2', kind: 'file', name: 'b.md' }],
+      items: [{ id: 'ref_1', name: 'a.md', kind: 'markdown', sourceKind: 'file', sha256: 'aaa' }, { id: 'ref_2', name: 'b.md', kind: 'markdown', sourceKind: 'file' }],
+    });
+    t.store.loadJson(source.serialize(), 'paper');
+    expect([...context.openBoard()]).toContain('aaa');
+    await settle();
+    expect(new Set(context.openBoard())).toEqual(new Set(['aaa']));
+    // A browser may have more tabs; what its drafts say about them decides.
+    expect(await context.otherTabs()).toBe('unknown');
+    t.store.otherTabs = async () => 'open';
+    expect(await context.otherTabs()).toBe('open');
+    // The mobile app has one window, whatever its WebView supports.
+    const mobile = askSetup({ info: { ...info, os: 'ios', isMobile: true, supportsAcp: false, supportsNativeFiles: false } });
+    expect(await mobile.ai.copyCleanupContext(cache, async () => []).otherTabs()).toBe('none');
   });
 });
 
@@ -723,16 +1037,21 @@ describe('AiController: the desktop Bridge follows 设置', () => {
 describe('AiController: keychain trouble', () => {
   it('is shown once per kind while the message is up', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { secretReadFailed, secretWriteFailed, secretDeleteFailed } = copy.toasts;
     const denied = () => Promise.reject(new Error('denied'));
     const info: PlatformInfo = { runtime: 'tauri', os: 'macos', isMobile: false, supportsAcp: false, supportsKeychain: true, supportsBridgeServer: false, supportsNativeFiles: true };
     const t = askSetup({ info, adapter: { getSecret: denied, setSecret: denied, deleteSecret: denied } });
     await t.ai.settings.apiKey('openai-default');
     await t.ai.settings.apiKey('openai-default');
-    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.secretReadFailed]);
+    expect(t.store.toasts.map((x) => x.message)).toEqual([secretReadFailed]);
     t.ai.settings.updateProvider('openai-default', { apiKey: 'sk-1' });
     await t.ai.settings.flushSecrets();
     await t.ai.settings.flushSecrets();
-    expect(t.store.toasts.map((x) => x.message)).toEqual([copy.toasts.secretReadFailed, copy.toasts.secretWriteFailed]);
+    expect(t.store.toasts.map((x) => x.message)).toEqual([secretReadFailed, secretWriteFailed]);
+    t.ai.settings.updateProvider('openai-default', { apiKey: '' });
+    await t.ai.settings.flushSecrets();
+    await t.ai.settings.flushSecrets();
+    expect(t.store.toasts.map((x) => x.message)).toEqual([secretReadFailed, secretWriteFailed, secretDeleteFailed]);
     vi.restoreAllMocks();
   });
 });

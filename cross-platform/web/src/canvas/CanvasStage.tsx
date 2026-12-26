@@ -10,6 +10,7 @@ import { createInteractionState } from './interaction';
 import { CanvasRenderer, Layer } from './renderer';
 import { detailsButtonAt } from './autoCheckOverlay';
 import type { AiController } from '../ai/controller';
+import { fileDropHandlers } from '../ui/fileDrop';
 
 export interface CanvasServices {
   paths: StrokePathCache;
@@ -147,36 +148,17 @@ export function CanvasStage({ store, engine, services, commands, ai = null, layo
     };
   }, [layoutKey]);
 
-  const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
+  const dropHandlers = fileDropHandlers({
+    highlight: setDropActive,
+    drop: (files, e: React.DragEvent<HTMLDivElement>) => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const center = store.screenToCanvas({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      commandsRef.current.dropFiles(files, center);
+    },
+  });
 
   return (
-    <div
-      ref={stageRef}
-      className={`stage${dropActive ? ' stage--drop' : ''}`}
-      onDragEnter={(e) => {
-        if (!hasFiles(e)) return;
-        e.preventDefault();
-        setDropActive(true);
-      }}
-      onDragOver={(e) => {
-        if (!hasFiles(e)) return;
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
-      }}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) setDropActive(false);
-      }}
-      onDrop={(e) => {
-        if (!hasFiles(e)) return;
-        e.preventDefault();
-        setDropActive(false);
-        const files = Array.from(e.dataTransfer.files);
-        if (files.length === 0) return;
-        const rect = e.currentTarget.getBoundingClientRect();
-        const center = store.screenToCanvas({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-        commandsRef.current.dropFiles(files, center);
-      }}
-    >
+    <div ref={stageRef} className={`stage${dropActive ? ' stage--drop' : ''}`} {...dropHandlers}>
       <canvas ref={staticRef} className="layer layer--static" aria-hidden="true" />
       <canvas ref={liveRef} className="layer layer--live" aria-hidden="true" />
       <canvas ref={overlayRef} className="layer layer--overlay" aria-hidden="true" />

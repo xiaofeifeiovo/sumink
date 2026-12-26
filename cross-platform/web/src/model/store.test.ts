@@ -3,7 +3,7 @@ import type { AskRecord, AutoCheckStateRecord, BoardContextRecord, InkPoint, Pin
 import { deriveAskGeometry, hasExportableContent, rectToTuple } from './board';
 import { createFallbackEngine } from '../wasm/fallbackEngine';
 import { eraseStrokes } from './erase';
-import { defaultPreferences } from './preferences';
+import { PAGE_PREFERENCES, PREF_KEYS, defaultPreferences, savePreferences, type Preferences } from './preferences';
 import { textDigest } from './hash';
 import { MemoryStorage, type StoredDocument } from './storage';
 import { saveIndicator } from '../ui/StatusBar';
@@ -497,7 +497,8 @@ describe('AppStore: relaunch with a file that may have changed on disk', () => {
 
   const [ONE, TWO, THREE] = [boardText(1), boardText(2), boardText(3)];
 
-  async function relaunch(cached: Partial<StoredDocument>, disk: string | null, confirm?: boolean) {
+  type Answer = boolean | Promise<boolean>;
+  async function relaunch(cached: Partial<StoredDocument>, disk: string | null, confirm?: Answer | (() => Answer)) {
     const storage = new MemoryStorage();
     await storage.save({ json: ONE, name: 'notes', updatedAt: 1, path: PATH, ...cached });
     const store = makeStore(storage);
@@ -510,7 +511,7 @@ describe('AppStore: relaunch with a file that may have changed on disk', () => {
         if (disk === null) throw new Error('No such file');
         return { name: 'notes.sumink', content: disk };
       },
-      ...(confirm === undefined ? {} : { confirmOverwriteDraft: (name: string) => (asked.push(name), confirm) }),
+      ...(confirm === undefined ? {} : { confirmOverwriteDraft: (name: string) => (asked.push(name), typeof confirm === 'function' ? confirm() : confirm) }),
     });
     expect(restored).toBe(true);
     // Whatever was restored, the cache settles without anyone editing.
@@ -548,15 +549,26 @@ describe('AppStore: relaunch with a file that may have changed on disk', () => {
     expect(t.storage.doc).toMatchObject({ fileDirty: false, syncedHash: textDigest(TWO) });
   });
 
-  it('both changed: 「打开磁盘上的版本」 drops the draft', async () => {
-    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, THREE, true);
+  // `window.confirm` answers with a promise in the Tauri app.
+  const agreements: Array<[string, () => Answer]> = [
+    ['at once', () => true],
+    ['later', async () => true],
+  ];
+  it.each(agreements)('both changed: 「打开磁盘上的版本」 (%s) drops the draft', async (_when, confirm) => {
+    const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, THREE, confirm);
     expect(t.asked).toEqual(['notes']);
     expect(t.strokes).toBe(3);
     expect(t.store).toMatchObject({ filePath: PATH, fileDirty: false });
     expect(t.written).toEqual([]);
   });
 
-  it.each([[false], [undefined]])('both changed, draft kept (confirm: %s): it is unbound and never written over the file', async (confirm) => {
+  const refusals: Array<[string, (() => Answer) | undefined]> = [
+    ['no', () => false],
+    ['no, later', async () => false],
+    ['the question failed', () => Promise.reject(new Error('dialog.message not allowed'))],
+    ['nobody to ask', undefined],
+  ];
+  it.each(refusals)('both changed, draft kept (%s): it is unbound and never written over the file', async (_why, confirm) => {
     const t = await relaunch({ json: TWO, fileDirty: true, syncedHash: textDigest(ONE) }, THREE, confirm);
     expect(t.strokes).toBe(2);
     expect(t.store).toMatchObject({ filePath: null, fileDirty: true, lastSyncedHash: null });
@@ -566,6 +578,28 @@ describe('AppStore: relaunch with a file that may have changed on disk', () => {
     expect(t.written).toEqual([]);
     expect(t.storage.doc).not.toHaveProperty('path');
     expect(t.storage.doc).not.toHaveProperty('syncedHash');
+  });
+
+  it('both changed: nothing is loaded, cached or written while the question is open', async () => {
+    let answer!: (open: boolean) => void;
+    const storage = new MemoryStorage();
+    const cached = { json: TWO, name: 'notes', updatedAt: 1, path: PATH, fileDirty: true, syncedHash: textDigest(ONE) };
+    await storage.save(cached);
+    const store = makeStore(storage);
+    const written: AutoSaveFileTarget[] = [];
+    store.setAutoSaveFile(async (target) => void written.push(target));
+    const restoring = store.restoreAutosave({
+      readDiskFile: async () => ({ name: 'notes.sumink', content: THREE }),
+      confirmOverwriteDraft: () => new Promise((resolve) => (answer = resolve)),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(store.board.strokes).toHaveLength(0);
+    expect(storage.doc).toMatchObject(cached);
+    answer(false);
+    expect(await restoring).toBe(true);
+    expect(store.board.strokes).toHaveLength(2);
+    await store.flushAutosave();
+    expect(written).toEqual([]);
   });
 
   it.each([
@@ -894,5 +928,161 @@ describe('status bar save indicator', () => {
     });
     expect(saveIndicator({ saveStatus: 'saved', fileDirty: false, hasBoundFile: true })).toMatchObject({ mode: 'saved', text: copy.status.savedLocal });
     expect(saveIndicator({ saveStatus: 'saved', fileDirty: false, hasBoundFile: false }).mode).toBe('saved');
+  });
+
+  it('never calls a draft stored that only lives in memory', () => {
+    const memory = saveIndicator({ saveStatus: 'saved', fileDirty: true, hasBoundFile: false, draftMemoryOnly: true });
+    expect(memory).toEqual({ mode: 'memory', text: copy.status.memoryDraft, title: copy.status.memoryDraftHint });
+    // Edits written to a file are safe without IndexedDB.
+    expect(saveIndicator({ saveStatus: 'saved', fileDirty: false, hasBoundFile: true, draftMemoryOnly: true }).mode).toBe('saved');
+    expect(saveIndicator({ saveStatus: 'saving', fileDirty: true, hasBoundFile: false, draftMemoryOnly: true }).mode).toBe('saving');
+
+    expect(makeStore(new MemoryStorage()).snapshot().draftMemoryOnly).toBe(true);
+    const persistent = Object.assign(new MemoryStorage(), { persistent: true });
+    expect(makeStore(persistent).snapshot().draftMemoryOnly).toBe(false);
+  });
+});
+
+describe('AppStore preferences', () => {
+  class MemoryKV {
+    readonly map = new Map<string, string>();
+    getItem = (key: string) => this.map.get(key) ?? null;
+    setItem = (key: string, value: string) => void this.map.set(key, value);
+    removeItem = (key: string) => void this.map.delete(key);
+  }
+  const open = (prefsStorage: MemoryKV, storage: MemoryStorage | null = null) => new AppStore({ engine, prefsStorage, storage, autosaveDelay: 10 });
+  /** As on a tablet, where 防误触 starts on. */
+  const onTouchDevice = () => vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('stores what was changed and nothing else', () => {
+    const kv = new MemoryKV();
+    const store = open(kv);
+    store.updatePrefs({ showDotGrid: false });
+    store.updatePrefs({ showDotGrid: false, penWidth: store.prefs.penWidth });
+    expect([...kv.map]).toEqual([[PREF_KEYS.showDotGrid, 'false']]);
+    // 防误触 was never touched: it still follows the device.
+    onTouchDevice();
+    expect(open(kv).prefs).toMatchObject({ showDotGrid: false, palmRejection: true });
+  });
+
+  it('two tabs changing different preferences keep both changes', () => {
+    const kv = new MemoryKV();
+    const [a, b] = [open(kv), open(kv)];
+    a.updatePrefs({ penWidth: 4.5 });
+    b.updatePrefs({ gridStyle: 'lines' });
+    a.updatePrefs({ eraserRadius: 16 });
+    expect(open(kv).prefs).toMatchObject({ penWidth: 4.5, gridStyle: 'lines', eraserRadius: 16 });
+    // Choosing here what this tab already shows still wins over the other tab's older choice.
+    b.updatePrefs({ penWidth: 2.6 });
+    expect(open(kv).prefs.penWidth).toBe(2.6);
+  });
+
+  it('resets exactly the preferences of a page', () => {
+    const kv = new MemoryKV();
+    const store = open(kv);
+    const changes: Partial<Preferences> = { penWidth: 4.5, palmRejection: true, pressureFeel: 'firm', penBarrel: 'pan', gridStyle: 'lines', showBlocks: true, useAiGroups: true, pngScale: 4, siblingMarkdown: false };
+    store.updatePrefs(changes);
+    store.resetPrefs(PAGE_PREFERENCES.input);
+    expect(store.prefs).toEqual({ ...defaultPreferences(false), gridStyle: 'lines', showBlocks: true, useAiGroups: true, pngScale: 4, siblingMarkdown: false });
+    expect([...kv.map.keys()].sort()).toEqual([PREF_KEYS.gridStyle, PREF_KEYS.pngScale, PREF_KEYS.showBlocks, PREF_KEYS.siblingMarkdown, PREF_KEYS.useAiGroups].sort());
+    store.resetPrefs(PAGE_PREFERENCES.canvas);
+    expect(store.prefs).toMatchObject({ gridStyle: 'dots', showBlocks: false, useAiGroups: true, pngScale: 4 });
+    store.resetPrefs(PAGE_PREFERENCES.document);
+    expect(store.prefs).toEqual({ ...defaultPreferences(false), useAiGroups: true });
+    expect([...kv.map.keys()]).toEqual([PREF_KEYS.useAiGroups]);
+  });
+
+  it('after a reset 防误触 follows the device again', () => {
+    onTouchDevice();
+    const store = open(new MemoryKV());
+    store.updatePrefs({ palmRejection: false });
+    expect(store.isPrefExplicit('palmRejection')).toBe(true);
+    store.resetPrefs(PAGE_PREFERENCES.input);
+    expect(store.prefs.palmRejection).toBe(true);
+    expect(store.isPrefExplicit('palmRejection')).toBe(false);
+  });
+
+  it('a pen turns 防误触 on once, unless the user ever decided about it', () => {
+    const kv = new MemoryKV();
+    const store = open(kv);
+    expect(store.enablePalmRejectionForPen()).toBe(true);
+    expect(store.prefs.palmRejection).toBe(true);
+    const toast = store.toasts.at(-1)!;
+    expect(toast).toMatchObject({ message: copy.toasts.palmRejectionAuto, action: { label: copy.actions.undo } });
+    toast.action!.onClick();
+    expect(store.prefs.palmRejection).toBe(false);
+    // 「撤销」 is a decision, in this session and after a restart.
+    expect(store.enablePalmRejectionForPen()).toBe(false);
+    expect(open(kv).enablePalmRejectionForPen()).toBe(false);
+
+    const decided = open(new MemoryKV());
+    decided.setPalmRejection(true);
+    decided.setPalmRejection(false);
+    expect(decided.enablePalmRejectionForPen()).toBe(false);
+    expect(decided.prefs.palmRejection).toBe(false);
+
+    // Without any storage the decision holds for the session.
+    const unsaved = new AppStore({ engine });
+    unsaved.updatePrefs({ palmRejection: true });
+    unsaved.updatePrefs({ palmRejection: false });
+    expect(unsaved.enablePalmRejectionForPen()).toBe(false);
+  });
+
+  it('防误触 off as an earlier version left it is kept: it may be what the user wanted', () => {
+    // That version stored all of its preferences whenever one of them changed, here the pen width.
+    const kv = new MemoryKV();
+    const earlier = ['penWidth', 'penColor', 'eraserRadius', 'selectionMode', 'showDotGrid', 'showBlocks', 'useAiGroups', 'palmRejection'] as const;
+    savePreferences(kv, { ...defaultPreferences(false), penWidth: 4.5 }, earlier);
+    expect(kv.getItem(PREF_KEYS.palmRejection)).toBe('false');
+
+    const store = open(kv);
+    expect(store.enablePalmRejectionForPen()).toBe(false);
+    expect(store.prefs.palmRejection).toBe(false);
+    expect(store.toasts).toEqual([]);
+    // 「恢复本页默认设置」 is the way back to deciding by the device and the pen.
+    store.resetPrefs(PAGE_PREFERENCES.input);
+    expect(store.enablePalmRejectionForPen()).toBe(true);
+  });
+
+  it('no setting is an edit of the document', async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryStorage();
+    const save = vi.spyOn(storage, 'save');
+    const store = open(new MemoryKV(), storage);
+    store.addStroke(line(0, 0, 100, 0), 2.6, BLACK);
+    await vi.advanceTimersByTimeAsync(50);
+    store.markFileSaved('a', null, '/tmp/a.sumink');
+    await vi.advanceTimersByTimeAsync(50);
+    save.mockClear();
+    const before = { editSeq: store.editSeq, fileDirty: store.fileDirty, saveStatus: store.saveStatus, undo: store.history.canUndo, board: store.board, epoch: store.documentEpoch };
+
+    const all: Partial<Preferences> = {
+      penWidth: 4.5, penColor: BLUE, eraserRadius: 16, selectionMode: 'rectangle', palmRejection: true, pressureFeel: 'soft', penEraserTip: false, penBarrel: 'lasso',
+      showDotGrid: false, gridStyle: 'squares', gridSpacing: 16, showBlocks: true, useAiGroups: true, pngScale: 3, pngPadding: 48, pngBackground: 'transparent',
+      pdfPaper: 'a5', pdfLandscape: true, pdfMargin: 18, exportNotes: false, siblingMarkdown: false,
+    };
+    expect(Object.keys(all).sort()).toEqual(Object.keys(PREF_KEYS).sort());
+    for (const [name, value] of Object.entries(all)) store.updatePrefs({ [name]: value });
+    store.setToolOptions('eraser', { eraserRadius: 30 });
+    store.resetPrefs(PAGE_PREFERENCES.input);
+    store.resetPrefs(PAGE_PREFERENCES.canvas);
+    store.resetPrefs(PAGE_PREFERENCES.document);
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect({ editSeq: store.editSeq, fileDirty: store.fileDirty, saveStatus: store.saveStatus, undo: store.history.canUndo, board: store.board, epoch: store.documentEpoch }).toEqual(before);
+    expect(store.fileDirty).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('a tool option from the toolbar also picks its tool, one from 设置 does not', () => {
+    const store = open(new MemoryKV());
+    store.updatePrefs({ eraserRadius: 16 });
+    expect(store.tool).toBe('pen');
+    store.setToolOptions('eraser', { eraserRadius: 30 });
+    expect(store.tool).toBe('eraser');
+    expect(store.prefs.eraserRadius).toBe(30);
   });
 });

@@ -8,15 +8,22 @@
  *     otherwise flattens to `pointerType: 'mouse'` or constant `0.5` / `0`.
  *  2. Standard W3C `PointerEvent.pressure` for `'pen'` and `'touch'`, with fallback from a
  *     coalesced sub-event to its parent event (and previous stroke pressure) when a browser drops
- *     intermediate coalesced pressures to `0`.
+ *     intermediate coalesced pressures to `0`. A touch at exactly `0.5` is kept as it is but counts
+ *     as a constant: that is what the standard prescribes for a touchscreen without pressure.
  *  3. Safari / WebKit proprietary Force Touch (`webkitmouseforcechanged` → `event.webkitForce`)
  *     for `'mouse'` pointers on macOS browsers outside Tauri.
  *  4. Constant medium fallback (`0.6`, matching macOS native `CanvasView`) for plain mice.
+ *
+ * The user's 压感响应 (`applyPressureFeel`) then bends pressures that were really sampled; the bent
+ * value is what the stroke stores, so boards look the same whatever the setting is later.
  */
+import type { PressureFeel } from '../model/preferences';
 
 export const MOUSE_PRESSURE = 0.6;
 export const MIN_PEN_PRESSURE = 0.02;
 export const DEFAULT_PEN_PRESSURE = 0.5;
+/** What the Pointer Events standard has every contact report whose hardware measures no pressure. */
+export const FLAT_TOUCH_PRESSURE = 0.5;
 
 /**
  * Grace window (ms) after native `LeftMouseUp` (`down: false`) during which an in-flight
@@ -25,6 +32,16 @@ export const DEFAULT_PEN_PRESSURE = 0.5;
 export const NATIVE_UP_GRACE_MS = 250;
 
 export type NativePressureSource = 'tablet' | 'trackpad' | 'mouse';
+
+/** Where an ink pressure came from; `fallback` is a constant, the device reported nothing usable. */
+export type PressureSource = 'tablet' | 'trackpad' | 'pointer' | 'webkitForce' | 'fallback';
+
+/** The pressure of one sample before 压感响应 is applied. */
+export interface SampledPressure {
+  /** Normalised, `[0.02, 1]`. */
+  pressure: number;
+  source: PressureSource;
+}
 
 export interface NativePressureState {
   /** Normalised pressure in `[0.02, 1]`, or `null` for a plain mouse. */
@@ -113,6 +130,8 @@ export interface PressureSampleInput {
   parentPressure?: number;
   /** Last committed pressure in the active stroke (prevents transient `0` drops from spiking). */
   lastPressure?: number | null;
+  /** Where the previous sample of the stroke came from: a repeated constant stays a constant. */
+  lastSource?: PressureSource;
   /** Active Force Touch pressure from `webkitmouseforcechanged` (Safari / WebKit). */
   webkitForcePressure?: number | null;
   /** Latest macOS native `NSEvent` state pushed by Tauri, if running in Tauri macOS. */
@@ -134,13 +153,14 @@ function activeNative(
   return null;
 }
 
-/** Resolves the normalised `[0.02, 1]` ink pressure for a single pointer sample. */
-export function resolveSamplePressure(input: PressureSampleInput): number {
+/** Resolves the pressure of a single pointer sample and where it came from. */
+export function samplePressureOf(input: PressureSampleInput): SampledPressure {
   const {
     pointerType,
     samplePressure,
     parentPressure = 0,
     lastPressure = null,
+    lastSource,
     webkitForcePressure = null,
     nativeState = null,
     isDownEvent = false,
@@ -152,26 +172,47 @@ export function resolveSamplePressure(input: PressureSampleInput): number {
     if (native) {
       // macOS AppKit `tabletPoint` is authoritative even when WKWebView maps the stylus to
       // `'mouse'` or flattens `'pen'` pressure to constant `0.5` / `0`.
-      if (native.source === 'tablet') return clampPen(native.pressure!);
-      if (native.source === 'trackpad' && pointerType === 'mouse') return clampPen(native.pressure!);
+      if (native.source === 'tablet') return { pressure: clampPen(native.pressure!), source: 'tablet' };
+      if (native.source === 'trackpad' && pointerType === 'mouse') return { pressure: clampPen(native.pressure!), source: 'trackpad' };
     }
   }
 
   if (pointerType === 'pen') {
-    if (samplePressure > 0) return clampPen(samplePressure);
-    if (parentPressure > 0) return clampPen(parentPressure);
-    if (lastPressure !== null && Number.isFinite(lastPressure) && lastPressure > 0) return clampPen(lastPressure);
-    return DEFAULT_PEN_PRESSURE;
+    if (samplePressure > 0) return { pressure: clampPen(samplePressure), source: 'pointer' };
+    if (parentPressure > 0) return { pressure: clampPen(parentPressure), source: 'pointer' };
+    if (lastPressure !== null && Number.isFinite(lastPressure) && lastPressure > 0) return { pressure: clampPen(lastPressure), source: lastSource ?? 'pointer' };
+    return { pressure: DEFAULT_PEN_PRESSURE, source: 'fallback' };
   }
 
   if (pointerType === 'touch') {
-    if (samplePressure > 0) return Math.min(1, samplePressure);
-    if (parentPressure > 0) return Math.min(1, parentPressure);
-    return MOUSE_PRESSURE;
+    const pressure = samplePressure > 0 ? samplePressure : parentPressure;
+    if (!(pressure > 0)) return { pressure: MOUSE_PRESSURE, source: 'fallback' };
+    // Once a stroke has reported anything but 0.5 the screen does measure pressure, and a 0.5 on the
+    // way is a reading like its neighbours: treating it as a constant would put a notch in the stroke.
+    const flat = pressure === FLAT_TOUCH_PRESSURE && lastSource !== 'pointer';
+    return { pressure: Math.min(1, pressure), source: flat ? 'fallback' : 'pointer' };
   }
 
   if (webkitForcePressure !== null && Number.isFinite(webkitForcePressure)) {
-    return clampPen(webkitForcePressure);
+    return { pressure: clampPen(webkitForcePressure), source: 'webkitForce' };
   }
-  return MOUSE_PRESSURE;
+  return { pressure: MOUSE_PRESSURE, source: 'fallback' };
+}
+
+/** Resolves the normalised `[0.02, 1]` ink pressure for a single pointer sample. */
+export function resolveSamplePressure(input: PressureSampleInput): number {
+  return samplePressureOf(input).pressure;
+}
+
+const FEEL_EXPONENTS: Record<Exclude<PressureFeel, 'off'>, number> = { soft: 0.7, standard: 1, firm: 1.4 };
+
+/**
+ * 压感响应: the ink pressure of a sample. `standard` returns the sampled value untouched; 柔和 and 偏硬
+ * bend it, but never a constant that stands in for a missing pressure (a plain mouse stays at 0.6);
+ * 关闭 writes every stroke at that same medium pressure.
+ */
+export function applyPressureFeel(sample: SampledPressure, feel: PressureFeel): number {
+  if (feel === 'off') return MOUSE_PRESSURE;
+  if (feel === 'standard' || sample.source === 'fallback') return sample.pressure;
+  return clampPen(sample.pressure ** FEEL_EXPONENTS[feel]);
 }

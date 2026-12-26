@@ -128,7 +128,7 @@ function defaultStorage(): SecretStorage | null {
 }
 
 /** iPadOS (reports "Macintosh" with touch points), iPhone, Android. */
-export function detectMobileOs(env: WebEnvironment): 'ios' | 'android' | null {
+export function detectMobileOs(env: Pick<WebEnvironment, 'userAgent' | 'maxTouchPoints'>): 'ios' | 'android' | null {
   if (/Android/i.test(env.userAgent)) return 'android';
   if (/iPad|iPhone|iPod/i.test(env.userAgent)) return 'ios';
   if (/Macintosh/i.test(env.userAgent) && env.maxTouchPoints > 1) return 'ios';

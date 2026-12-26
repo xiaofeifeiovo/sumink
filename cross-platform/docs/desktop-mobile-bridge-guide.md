@@ -48,9 +48,9 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 | 原生能力 | 实现机制（参见 `STAGE3_CONTRACT.md`） | 用户体验说明 |
 | :--- | :--- | :--- |
 | **`.sumink` / `.inkboard` 文件双击关联** | 启动队列 `take_pending_open_files` + 运行期事件 `sumink://open-file` | 在访达 / 资源管理器 / 文件管理器中双击 `.sumink` 或历史 `.inkboard` 文稿可直接打开，无需手动上传。 |
-| **原生菜单栏与动态启用态** | `sumink://menu-action`（19 项 `MenuAction`）+ `menu_set_enabled` | 统一提供新建、在文件夹中新建、基于参考资料新建、打开、保存、另存为、导出 PNG / PDF、参考资料面板、对选区提问、问答记录、选区转 LaTeX、全局转换、分块识别、自动检查与 AI 设置入口，并根据选区状态同步菜单启用/禁用态。 |
-| **全局转换同目录 `.md` 落盘** | `file_save_sibling_markdown` | 对已保存的 `.sumink` / `.inkboard` 文稿执行全局转换后，安全保存至同目录 `.md`：绝不覆盖挂载的参考资料或用户自建同名 `.md`（冲突时自动避让为 `<stem>（转写）.md`），并记住上次写入路径与 SHA-256 以便后续原地更新 Sumink 自己的未修改转写稿。 |
-| **原生 Rust 矢量 PDF 导出** | `export_pdf_native`（支持 `overlayImages` 便签前景层）+ `file_save_bytes` | 直接在原生 Rust 进程中调用 `sumink-core::pdf` 生成 A4 矢量 PDF（免去 WASM 内存桥接拷贝），再经系统原生保存对话框落盘。 |
+| **原生菜单栏与动态启用态** | `sumink://menu-action`（19 项 `MenuAction`）+ `menu_set_enabled` | 统一提供新建、在文件夹中新建、基于参考资料新建、打开、保存、另存为、导出 PNG / PDF、参考资料面板、对选区提问、问答记录、选区转 LaTeX、全局转换、分块识别、自动检查、设置与快捷键说明入口，并根据选区状态同步菜单启用/禁用态。「设置…」（`⌘/Ctrl + ,`）在 macOS 位于 `Sumink` 应用菜单，在 Windows / Linux 位于「文件」末尾；「快捷键说明」（`⌘/Ctrl + /`）位于「帮助」。 |
+| **全局转换同目录 `.md` 落盘** | `file_save_sibling_markdown` | 对已保存的 `.sumink` / `.inkboard` 文稿执行全局转换后，安全保存至同目录 `.md`：绝不覆盖挂载的参考资料或用户自建同名 `.md`（冲突时自动避让为 `<stem>（转写）.md`），并记住上次写入路径与 SHA-256 以便后续原地更新 Sumink 自己的未修改转写稿。不需要时可在「设置 → 文档与导出」关闭。 |
+| **原生 Rust 矢量 PDF 导出** | `export_pdf_native`（支持 `overlayImages` 便签前景层）+ `file_save_bytes` | 直接在原生 Rust 进程中调用 `sumink-core::pdf` 生成矢量 PDF（默认 A4 纵向；免去 WASM 内存桥接拷贝），再经系统原生保存对话框落盘。 |
 | **系统文件对话框、自动保存与基于参考新建** | `file_open_dialog` / `file_save_text` / `file_read_path` / `create_board_file` / `suggest_board_name` | 已绑定本地 `.sumink` / `.inkboard` 文件的画板在修改后会自动写回原文件并显示「已自动保存」；尚未保存为文件的未命名草稿仅暂存在本地缓存并显示「草稿已暂存」，新建或切换画板前会提示确认；基于参考资料新建时自动在同目录建议防重名 `<stem>.sumink`（或 `<stem> (2).sumink`）。 |
 | **参考资料选择、目录扫描与路径解析** | `pick_reference_files` / `pick_reference_folder` / `scan_reference_sources` / `read_reference_bytes` / `compute_relative_path` / `resolve_reference_path` / `reveal_in_folder` | 安全扫描 `.pdf/.md/.markdown/.txt/.tex`（拒绝符号链接、最大深度 `3` 层、最多 `40` 份、单文件 `≤ 50 MB`，跳过隐藏项与 `.git`/`node_modules`/`__pycache__`），优先保存相对 `.sumink` 的路径并支持在访达/资源管理器中显示；`read_reference_bytes` 以原始 `ArrayBuffer` 返回避免 JSON 膨胀。 |
 | **原生拖放与图片读取** | Tauri `tauri://drag-enter\|over\|drop\|leave` + `read_image_bytes` | 直接获取拖入文件的真实路径：`.sumink`/`.inkboard` 打开文稿，`.pdf`/`.md`/`.txt`/`.tex` 或文件夹关联为参考资料并自动授权，图片文件（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.heic`/`.heif`/`.bmp`/`.avif`/`.tif`/`.tiff`，拒绝符号链接、单图 `≤ 25 MB`）经 `read_image_bytes` 零复制读取后插入画布。 |
@@ -73,7 +73,7 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 
 #### 内置三大 ACP 预设与首次登录
 
-在 **「AI 设置 → 服务连接」** 中，桌面端默认内置 3 个 ACP 预设与 1 个 OpenAI 兼容 API，并可随时通过 **「添加 ACP Agent」** / **「添加 OpenAI API」** 自由扩展：
+在 **「设置 → 服务连接」** 中，桌面端默认内置 3 个 ACP 预设与 1 个 OpenAI 兼容 API，并可随时通过 **「添加 ACP Agent」** / **「添加 OpenAI API」** 自由扩展：
 
 | 预设 ID | 显示名称 | 命令探测规则 | 首次使用前终端登录命令 |
 | :--- | :--- | :--- | :--- |
@@ -108,6 +108,7 @@ npm run build      # 或 cargo tauri build（调试包可用 npm run build:debug
 
 - **路径解析不等于授权**：桌面端打开文稿时，`resolve_reference_path` 会先尝试解析相对 `.sumink` 所在目录的路径，再回退解析绝对路径（全程拒绝符号链接）；但即使目标路径在本机存在，除非该路径（或其父目录）曾在本机被用户显式授权，否则该条目仍标记为 `needsAuthorization`（未授权），面板与 AI 仅能查看文稿中缓存的目录，无法读取文件内容，也不会被拷入 ACP 沙箱。
 - **显式放行与本机持久化**：当用户通过文件/文件夹选择器、原生拖放添加资料，或在参考胶囊/面板中主动点击 **「允许访问」** 或 **「重新定位…」** 后，该路径即被加入授权列表，并持久化保存在本机 `localStorage` 的 `sumink.references.authorized` 键中（按最近使用排序，最多保留 `400` 条），下次重新打开本人笔记时无需重复确认。
+- **查看与撤销**：**「设置 → 存储与数据」** 列出本机全部已授权路径。撤销后内容立即不可读取，已交给 ACP Agent 的沙箱副本也一并收回；再次使用需要重新允许访问或重新选择文件。画板文稿本身不受影响。
 
 ---
 
@@ -143,7 +144,7 @@ sequenceDiagram
 
 #### 方式一：在 Sumink 桌面端一键启停（推荐）
 
-1. 打开桌面版 **「AI 设置」（`⌘/Ctrl + ,`）→「服务连接」**，滚动到底部的 **「Local Companion Bridge（桌面桥接）」** 面板。
+1. 打开桌面版 **「设置」（`⌘/Ctrl + ,`）→「服务连接」**，滚动到底部的 **「Local Companion Bridge（桌面桥接）」** 面板。
 2. 默认监听端口为 `18420`。如果只需给**本机浏览器**使用，保持「允许局域网设备连接」关闭（仅监听 `127.0.0.1`）；若要给 **iPad / Android** 使用，开启 **「允许局域网设备连接（iPad / Android）」**。
 3. 点击 **「启动桥接服务」**。启动后界面会展示：
    - **本机地址**（如 `http://127.0.0.1:18420`）与**局域网地址**（如 `http://192.168.1.10:18420`），提供 **「复制地址」** 按钮；
@@ -196,7 +197,7 @@ Bridge 遵循最小暴露与纵深防御原则：
 ### 2.3 在网页、iPadOS、Android 上配对连接
 
 1. 确保电脑与平板/手机处于**同一局域网（Wi-Fi）**，且电脑防火墙允许端口 `18420`（或你自定义的端口）入站连接。
-2. 在网页版、iPadOS 或 Android 的 Sumink 中打开 **「AI 设置 → 服务连接」**，滚动到底部的 **「Local Companion Bridge（桌面桥接）」** 区域。
+2. 在网页版、iPadOS 或 Android 的 Sumink 中打开 **「设置 → 服务连接」**，滚动到底部的 **「Local Companion Bridge（桌面桥接）」** 区域。
 3. 勾选 **「启用 Companion Bridge」**，填入：
    - **桥接地址**：同机浏览器填 `http://127.0.0.1:18420`；iPad / Android 填电脑端显示的局域网地址（例如 `http://192.168.1.10:18420`）。
    - **配对 Token**：粘贴电脑端显示的 64 位十六进制 Token。
@@ -221,14 +222,16 @@ Sumink 在移动端提供 **PWA（开箱即用）** 与 **Tauri v2 Mobile（原�
 
 #### 手写笔压感、防误触与原生分享
 
-- **Apple Pencil / S-Pen 压感与低延迟采样**：基于标准 `PointerEvent`，消费 `getCoalescedEvents()` 捕获 120Hz–240Hz 高刷采样点，并以 `getPredictedEvents()` 驱动实时墨迹层临时预测绘制，压感曲线与 macOS 原版 `StrokeGeometry.radius` 完全一致。
-- **防误触（仅笔写）**：点击顶部菜单开启 **「防误触（仅笔写）」** 后，单指触摸将自动切换为**平移画布**而不会误触落墨或擦除，手掌可直接搭在屏幕上用 Apple Pencil / S-Pen 自由书写；**双指捏合缩放与双指平移**在任何模式下均保持可用。
+- **Apple Pencil / S-Pen 压感与低延迟采样**：基于标准 `PointerEvent`，消费 `getCoalescedEvents()` 捕获 120Hz–240Hz 高刷采样点，并以 `getPredictedEvents()` 驱动实时墨迹层临时预测绘制，压感曲线与 macOS 原版 `StrokeGeometry.radius` 完全一致。在 **「设置 → 书写与输入」** 可以选择**压感响应**（关闭 / 柔和 / 标准 / 偏硬），并在同页的试写区当场比较，试写内容不会进入画板。
+- **笔尾橡皮擦与笔侧键**：手写笔、浏览器与驱动会上报这两个部件时，用笔尾书写直接擦除，按住侧键落笔可临时换成橡皮擦、套索或平移，只对这一笔有效，动作在「设置 → 书写与输入」调整。Apple Pencil 没有这两个部件，macOS 桌面端也收不到它们的信号，这些环境不显示相关选项。
+- **防误触（仅笔写）**：点击顶部菜单开启 **「防误触（仅笔写）」** 后，单指触摸将自动切换为**平移画布**而不会误触落墨或擦除，手掌可直接搭在屏幕上用 Apple Pencil / S-Pen 自由书写；**双指捏合缩放与双指平移**在任何模式下均保持可用。在触屏设备上第一次用手写笔书写后会自动开启，并提供「撤销」；手动开关过之后不再自动更改。
 - **系统原生分享导出（Web Share API）**：在支持的 iPadOS Safari / Android 浏览器中导出 PNG、矢量 PDF、`.sumink` 或 Markdown 时，会优先调用系统原生分享面板（直接保存到「文件」App、隔空投送 AirDrop 或分享给其他应用）；在不支持文件分享的环境自动回退为标准文件下载。
 - **Web / 移动端离线存储（IndexedDB `sumink` v3 + 按构建哈希版本化的 Service Worker `sumink-shell-<hash>`）**：
   - 浏览器与 Tauri 移动端无法持有持久化本机文件路径，因此所有数据统一存放在单个 IndexedDB 数据库 `sumink`（version `3`）的三个对象仓库中：
     1. `documents`：按标签页隔离（借助 `sessionStorage` 与 Web Locks）的白板自动保存快照（完整 `.sumink` JSON 与磁盘同步哈希）；
     2. `references`：导入的参考资料原始字节副本，以内容 `sha256` 为主键，刷新页面或离线重开 PWA 无需重新选文件；
     3. `pdfRenders`：供 AI L1/L2 证据使用的 PDF 渲染页图缓存（带 `storedAt` 索引，LRU 保留最近 `48` 张，叠加内存 LRU `24` 张）。
+  - **「设置 → 存储与数据」** 显示占用空间与草稿数量，可向浏览器请求持久存储、清除 PDF 页面渲染缓存，并清理当前画板与所有草稿都不再引用的参考资料副本（开着其他 Sumink 标签页时不会执行）。草稿可能是手写内容的唯一副本，因此这里不提供删除。
   - Service Worker（`sumink-shell-<hash>`，构建期自动注入哈希）在安装阶段原子预缓存壳页、`sw-manifest.json` 全部构建产物与 `pdf.worker`，激活后清理旧版本缓存，并对 `pdfjs/` 下的 CMaps、标准字体与解码器 wasm 按需持久化缓存，确保离线环境下 PDF 参考面板照常工作。
 
 ### 3.2 方式二：Tauri v2 Mobile 原生安装包（iOS / iPadOS & Android）

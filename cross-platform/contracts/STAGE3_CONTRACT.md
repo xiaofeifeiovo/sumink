@@ -187,4 +187,52 @@ Command names invoked from `web/src/platform/tauriAdapter.ts` via Tauri `invoke`
   - `sumink://open-file` payload `{ path: string }`
   - `sumink://before-quit` payload `null` (desktop only): the window is closing or the app is quitting (including ⌘Q, the Dock and system logout on macOS). The frontend writes its pending autosave and secrets, then calls `confirm_quit_ready`; the app exits on that call or after 3 s. Sent once per quit, and only after the first `take_pending_open_files`.
   - `sumink://menu-action` payload `{ action: MenuAction }` where `MenuAction` is the 19-member union (`menu.rs` `MENU_ACTIONS` & `platform/types.ts` `MENU_ACTIONS`): `"new" | "new-in-folder" | "new-from-reference" | "open" | "save" | "save-as" | "export-png" | "export-pdf" | "settings" | "toggle-grid" | "toggle-blocks" | "toggle-reference-panel" | "formula" | "ask-selection" | "ask-history" | "document" | "segment" | "toggle-autocheck" | "shortcuts"`
+    - `settings` (「设置…」, `CmdOrCtrl+,`) sits in the `Sumink` app menu on macOS and at the end of 「文件」 on Windows and Linux. `shortcuts` (「快捷键说明」, `CmdOrCtrl+/`) is in 「帮助」. They open the settings window (section 5) on the page shown last and on `shortcuts`.
+    - `cargo test -p sumink-desktop menu` compares both `MENU_ACTIONS` lists, ids and order, and checks that every action has exactly one menu item.
   - Tauri built-in native drag-and-drop events (`tauri://drag-enter`, `tauri://drag-over`, `tauri://drag-drop`, `tauri://drag-leave`) with real filesystem `paths` and physical-pixel `position` (converted to CSS pixels in `tauriAdapter.ts`)
+
+## 5. Settings Window & Preference Keys (`cross-platform/web`)
+Nothing in this section goes over IPC. Settings belong to the device: they are never written into a `.sumink` file, and changing one never marks the document as edited (`editSeq`, `fileDirty`).
+
+### 5.1 `SettingsNavigator` (`src/model/settingsNavigator.ts`)
+- `SettingsSection`, in sidebar order: `"input" | "canvas" | "document"` (通用), `"ai-modules" | "ai-providers"` (AI), `"shortcuts" | "storage" | "about"` (应用).
+- `open(target?)`: without a target it returns to the page shown last in this session (first `input`). `{ section: "ai-modules", module }` and `{ section: "ai-providers", providerId }` lead to one card or service. Every call increments `request`, so a repeated link scrolls to its card again.
+- Opening the window or changing the page never starts an ACP agent or the Companion Bridge.
+
+### 5.2 Preference keys in `localStorage` (`src/model/preferences.ts`)
+A key is written only when that preference changes (earlier versions wrote all of theirs at once). A missing, blank or invalid value means the default.
+
+| Key | Values (default in bold) | Page |
+| --- | --- | --- |
+| `sumink.tools.penWidth` / `penColor` / `eraserRadius` / `selectionMode` | tool defaults (**`2.6`**, **black**, **`9`**, **`freeform`** / `rectangle`) | `input` |
+| `sumink.input.palmRejection` | `true` / `false`; **on for touch-first devices**. While the key is unset, the first pen stroke on a device with a touch screen turns it on and stores it | `input` |
+| `sumink.input.pressureFeel` | `off` / `soft` / **`standard`** / `firm` | `input` |
+| `sumink.input.penEraserTip` | **`true`** / `false` | `input` |
+| `sumink.input.penBarrel` | **`tip`** / `eraser` / `lasso` / `pan` | `input` |
+| `sumink.canvas.showsDotGrid` | **`true`** / `false`; switches every grid style | `canvas` |
+| `sumink.canvas.gridStyle` | **`dots`** / `squares` / `lines` | `canvas` |
+| `sumink.canvas.gridSpacing` | `16` / **`24`** / `32` | `canvas` |
+| `sumink.canvas.showsBlocks` | `true` / **`false`** | `canvas` |
+| `sumink.layout.useAiGroups` | `true` / **`false`**; kept equal to `segmentationMode` of the AI settings | `ai-modules`, through 分块方式; resetting `canvas` leaves it alone |
+| `sumink.export.pngScale` | `1` / **`2`** / `3` / `4` | `document` |
+| `sumink.export.pngPadding` | `0` / **`24`** / `48` | `document` |
+| `sumink.export.pngBackground` | **`white`** / `transparent` | `document` |
+| `sumink.export.pdfPaper` | **`a4`** / `a5` / `letter` | `document` |
+| `sumink.export.pdfLandscape` | `true` / **`false`** | `document` |
+| `sumink.export.pdfMargin` | `18` / **`36`** / `54` | `document` |
+| `sumink.export.includeNotes` | **`true`** / `false` | `document` |
+| `sumink.export.siblingMarkdown` | **`true`** / `false`; desktop only | `document` |
+
+- An export option at its default is not passed on. `exportPdf` and `export_pdf_native` then get the same arguments as before these preferences existed.
+- Known limitation of `palmRejection`: versions before December 2026 stored all of their preferences whenever one of them changed. A `false` they left behind may be the user's choice or only the default of the device, and nothing stored tells the two apart. It counts as a choice, so 防误触 never turns itself on there. The user can switch it on, or reset the `input` page to leave it to the first pen stroke again.
+
+### 5.3 Resets
+- `input`, `canvas`, `document`: delete the keys of that page, nothing else.
+- `ai-modules`: prompts, image limit, 分块方式, feature switches and thinking levels. Services, chosen models, API keys and the Bridge stay.
+- `ai-providers` 「移除全部服务连接…」, after a confirmation: every service with its API key, including keychain entries this session never read. The ACP presets come back where agents can run, and every module needs a model again. The Bridge, prompts and preferences stay. It is reported as done only once the keychain has deleted the keys; a refused deletion is reported as one and tried again with the next change of a key and before quitting.
+
+### 5.4 `hostPresets` in `sumink.ai.v2.config`
+`{ id, command, arguments }[]`: the ACP presets as this computer (`acp_presets`) or the one behind the Bridge (`GET /v1/presets`) reported them last. Optional; missing means nothing was reported yet.
+- It tells commands taken over from that computer from commands the user typed. Typed commands are never replaced.
+- In a browser or a mobile app, another Bridge URL or token means another computer: the list is cleared, and services still on its commands return to the built-in ones until the new Bridge reports its own.
+- 「移除全部服务连接…」 brings the presets back with these commands.

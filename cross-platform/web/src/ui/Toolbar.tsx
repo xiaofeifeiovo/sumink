@@ -71,7 +71,7 @@ export function Toolbar({ store, ui, onInsertImage }: ToolbarProps) {
               style={{ background: colorToCss(prefs.penColor), height: Math.max(2.5, prefs.penWidth * 0.9) }}
             />
           }
-          popover={<PenOptions store={store} prefs={prefs} />}
+          popover={<PenOptions prefs={prefs} onChange={(patch) => store.setToolOptions('pen', patch)} />}
         >
           <PenIcon />
         </ToolSplitButton>
@@ -83,7 +83,7 @@ export function Toolbar({ store, ui, onInsertImage }: ToolbarProps) {
           onSelect={() => select('eraser')}
           onToggle={() => toggle('eraser')}
           onClose={close}
-          popover={<EraserOptions store={store} prefs={prefs} />}
+          popover={<EraserOptions prefs={prefs} onChange={(patch) => store.setToolOptions('eraser', patch)} />}
         >
           <EraserIcon />
         </ToolSplitButton>
@@ -95,7 +95,7 @@ export function Toolbar({ store, ui, onInsertImage }: ToolbarProps) {
           onSelect={() => select('lasso')}
           onToggle={() => toggle('lasso')}
           onClose={close}
-          popover={<LassoOptions store={store} prefs={prefs} />}
+          popover={<LassoOptions prefs={prefs} onChange={(patch) => store.setToolOptions('lasso', patch)} />}
         >
           {prefs.selectionMode === 'rectangle' ? <MarqueeIcon /> : <LassoIcon />}
         </ToolSplitButton>

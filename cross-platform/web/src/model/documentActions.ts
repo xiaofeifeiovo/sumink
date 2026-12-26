@@ -12,6 +12,39 @@ import type { AppStore } from './store';
 
 const handleOf = (saved: SavedFile): FileHandleLike | null => (saved.handle as FileHandleLike | undefined) ?? null;
 
+/** Asks before something is lost (`ui/confirmAction.ts`); the answer may take its time. */
+export type Confirm = (message: string) => Promise<boolean>;
+
+/**
+ * The question before the document is replaced (新建 / 打开 / 拖入画板 / 从系统打开): a bound file first gets
+ * its pending edits written; whatever is still not in a file (unbound draft, failed write) asks
+ * before it is dropped, since that cannot be undone, unlike 清空画布. Resolves false when the user
+ * declines, or while another replacement is still deciding (rapid ⌘N ⌘N), which lasts until its
+ * question is answered.
+ */
+export function createDiscardGuard(store: AppStore, confirm: Confirm): () => Promise<boolean> {
+  let deciding = false;
+  return async () => {
+    if (deciding) return false;
+    deciding = true;
+    try {
+      if (store.hasBoundFile && (store.fileDirty || store.saveStatus !== 'saved')) await store.flushAutosave();
+      const snap = store.snapshot();
+      const empty = !snap.hasExportableContent && !snap.hasContext && snap.askCount === 0;
+      if (empty || !store.fileDirty) return true;
+      return await confirm(copy.actions.confirmDiscardChanges); // without `await`, `finally` would not wait
+    } finally {
+      deciding = false;
+    }
+  };
+}
+
+/** 清空画布. A board opened while the question was up is not the one the user agreed to clear. */
+export async function clearBoard(store: AppStore, confirm: Confirm): Promise<void> {
+  const serial = store.documentSerial;
+  if ((await confirm(copy.actions.confirmClearBoard)) && store.documentSerial === serial) store.clearBoard();
+}
+
 /** Edits that a cancelled or failed manual save left waiting go back to autosave. */
 function resumeAutosave(store: AppStore): void {
   if (store.fileDirty || store.saveStatus !== 'saved') store.scheduleAutosave();

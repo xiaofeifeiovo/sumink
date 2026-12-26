@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import type { AiController } from '../ai/controller';
 import type { AppStore, UiSnapshot } from '../model/store';
-import { modKey, MenuItem } from './AppMenu';
+import { MenuItem } from './AppMenu';
 import { copy } from './copy';
 import { AiIcon, BlocksIcon, ChevronDownIcon, DocumentIcon, HistoryIcon, SettingsIcon } from './icons';
 import { Popover } from './Popover';
@@ -73,7 +73,7 @@ export function AiMenu({ ai, ui, onShowAskHistory }: { ai: AiController; store?:
             badgeAccent={ui.unreadAskCount > 0}
             onClick={run(onShowAskHistory)}
           />
-          <MenuItem icon={<SettingsIcon size={18} />} label={copy.actions.openSettings} shortcut={modKey(',')} onClick={run(() => ai.openSettings())} />
+          <MenuItem icon={<SettingsIcon size={18} />} label={copy.actions.openAiSettings} onClick={run(() => ai.openSettings())} />
         </div>
       </Popover>
     </div>

@@ -24,6 +24,7 @@ import type {
   StrokeRecord,
 } from '../wasm/contract';
 import type { EngineKind } from '../wasm/engine';
+import type { PressureSource } from '../canvas/pressure';
 import { copy } from '../ui/copy';
 import {
   boardIds,
@@ -41,10 +42,20 @@ import {
 import { textDigest } from './hash';
 import { UndoHistory } from './history';
 import { newId } from './ids';
-import { loadPreferences, savePreferences, type KeyValueStorage, type Preferences } from './preferences';
+import {
+  clearPreferences,
+  defaultPreferences,
+  formatPreference,
+  loadPreferences,
+  savePreferences,
+  storedPreference,
+  type KeyValueStorage,
+  type PreferenceKey,
+  type Preferences,
+} from './preferences';
 import { insetRect, maxX, maxY, unionRect } from './rect';
-import type { DocumentStorage, StoredDocument } from './storage';
-import { clampEraserRadius, type SelectionMode, type ToolId } from './tools';
+import type { DocumentStorage, OtherTabs, StoredDocument } from './storage';
+import { clampEraserRadius, type ToolId } from './tools';
 import type { FileHandleLike } from './fileIO';
 
 /** Change flags passed to subscribers. */
@@ -138,6 +149,8 @@ export interface UiSnapshot {
   fileDirty: boolean;
   /** Edits autosave into a file on disk (desktop path or a writable File System Access handle). */
   hasBoundFile: boolean;
+  /** IndexedDB is unavailable: drafts live in memory and are gone once the page closes. */
+  draftMemoryOnly: boolean;
   isEmpty: boolean;
   engineKind: EngineKind;
   toasts: readonly Toast[];
@@ -178,9 +191,10 @@ export interface RestoreAutosaveOptions {
   readDiskFile?: (path: string) => Promise<{ name: string; content: string }>;
   /**
    * The file changed on disk while the draft has edits of its own. True: open the file and drop the
-   * draft; false (also without this callback): keep the draft, no longer bound to the file.
+   * draft; anything else (no callback, a question that failed): keep the draft, no longer bound to
+   * the file. Nothing is loaded before the answer.
    */
-  confirmOverwriteDraft?: (name: string) => boolean;
+  confirmOverwriteDraft?: (name: string) => boolean | Promise<boolean>;
 }
 
 /** A committed board change: `addedStroke` is set only when a new pen stroke was written. */
@@ -189,6 +203,8 @@ export type CommitListener = (board: Board, addedStroke: string | null) => void;
 export interface AppStoreOptions {
   engine: InkEngineApi;
   engineKind?: EngineKind;
+  /** Why the Rust / WASM core could not be used (`LoadedEngine.fallbackReason`). */
+  engineFallbackReason?: string;
   storage?: DocumentStorage | null;
   prefsStorage?: KeyValueStorage | null;
   /** Debounce for autosave (ms). */
@@ -204,6 +220,10 @@ export interface AppStoreOptions {
 export class AppStore {
   readonly engine: InkEngineApi;
   readonly engineKind: EngineKind;
+  /** Shown by 关于与诊断 while the TypeScript engine stands in for the WASM core. */
+  readonly engineFallbackReason: string | null;
+  /** Where the pressure of the last stroke came from (关于与诊断); null before the first one. */
+  lastPressureSource: PressureSource | null = null;
 
   board: Board = emptyBoard();
   autoCheck: AutoCheckStateRecord | undefined;
@@ -253,6 +273,8 @@ export class AppStore {
 
   private readonly storage: DocumentStorage | null;
   private readonly prefsStorage: KeyValueStorage | null;
+  /** Preferences changed on this page (they count as the user's choice even if nothing can be stored). */
+  private readonly touchedPrefs = new Set<PreferenceKey>();
   private readonly autosaveDelay: number;
   private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
   private autoSaveFile: ((target: AutoSaveFileTarget) => Promise<void>) | null;
@@ -272,6 +294,7 @@ export class AppStore {
   constructor(options: AppStoreOptions) {
     this.engine = options.engine;
     this.engineKind = options.engineKind ?? 'wasm';
+    this.engineFallbackReason = options.engineFallbackReason ?? null;
     this.storage = options.storage ?? null;
     this.prefsStorage = options.prefsStorage ?? null;
     this.autosaveDelay = options.autosaveDelay ?? 600;
@@ -316,6 +339,7 @@ export class AppStore {
         docTitle: this.docName ?? copy.app.untitledBoard,
         fileDirty: this.fileDirty,
         hasBoundFile: this.hasBoundFile,
+        draftMemoryOnly: this.draftMemoryOnly,
         isEmpty: isBoardEmpty(this.board),
         engineKind: this.engineKind,
         toasts: this.toasts,
@@ -664,39 +688,79 @@ export class AppStore {
     if (r) this.growWorld(unionRect(r, contentBounds(this.board)));
   }
 
+  /**
+   * Changes preferences and stores the changed ones only: an untouched 防误触 keeps following the
+   * device, and tabs changing different preferences don't overwrite each other. Never an edit of
+   * the document.
+   */
   updatePrefs(patch: Partial<Preferences>): void {
     const next = { ...this.prefs, ...patch };
     next.eraserRadius = clampEraserRadius(next.eraserRadius);
     next.penColor = { ...next.penColor, alpha: 255 };
+    const changed = (Object.keys(patch) as PreferenceKey[]).filter((name) => this.prefDiffers(name, next[name]));
     this.prefs = next;
-    savePreferences(this.prefsStorage, next);
+    for (const name of changed) this.touchedPrefs.add(name);
+    savePreferences(this.prefsStorage, next, changed);
     this.emit(Change.prefs);
   }
 
-  setPenWidth(width: number): void {
-    this.updatePrefs({ penWidth: width });
-    this.setTool('pen');
+  /** The value differs from the current one, or from what another tab has stored meanwhile. */
+  private prefDiffers<K extends PreferenceKey>(name: K, value: Preferences[K]): boolean {
+    const text = formatPreference(name, value);
+    if (text !== formatPreference(name, this.prefs[name])) return true;
+    const stored = storedPreference(this.prefsStorage, name);
+    return stored !== undefined && formatPreference(name, stored) !== text;
   }
 
-  setPenColor(color: StrokeColor): void {
-    this.updatePrefs({ penColor: color });
-    this.setTool('pen');
+  /** 「恢复本页默认设置」: forgets exactly the named preferences (防误触 follows the device again). */
+  resetPrefs(names: readonly PreferenceKey[]): void {
+    const defaults = defaultPreferences();
+    const next = { ...this.prefs };
+    const reset = <K extends PreferenceKey>(name: K) => {
+      next[name] = defaults[name];
+    };
+    for (const name of names) {
+      reset(name);
+      this.touchedPrefs.delete(name);
+    }
+    this.prefs = next;
+    clearPreferences(this.prefsStorage, names);
+    this.emit(Change.prefs);
   }
 
-  setEraserRadius(radius: number): void {
-    this.updatePrefs({ eraserRadius: radius });
-    this.setTool('eraser');
+  /** The user (here or in another tab) decided about this preference; it is not just the default. */
+  isPrefExplicit(name: PreferenceKey): boolean {
+    return this.touchedPrefs.has(name) || storedPreference(this.prefsStorage, name) !== undefined;
   }
 
-  setSelectionMode(mode: SelectionMode): void {
-    this.updatePrefs({ selectionMode: mode });
-    this.setTool('lasso');
+  /** An option picked in a toolbar popover: its tool becomes the active one as well. */
+  setToolOptions(tool: ToolId, patch: Partial<Preferences>): void {
+    this.updatePrefs(patch);
+    this.setTool(tool);
   }
 
   /** 防误触 only changes touch handling, so confirm every toggle with a toast (desktop users see no other effect). */
   setPalmRejection(on: boolean): void {
     this.updatePrefs({ palmRejection: on });
     this.toast(on ? copy.toasts.palmRejectionOn : copy.toasts.palmRejectionOff, 'info', 2800);
+  }
+
+  /**
+   * A pen wrote on a touch screen: 防误触 turns on by itself, once, and only while the user never
+   * decided about it. 「撤销」 (or turning it off later) is such a decision. True when it was turned on.
+   *
+   * Versions before December 2026 stored every preference with any change, so a `false` of theirs may
+   * be the user's wish or just the default of the device. Nothing tells them apart: it counts as a
+   * wish and is never overruled. 「恢复本页默认设置」 forgets it.
+   */
+  enablePalmRejectionForPen(): boolean {
+    if (this.prefs.palmRejection || this.isPrefExplicit('palmRejection')) return false;
+    this.updatePrefs({ palmRejection: true });
+    this.toast(copy.toasts.palmRejectionAuto, 'info', 8000, {
+      label: copy.actions.undo,
+      onClick: () => this.updatePrefs({ palmRejection: false }),
+    });
+    return true;
   }
 
   // MARK: - Viewport
@@ -902,6 +966,16 @@ export class AppStore {
     return Boolean(this.filePath) || Boolean(this.fileHandle?.createWritable);
   }
 
+  /** Drafts are not kept beyond this page (IndexedDB unavailable). */
+  get draftMemoryOnly(): boolean {
+    return this.storage?.persistent === false;
+  }
+
+  /** Whether other tabs with drafts of their own are open. */
+  async otherTabs(): Promise<OtherTabs> {
+    return (await this.storage?.otherTabs?.()) ?? 'unknown';
+  }
+
   /** Installs (or removes) the bound-file writer used by autosave. */
   setAutoSaveFile(fn: AppStoreOptions['autoSaveFile'] | null): void {
     this.autoSaveFile = fn ?? null;
@@ -954,6 +1028,13 @@ export class AppStore {
       this.refreshCacheSoon();
       this.toast(message, 'info', 8000);
     };
+    const askOverwrite = async (): Promise<boolean> => {
+      try {
+        return (await confirmOverwriteDraft?.(name)) === true;
+      } catch {
+        return false; // otherwise the restore would fail, and the draft with it
+      }
+    };
     const loadDisk = (content: string) => {
       this.loadJson(content, doc.name || null, null, false, path);
       this.saveStatus = 'saved';
@@ -968,7 +1049,7 @@ export class AppStore {
       this.restoreCached(doc, path);
     } else if (doc.fileDirty !== true || disk.content === doc.json) {
       loadDisk(disk.content);
-    } else if (confirmOverwriteDraft?.(name)) {
+    } else if (await askOverwrite()) {
       loadDisk(disk.content);
     } else {
       keepUnbound(copy.toasts.draftKeptUnbound(name));

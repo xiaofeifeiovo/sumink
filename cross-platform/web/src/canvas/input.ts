@@ -5,30 +5,25 @@
  *  - pen / mouse / (touch when 防误触 is off) drive the active tool;
  *  - with 防误触 on, one finger pans and a resting palm never inks while a pen is down;
  *  - two fingers pinch-zoom and pan everywhere; wheel scrolls, ⌃/⌘-wheel and trackpad pinch zoom;
- *  - Space + drag and the middle mouse button pan.
+ *  - Space + drag and the middle mouse button pan;
+ *  - the eraser end and the side button of a pen bring their own tool for one gesture (`penButtons.ts`).
  *
  * High-rate samples come from `getCoalescedEvents()`; `getPredictedEvents()` extends only the
  * provisional live tail. Edits are committed on pointer-up as one undo step (eraser included).
  */
-import type { InkEngineApi, InkPoint, Point, Rect, ResizeCorner } from '../wasm/contract';
-import { commandsToPath2D } from '../wasm/path2d';
+import type { InkEngineApi, Point, Rect, ResizeCorner } from '../wasm/contract';
 import { boundsOfIds, geometryView, translateItems } from '../model/board';
 import { eraseStrokes } from '../model/erase';
 import { offsetRect, rectContains } from '../model/rect';
 import { Change, type AppStore } from '../model/store';
 import { TOOL_KEYS } from '../model/tools';
+import { isDialogOpen } from '../ui/modal';
 import { eraserCursor, penCursor, resizeCursor } from './cursors';
-import type { DrawGesture, Gesture, InteractionState } from './interaction';
-import {
-  normalizeWebkitForce,
-  pointerPressure,
-  readNativePressure,
-  resolveSamplePressure,
-  type WebKitForceMouseEvent,
-} from './pressure';
+import { effectiveTool, type DrawGesture, type Gesture, type InteractionState } from './interaction';
+import { addInkSamples, beginInk, coalescedEvents } from './liveInk';
+import { penToolFor } from './penButtons';
 import { CORNERS, HANDLE_SCREEN_SIZE, Layer, cornerPoint, selectionFrame, type CanvasRenderer } from './renderer';
-
-export { pointerPressure };
+import { WebkitForce } from './webkitForce';
 
 /** App-level commands the keyboard can trigger (files live outside the canvas). */
 export interface InputCommands {
@@ -115,9 +110,24 @@ export function shortcutLetter(e: KeyLike): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
+/** A key types `character`, or sits at `code` and types no ASCII character (`б`, `，`…). */
+function isPunctuationKey(e: KeyLike, character: string, code: string): boolean {
+  return e.key === character || (e.code === code && !/^[\x20-\x7e]$/.test(e.key));
+}
+
 /** The comma key; its position counts only when it types no ASCII character (`б`, `，`…). */
 export function isCommaShortcut(e: KeyLike): boolean {
-  return e.key === ',' || (e.code === 'Comma' && !/^[\x20-\x7e]$/.test(e.key));
+  return isPunctuationKey(e, ',', 'Comma');
+}
+
+/** The slash of ⌘/, wherever the layout has it (Shift+7 on a German keyboard); never ⌘?. */
+export function isSlashShortcut(e: KeyLike & Pick<KeyboardEvent, 'shiftKey'>): boolean {
+  return e.key === '/' || (!e.shiftKey && isPunctuationKey(e, '/', 'Slash'));
+}
+
+/** `?`, or the key that types it when an input method turns it into `？`. */
+export function isQuestionMark(e: KeyLike & Pick<KeyboardEvent, 'shiftKey'>): boolean {
+  return e.key === '?' || (e.shiftKey && isPunctuationKey(e, '?', 'Slash'));
 }
 
 export class InputController {
@@ -126,8 +136,7 @@ export class InputController {
   private activeType: string | null = null;
   private lastCursor = '';
   private safariScale = 1;
-  /** Active Force Touch trackpad pressure from WebKit's `webkitmouseforcechanged` (macOS browsers). */
-  private webkitForcePressure: number | null = null;
+  private readonly webkitForce: WebkitForce;
 
   constructor(
     private readonly stage: HTMLElement,
@@ -138,6 +147,7 @@ export class InputController {
     private readonly commands: InputCommands,
   ) {
     this.rect = stage.getBoundingClientRect();
+    this.webkitForce = new WebkitForce(stage, () => this.gesture?.kind === 'draw');
   }
 
   attach(): () => void {
@@ -164,41 +174,11 @@ export class InputController {
       onWindow('keyup', (e) => this.onKeyUp(e)),
       onWindow('blur', () => {
         this.setSpace(false);
-        this.webkitForcePressure = null;
+        this.webkitForce.release();
       }),
       onWindow('paste', (e) => this.onPaste(e)),
     ];
-    // Safari / WebKit proprietary Force Touch trackpad events on macOS.
-    const forceWillBegin = (e: Event) => {
-      // Blocks Safari's Look Up / QuickLook popup on Force Click and opts into continuous force updates.
-      e.preventDefault();
-    };
-    const forceChanged = (e: Event) => {
-      const target = e.target;
-      if (this.gesture?.kind !== 'draw' && !(target instanceof Node && stage.contains(target))) return;
-      const force = (e as WebKitForceMouseEvent).webkitForce;
-      const normalized = typeof force === 'number' ? normalizeWebkitForce(force) : null;
-      if (normalized !== null) {
-        this.webkitForcePressure = normalized;
-      } else if (this.gesture?.kind !== 'draw') {
-        this.webkitForcePressure = null;
-      }
-    };
-    const forceUp = (e: Event) => {
-      if (this.gesture?.kind === 'draw') return;
-      const force = (e as WebKitForceMouseEvent).webkitForce;
-      this.webkitForcePressure = typeof force === 'number' ? normalizeWebkitForce(force) : null;
-    };
-    stage.addEventListener('webkitmouseforcewillbegin', forceWillBegin, opts);
-    stage.addEventListener('webkitmouseforcedown', forceWillBegin, opts);
-    window.addEventListener('webkitmouseforcechanged', forceChanged, false);
-    window.addEventListener('webkitmouseforceup', forceUp, false);
-    offs.push(() => {
-      stage.removeEventListener('webkitmouseforcewillbegin', forceWillBegin);
-      stage.removeEventListener('webkitmouseforcedown', forceWillBegin);
-      window.removeEventListener('webkitmouseforcechanged', forceChanged);
-      window.removeEventListener('webkitmouseforceup', forceUp);
-    });
+    offs.push(this.webkitForce.attach());
     // Safari's proprietary trackpad pinch events.
     const gestureStart = (e: Event) => {
       e.preventDefault();
@@ -297,10 +277,11 @@ export class InputController {
     }
     this.activeType = e.pointerType;
     this.stage.dataset.gesturePointer = e.pointerType;
+    this.interaction.penTool = penToolFor(e, this.store.prefs);
     const screen = this.toScreen(e.clientX, e.clientY);
 
     const panByTouch = e.pointerType === 'touch' && this.store.prefs.palmRejection;
-    if (e.button === 1 || this.interaction.spaceDown || panByTouch) {
+    if (e.button === 1 || this.interaction.spaceDown || panByTouch || this.interaction.penTool === 'pan') {
       this.gesture = { kind: 'pan', pointerId: e.pointerId, last: screen };
       this.updateCursor();
       return;
@@ -328,22 +309,11 @@ export class InputController {
 
   private startTool(e: PointerEvent, p: Point): void {
     const store = this.store;
-    const scale = this.scale;
-    switch (store.tool) {
+    switch (effectiveTool(this.interaction, store.tool)) {
       case 'pen': {
         store.clearSelection();
-        const session = this.engine.createSmoother(Math.min(1, Math.max(0.25, 1 / scale)), 0.5 / scale);
-        const gesture: DrawGesture = {
-          kind: 'draw',
-          pointerId: e.pointerId,
-          session,
-          width: store.prefs.penWidth,
-          color: { ...store.prefs.penColor },
-          committed: new Path2D(),
-          lastCommitted: null,
-          predicted: [],
-          dirty: null,
-        };
+        const { penWidth: width, penColor: color, pressureFeel: feel } = store.prefs;
+        const gesture = beginInk(this.engine, e.pointerId, { width, color, feel }, this.scale);
         this.gesture = gesture;
         this.addSamples(gesture, e, true);
         this.renderer.drawLiveNow();
@@ -421,7 +391,8 @@ export class InputController {
     }
     this.gesture = null;
     this.activeType = null;
-    this.webkitForcePressure = null;
+    this.interaction.penTool = null;
+    this.webkitForce.release();
     this.renderer.invalidate(Layer.all);
     this.updateCursor();
   }
@@ -442,9 +413,12 @@ export class InputController {
     if (!g || ('pointerId' in g && g.pointerId !== e.pointerId)) {
       // Hover (mouse, or a pen hovering above the screen).
       if (e.pointerType !== 'touch') {
+        const shown = effectiveTool(this.interaction, this.store.tool);
         this.interaction.hover = this.toCanvas(e.clientX, e.clientY);
         this.interaction.hoverType = e.pointerType;
-        if (this.store.tool === 'insertSpace' || this.store.tool === 'eraser') this.renderer.invalidate(Layer.overlay);
+        if (!g) this.interaction.penTool = penToolFor(e, this.store.prefs);
+        const tool = effectiveTool(this.interaction, this.store.tool);
+        if ([shown, tool].some((t) => t === 'insertSpace' || t === 'eraser')) this.renderer.invalidate(Layer.overlay);
         this.updateCursor();
       }
       return;
@@ -461,7 +435,7 @@ export class InputController {
         this.renderer.drawLiveNow();
         break;
       case 'erase': {
-        for (const sample of coalesced(e)) {
+        for (const sample of coalescedEvents(e)) {
           const q = this.toCanvas(sample.clientX, sample.clientY);
           this.eraseAlong(g.last, q);
           g.last = q;
@@ -516,45 +490,12 @@ export class InputController {
     g.distance = distance;
   }
 
-  /** Feeds coalesced samples to the smoother and extends the committed outline incrementally. */
   private addSamples(g: DrawGesture, e: PointerEvent, isDownEvent: boolean): void {
-    const nativeState = readNativePressure();
-    const now = performance.now();
-    let lastPressure = g.lastCommitted?.pressure ?? null;
-    for (const sample of coalesced(e)) {
-      const c = this.toCanvas(sample.clientX, sample.clientY);
-      const pressure = resolveSamplePressure({
-        pointerType: sample.pointerType || e.pointerType,
-        samplePressure: sample.pressure,
-        parentPressure: e.pressure,
-        lastPressure,
-        webkitForcePressure: this.webkitForcePressure,
-        nativeState,
-        isDownEvent,
-        now,
-      });
-      lastPressure = pressure;
-      const point: InkPoint = { x: c.x, y: c.y, pressure };
-      const added = g.session.add(point);
-      if (added.length > 0) {
-        const segment = g.lastCommitted ? [g.lastCommitted, ...added] : added;
-        g.committed.addPath(commandsToPath2D(this.engine.strokeOutlineCommands(segment, g.width)));
-        g.lastCommitted = added[added.length - 1];
-      }
-    }
-    const predicted = typeof e.getPredictedEvents === 'function' ? e.getPredictedEvents() : [];
-    const pressure =
-      g.lastCommitted?.pressure ??
-      lastPressure ??
-      resolveSamplePressure({
-        pointerType: e.pointerType,
-        samplePressure: e.pressure,
-        webkitForcePressure: this.webkitForcePressure,
-        nativeState,
-        isDownEvent,
-        now,
-      });
-    g.predicted = predicted.slice(0, 3).map((p) => ({ ...this.toCanvas(p.clientX, p.clientY), pressure }));
+    addInkSamples(this.engine, g, e, {
+      toSurface: (x, y) => this.toCanvas(x, y),
+      webkitForcePressure: this.webkitForce.pressure,
+      isDownEvent,
+    });
   }
 
   private eraseAlong(a: Point, b: Point): void {
@@ -586,7 +527,8 @@ export class InputController {
     if (g.pointerId !== e.pointerId) return;
     this.gesture = null;
     this.activeType = null;
-    this.webkitForcePressure = null;
+    this.interaction.penTool = null;
+    this.webkitForce.release();
     const store = this.store;
     const scale = this.scale;
 
@@ -595,6 +537,7 @@ export class InputController {
         const points = g.session.finish();
         g.session.dispose();
         store.addStroke(points, g.width, g.color);
+        store.lastPressureSource = g.sampled?.source ?? null;
         this.renderer.clearLiveWithNextFrame();
         break;
       }
@@ -658,12 +601,15 @@ export class InputController {
     }
     this.renderer.invalidate(Layer.static | Layer.overlay);
     this.updateCursor();
+    // Last, once the stroke is in: a pen on a touch screen comes with a palm.
+    if (e.pointerType === 'pen' && !cancelled && hasTouchScreen()) store.enablePalmRejectionForPen();
   }
 
   private onPointerLeave(e: PointerEvent): void {
     if (this.gesture) return;
     if (e.pointerType === 'touch') return;
     this.interaction.hover = null;
+    this.interaction.penTool = null;
     this.renderer.invalidate(Layer.overlay);
   }
 
@@ -690,8 +636,7 @@ export class InputController {
   // MARK: - Keyboard
 
   private onKeyDown(e: KeyboardEvent): void {
-    if (e.defaultPrevented || isTextInputTarget(e.target)) return;
-    if (document.querySelector('dialog[open]')) return;
+    if (e.defaultPrevented || isTextInputTarget(e.target) || isDialogOpen()) return;
     const store = this.store;
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
@@ -762,6 +707,11 @@ export class InputController {
         this.commands.openSettings();
         return;
       }
+      if (isSlashShortcut(e)) {
+        e.preventDefault();
+        this.commands.showShortcuts();
+        return;
+      }
       if (letter === 'a') {
         e.preventDefault();
         store.selectAll();
@@ -806,7 +756,8 @@ export class InputController {
       store.clearSelection();
       return;
     }
-    if (key === '?') {
+    if (isQuestionMark(e)) {
+      e.preventDefault();
       this.commands.showShortcuts();
       return;
     }
@@ -838,7 +789,7 @@ export class InputController {
   }
 
   private onPaste(e: ClipboardEvent): void {
-    if (isTextInputTarget(e.target)) return;
+    if (isTextInputTarget(e.target) || isDialogOpen()) return;
     const data = e.clipboardData;
     if (!data) return;
     const files: File[] = [];
@@ -874,15 +825,16 @@ export class InputController {
     const store = this.store;
     const g = this.gesture;
     const hover = this.interaction.hover;
+    const tool = effectiveTool(this.interaction, store.tool);
     let cursor: string;
     const overButton = !g && hover && this.commands.autoCheckButtonAt?.(hover);
     if (overButton) cursor = 'default';
     else if (g?.kind === 'pan' || g?.kind === 'move') cursor = 'grabbing';
     else if (g?.kind === 'resize') cursor = resizeCursor(g.corner);
-    else if (this.interaction.spaceDown) cursor = 'grab';
-    else if (store.tool === 'pen') cursor = penCursor(store.prefs.penColor);
-    else if (store.tool === 'eraser') cursor = eraserCursor(store.prefs.eraserRadius);
-    else if (store.tool === 'insertSpace') cursor = 'row-resize';
+    else if (this.interaction.spaceDown || tool === 'pan') cursor = 'grab';
+    else if (tool === 'pen') cursor = penCursor(store.prefs.penColor);
+    else if (tool === 'eraser') cursor = eraserCursor(store.prefs.eraserRadius);
+    else if (tool === 'insertSpace') cursor = 'row-resize';
     else {
       cursor = 'crosshair';
       const image = store.resizableImage();
@@ -902,10 +854,6 @@ export class InputController {
   }
 }
 
-function coalesced(e: PointerEvent): PointerEvent[] {
-  if (typeof e.getCoalescedEvents === 'function') {
-    const events = e.getCoalescedEvents();
-    if (events.length > 0) return events;
-  }
-  return [e];
+function hasTouchScreen(): boolean {
+  return typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
 }

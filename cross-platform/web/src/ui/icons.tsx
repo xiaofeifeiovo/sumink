@@ -257,6 +257,21 @@ export const SettingsIcon = (p: IconProps) => (
   </Icon>
 );
 
+export const StorageIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <ellipse cx="12" cy="6.2" rx="7.4" ry="2.8" />
+    <path d="M4.6 6.2v11.6c0 1.55 3.3 2.8 7.4 2.8s7.4-1.25 7.4-2.8V6.2" />
+    <path d="M4.6 12c0 1.55 3.3 2.8 7.4 2.8s7.4-1.25 7.4-2.8" />
+  </Icon>
+);
+
+export const InfoIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="12" cy="12" r="8.6" />
+    <path d="M12 11.2v5M12 7.9v.1" />
+  </Icon>
+);
+
 export const PdfIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M7 3.8h7l4 4v11.4a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4.8a1 1 0 0 1 1-1z" />

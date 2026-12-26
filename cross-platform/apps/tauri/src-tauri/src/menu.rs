@@ -14,7 +14,7 @@ use tauri::{
 
 pub const MENU_ACTION_EVENT: &str = "sumink://menu-action";
 
-/// Every contract `MenuAction`, in menu order.
+/// Every contract `MenuAction`, in the order of `platform/types.ts`.
 pub const MENU_ACTIONS: [&str; 19] = [
     "new",
     "new-in-folder",
@@ -24,6 +24,7 @@ pub const MENU_ACTIONS: [&str; 19] = [
     "save-as",
     "export-png",
     "export-pdf",
+    "settings",
     "toggle-grid",
     "toggle-blocks",
     "toggle-reference-panel",
@@ -33,7 +34,6 @@ pub const MENU_ACTIONS: [&str; 19] = [
     "document",
     "segment",
     "toggle-autocheck",
-    "settings",
     "shortcuts",
 ];
 
@@ -60,6 +60,7 @@ fn item<R: Runtime>(
 }
 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let settings = item(app, "settings", "设置…", Some("CmdOrCtrl+,"))?;
     let file = SubmenuBuilder::new(app, "文件")
         .item(&item(app, "new", "新建", Some("CmdOrCtrl+N"))?)
         .item(&item(app, "new-in-folder", "在文件夹中新建空白笔记…", None)?)
@@ -85,8 +86,11 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             "export-pdf",
             "导出矢量 PDF…",
             Some("CmdOrCtrl+Shift+P"),
-        )?)
-        .build()?;
+        )?);
+    // 「设置…」 belongs to the app menu, which only macOS has.
+    #[cfg(not(target_os = "macos"))]
+    let file = file.separator().item(&settings);
+    let file = file.build()?;
     let edit = SubmenuBuilder::new(app, "编辑")
         .undo()
         .redo()
@@ -97,7 +101,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .select_all()
         .build()?;
     let view = SubmenuBuilder::new(app, "显示")
-        .item(&item(app, "toggle-grid", "显示点格", None)?)
+        .item(&item(app, "toggle-grid", "显示背景网格", None)?)
         .item(&item(app, "toggle-blocks", "显示分块", None)?)
         .separator()
         .item(&item(app, "toggle-reference-panel", "参考资料面板", None)?)
@@ -116,17 +120,22 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item(app, "segment", "识别分块", None)?)
         .separator()
         .item(&item(app, "toggle-autocheck", "自动检查", None)?)
-        .separator()
-        .item(&item(app, "settings", "AI 设置…", Some("CmdOrCtrl+,"))?)
         .build()?;
     let help = SubmenuBuilder::new(app, "帮助")
-        .item(&item(app, "shortcuts", "快捷键说明", None)?)
+        .item(&item(
+            app,
+            "shortcuts",
+            "快捷键说明",
+            Some("CmdOrCtrl+/"),
+        )?)
         .build()?;
 
     #[cfg(target_os = "macos")]
     {
         let app_menu = SubmenuBuilder::new(app, "Sumink")
             .about(None)
+            .separator()
+            .item(&settings)
             .separator()
             .services()
             .separator()

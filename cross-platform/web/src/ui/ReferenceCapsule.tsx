@@ -10,6 +10,7 @@ import type { ReferenceRuntimeItem, ReferenceSnapshot } from '../ai/referenceSto
 import type { PlatformAdapter, PlatformInfo } from '../platform/types';
 import { MenuItem, MenuToggle } from './AppMenu';
 import { copy } from './copy';
+import { fileDropHandlers } from './fileDrop';
 import { FileTextIcon, FolderIcon, LocateIcon, OpenIcon, PanelIcon, PdfIcon, PlusIcon, RefreshIcon, SettingsIcon, TrashIcon, WarningIcon } from './icons';
 import { Popover } from './Popover';
 import { keepFocus } from './ToolPopovers';
@@ -74,28 +75,7 @@ export function ReferenceCapsule({
     <div
       ref={anchor}
       className={`reference-capsule glass${label.icon === 'add' ? ' reference-capsule--empty' : ''}${missing.length ? ' reference-capsule--missing' : ''}${dropping ? ' is-dropping' : ''}${open ? ' is-open' : ''}`}
-      onDragEnter={(e) => {
-        if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-        e.preventDefault();
-        setDropping(true);
-      }}
-      onDragOver={(e) => {
-        if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        e.dataTransfer.dropEffect = 'copy';
-      }}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
-      }}
-      onDrop={(e) => {
-        if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        setDropping(false);
-        const files = Array.from(e.dataTransfer.files);
-        if (files.length) onDropFiles(files);
-      }}
+      {...fileDropHandlers({ highlight: setDropping, drop: onDropFiles })}
     >
       <button
         type="button"

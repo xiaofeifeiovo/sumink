@@ -179,6 +179,10 @@ export class ReferenceAccessError extends Error {
 export interface AuthorizationRegistry {
   has(path: string): boolean;
   add(paths: readonly string[]): void;
+  /** The authorized files and folders, the latest first. */
+  list(): string[];
+  /** Forgets exactly this entry; false when that couldn't be saved (it is back after a restart). */
+  remove(path: string): boolean;
 }
 
 export interface PdfEngine {
@@ -401,6 +405,13 @@ export class MemoryAuthorizationRegistry implements AuthorizationRegistry {
   add(paths: readonly string[]): void {
     for (const p of paths) if (p && isAbsolutePath(p)) this.paths.add(slash(p));
   }
+  list(): string[] {
+    return [...this.paths];
+  }
+  remove(path: string): boolean {
+    this.paths.delete(slash(path));
+    return true;
+  }
 }
 
 /** `localStorage`-backed registry (most recent first, capped). */
@@ -421,19 +432,25 @@ export function createLocalAuthorizationRegistry(storage?: Pick<Storage, 'getIte
   } catch {
     // Corrupt entry: start empty.
   }
+  const save = (): boolean => {
+    try {
+      store?.setItem(AUTHORIZED_PATHS_KEY, JSON.stringify(memory.list()));
+      return true;
+    } catch {
+      return false; // Quota / private mode: this session only.
+    }
+  };
   return {
     has: (path) => memory.has(path),
+    list: () => memory.list(),
+    remove: (path) => memory.remove(path) && save(),
     add(paths) {
       const fresh = paths.filter((p) => p && isAbsolutePath(p)).map(slash);
       if (!fresh.length) return;
       const ordered = [...fresh, ...[...memory.paths].filter((p) => !fresh.includes(p))].slice(0, MAX_AUTHORIZED_PATHS);
       memory.paths.clear();
       memory.add(ordered);
-      try {
-        store?.setItem(AUTHORIZED_PATHS_KEY, JSON.stringify(ordered));
-      } catch {
-        // Quota / private mode: this session only.
-      }
+      save();
     },
   };
 }
@@ -567,6 +584,33 @@ export class ReferenceStore implements ReferenceQuerySource {
     const abs = paths.filter((p) => p && isAbsolutePath(p));
     abs.forEach((p) => this.authorizedPaths.add(slash(p)));
     this.registry.add(abs);
+  }
+
+  /** Everything Sumink may read on this device without asking again, the latest first. */
+  authorizedPathList(): string[] {
+    // Not in the registry (it is full): allowed until the app is closed.
+    const session = [...this.authorizedPaths].filter((path) => !this.registry.has(path));
+    return [...session.reverse(), ...this.registry.list()];
+  }
+
+  /**
+   * 「撤销」: `path` (a folder: with everything in it) needs the user's permission again, unless another
+   * entry of the list still covers it. Attached files keep their outline; what was read of them is
+   * dropped. Never an edit of the board. Returns the attached files that can't be read any more, and
+   * whether the change was saved.
+   */
+  revokeAuthorization(path: string): { lost: string[]; saved: boolean } {
+    for (const p of [...this.authorizedPaths]) if (isPathWithin(p, path)) this.authorizedPaths.delete(p);
+    const saved = this.registry.remove(path);
+    const lost: string[] = [];
+    const items = this.state.items.map((item) => {
+      if (!item.localPath || item.needsAuthorization || this.isAuthorized(item.localPath)) return item;
+      this.forget(item.id);
+      lost.push(item.id);
+      return { ...item, needsAuthorization: true, ...RELOAD };
+    });
+    this.update({ items });
+    return { lost, saved };
   }
 
   /** Readable now: present and (desktop) authorized, or (browser) addressed by its SHA-256 copy. */
@@ -1442,7 +1486,8 @@ export class ReferenceStore implements ReferenceQuerySource {
         const keep = evidence.sources.every((src) => ids.has(src.refId));
         return keep ? evidence : { parts: [], sources: [] };
       },
-      sandboxEntries: () => entries.map((e) => ({ ...e })),
+      // Access revoked while the request runs counts at once.
+      sandboxEntries: () => entries.filter((e) => this.isAuthorized(e.sourcePath)).map((e) => ({ ...e })),
     };
   }
 

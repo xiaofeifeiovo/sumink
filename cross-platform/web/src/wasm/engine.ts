@@ -7,7 +7,7 @@
  *     output of `crates/sumink-wasm`), wrapped by `wasmAdapter.ts`.
  *  2. Emergency only: the TypeScript dev bridge (`fallbackEngine.ts`), used when the package is
  *     missing (not built yet) or cannot be instantiated in this environment. The status bar then
- *     shows the dev-engine badge instead of 「Rust/WASM 核心就绪」.
+ *     shows the 「兼容模式」 chip, and 设置 → 关于与诊断 the reason (`fallbackReason`).
  *
  * `import.meta.glob` resolves at build time, so the app builds whether or not `pkg/` exists.
  */

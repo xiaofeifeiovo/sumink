@@ -20,7 +20,7 @@ import { selectionFrame } from '../canvas/renderer';
 import { deriveAskGeometry } from '../model/board';
 import { Change, type AppStore } from '../model/store';
 import { rectsIntersect } from '../model/rect';
-import { modKey } from './AppMenu';
+import { modKey } from './shortcuts';
 import { copy } from './copy';
 import { FormulaIcon, SparkIcon, TrashIcon } from './icons';
 import { useAi, useAskManager, useStoreChanges } from './useAi';
@@ -100,7 +100,7 @@ export function AskLayer({ ai, store, onAsk, flashAskId = null }: AskLayerProps)
           onOpen={() => ai.askManager.setOpenAsk(f.ask.id)}
           onReask={() => {
             if (ai.askConfigured) ai.askManager.reask(f.ask.id);
-            else ai.openSettings();
+            else ai.openSettings({ section: 'ai-modules', module: 'ask' });
           }}
         />
       ))}

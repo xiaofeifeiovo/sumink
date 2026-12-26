@@ -12,6 +12,7 @@ import type { ReferenceBytes, ReferenceOutlineEntry, ReferenceRuntimeItem, Refer
 import type { AppStore } from '../model/store';
 import { acquirePdfDocument, renderPdfPagePng, type PdfLease } from '../ai/pdfLoader';
 import { copy } from './copy';
+import { fileDropHandlers } from './fileDrop';
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -128,22 +129,7 @@ export function ReferencePanel({ ai, store, refs, side, narrow, width, onClose, 
       className={`reference-panel reference-panel--${side}${narrow ? ' reference-panel--drawer' : ''}${dropping ? ' is-dropping' : ''}`}
       style={narrow ? undefined : { width }}
       aria-label={P.title}
-      onDragOver={(e) => {
-        if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
-        setDropping(true);
-      }}
-      onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
-      }}
-      onDrop={(e) => {
-        if (!Array.from(e.dataTransfer.types).includes('Files')) return;
-        e.preventDefault();
-        setDropping(false);
-        const files = Array.from(e.dataTransfer.files);
-        if (files.length) onDropFiles(files);
-      }}
+      {...fileDropHandlers({ highlight: setDropping, drop: onDropFiles })}
     >
       <header className="reference-panel__toolbar">
         <div className="reference-panel__row">

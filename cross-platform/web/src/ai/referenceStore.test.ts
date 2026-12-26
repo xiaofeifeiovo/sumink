@@ -415,6 +415,115 @@ describe('authorization boundary', () => {
     await expect(store.renderPdfPage('ref_1', 1)).rejects.toBeInstanceOf(ReferenceAccessError);
   });
 
+  describe('撤销', () => {
+    /** `localStorage`, and the store as it comes up on every start of the app. */
+    function device(files: Record<string, string>) {
+      const fs = fakeDesktop(files);
+      const map = new Map<string, string>();
+      let full = false;
+      const storage = {
+        getItem: (k: string) => map.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          if (full) throw new DOMException('full', 'QuotaExceededError');
+          map.set(k, v);
+        },
+      };
+      return {
+        fs,
+        saved: () => JSON.parse(map.get('sumink.references.authorized') ?? '[]') as string[],
+        fill: () => (full = true),
+        start: () => new ReferenceStore({ platform: fs.platform, supportsPaths: true, pdf: fakePdf({ PAPER: paperMeta }).engine, registry: createLocalAuthorizationRegistry(storage) }),
+      };
+    }
+
+    it('forgets a folder in memory, in localStorage and for this session, and drops what was read', async () => {
+      const d = device({ '/work/a.md': '# A', '/work/sub/b.pdf': 'PAPER', '/other/c.md': '# C' });
+      const store = d.start();
+      await store.attachFolder({ path: '/work', name: 'work' });
+      await store.attachFiles(await d.fs.platform.scanReferenceSources(['/other/c.md']));
+      expect(store.authorizedPathList()).toEqual(['/other/c.md', '/work']);
+      expect((await store.readTextSlice('ref_1', 0, 10)).text).toBe('# A');
+      await store.renderPdfPage('ref_2', 1);
+      const request = store.freezeSnapshot(); // already under way
+      expect(request.sandboxEntries().map((e) => e.refId)).toEqual(['ref_1', 'ref_2', 'ref_3']);
+      const context = store.toContextRecord();
+
+      expect(store.revokeAuthorization('/work')).toEqual({ lost: ['ref_1', 'ref_2'], saved: true });
+      expect(store.item('ref_1')).toMatchObject({ needsAuthorization: true, missing: false, loadState: 'idle', outline: [{ title: 'A', line: 1 }] });
+      expect(store.item('ref_3')).toMatchObject({ needsAuthorization: false });
+      expect(store.authorizedPathList()).toEqual(['/other/c.md']);
+      expect(d.saved()).toEqual(['/other/c.md']);
+      expect(['/work', '/work/a.md', '/work/sub/b.pdf', '/other/c.md'].filter((p) => store.isAuthorized(p))).toEqual(['/other/c.md']);
+
+      d.fs.reads.length = 0;
+      await expect(store.readTextSlice('ref_1', 0, 10)).rejects.toThrow(/尚未在本机授权/);
+      await expect(store.renderPdfPage('ref_2', 1)).rejects.toBeInstanceOf(ReferenceAccessError);
+      await expect(request.readTextSlice('ref_1', 0, 10)).rejects.toBeInstanceOf(ReferenceAccessError);
+      expect(request.sandboxEntries().map((e) => e.refId)).toEqual(['ref_3']);
+      expect(d.fs.reads).toEqual([]);
+      // The board itself is unchanged: the files stay attached, with their outline.
+      expect(store.toContextRecord()).toEqual(context);
+
+      // After a restart as well.
+      const restarted = d.start();
+      expect(restarted.isAuthorized('/work/a.md')).toBe(false);
+      expect(restarted.isAuthorized('/other/c.md')).toBe(true);
+      // 「允许访问」 gives back exactly the one file.
+      expect(store.grantAccess('ref_1')).toBe(true);
+      expect((await store.readTextSlice('ref_1', 0, 10)).text).toBe('# A');
+      expect(d.saved()).toEqual(['/work/a.md', '/other/c.md']);
+      expect(store.isAuthorized('/work/sub/b.pdf')).toBe(false);
+    });
+
+    it('a file being read while its access is revoked is not kept', async () => {
+      const d = device({ '/work/a.md': '# A' });
+      const store = d.start();
+      await store.attachFiles(await d.fs.platform.scanReferenceSources(['/work/a.md']));
+      const reading = store.loadText('ref_1');
+      store.revokeAuthorization('/work/a.md');
+      await reading.catch(() => undefined);
+      expect(store.item('ref_1')).toMatchObject({ needsAuthorization: true, loadState: 'idle' });
+      await expect(store.loadText('ref_1')).rejects.toBeInstanceOf(ReferenceAccessError);
+    });
+
+    it('takes back exactly one entry: another one may still cover a file', async () => {
+      const d = device({ '/work/a.md': '# A', '/work/b.md': '# B' });
+      const store = d.start();
+      await store.attachFolder({ path: '/work', name: 'work' });
+      await store.attachFiles(await d.fs.platform.scanReferenceSources(['/work/a.md']));
+      expect(store.authorizedPathList()).toEqual(['/work/a.md', '/work']);
+      expect(store.revokeAuthorization('/work/a.md')).toEqual({ lost: [], saved: true });
+      expect(store.isAuthorized('/work/a.md')).toBe(true); // through its folder
+
+      await store.attachFiles(await d.fs.platform.scanReferenceSources(['/work/a.md']));
+      expect(store.revokeAuthorization('/work').lost).toEqual(['ref_2']);
+      expect(store.authorizedPathList()).toEqual(['/work/a.md']);
+      expect(store.isAuthorized('/work/a.md')).toBe(true); // on its own
+      expect(store.isAuthorized('/work/b.md')).toBe(false);
+    });
+
+    it('lists and revokes what is allowed for this session only', async () => {
+      const fs = fakeDesktop({ '/work/a.md': '# A' });
+      const forgetful = new MemoryAuthorizationRegistry();
+      forgetful.add = () => undefined; // no room left
+      const store = makeStore(fs, undefined, forgetful);
+      await store.attachFiles(await fs.platform.scanReferenceSources(['/work/a.md']));
+      expect(store.authorizedPathList()).toEqual(['/work/a.md']);
+      expect(store.revokeAuthorization('/work/a.md').lost).toEqual(['ref_1']);
+      expect(store.authorizedPathList()).toEqual([]);
+    });
+
+    it('says so when the change could not be saved; access ends for this session all the same', async () => {
+      const d = device({ '/work/a.md': '# A' });
+      const store = d.start();
+      await store.attachFiles(await d.fs.platform.scanReferenceSources(['/work/a.md']));
+      d.fill();
+      expect(store.revokeAuthorization('/work/a.md')).toEqual({ lost: ['ref_1'], saved: false });
+      expect(store.isAuthorized('/work/a.md')).toBe(false);
+      expect(d.saved()).toEqual(['/work/a.md']);
+    });
+  });
+
   it('a frozen view rejects references attached after the request started', async () => {
     const fs = fakeDesktop({ '/a.md': '# A', '/b.md': '# B' });
     const store = makeStore(fs);

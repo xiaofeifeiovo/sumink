@@ -2,10 +2,11 @@ import { useCallback, useRef, useState, type ReactNode } from 'react';
 import type { CheckUnit } from '../wasm/contract';
 import type { AiController } from '../ai/controller';
 import { sameIds, unitIds } from '../ai/sets';
-import { modKey, MenuItem } from './AppMenu';
+import { MenuItem } from './AppMenu';
 import { copy } from './copy';
-import { AutoCheckIcon, ChevronDownIcon, RefreshIcon, WarningIcon } from './icons';
+import { AutoCheckIcon, ChevronDownIcon, RefreshIcon, SettingsIcon, WarningIcon } from './icons';
 import { Popover } from './Popover';
+import { modKey } from './shortcuts';
 import { keepFocus } from './ToolPopovers';
 import { useAi, useAiSettings, useReferences } from './useAi';
 
@@ -98,6 +99,13 @@ export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => 
     fn();
     onDone();
   };
+  const openSettings = (
+    <MenuItem
+      icon={<SettingsIcon size={18} />}
+      label={copy.autoCheck.openSettings}
+      onClick={act(() => ai.openSettings({ section: 'ai-modules', module: 'check' }))}
+    />
+  );
   const block = (unit: CheckUnit, key: string) => {
     const { title, reading } = ai.blockTitle(unit);
     return (
@@ -120,6 +128,7 @@ export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => 
         <Info>{copy.autoCheck.tooltipOff}</Info>
         <div className="menu__separator" role="separator" />
         <MenuItem icon={<AutoCheckIcon size={18} state="on" />} label={copy.autoCheck.turnOn} onClick={act(() => ai.toggleAutoCheck())} />
+        {openSettings}
       </div>
     );
   }
@@ -219,6 +228,7 @@ export function AutoCheckMenu({ ai, onDone }: { ai: AiController; onDone: () => 
         checked={settings.pictureContextForCheck}
         onClick={() => ai.setPictureContextForCheck(!settings.pictureContextForCheck)}
       />
+      {openSettings}
       <MenuItem label={copy.autoCheck.turnOff} onClick={act(() => ai.toggleAutoCheck())} />
     </div>
   );

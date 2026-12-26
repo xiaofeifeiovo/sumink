@@ -280,7 +280,7 @@ function parseReply(status: number, text: string): Json {
   return json;
 }
 
-const missingModelMessage = '还没有选择模型。请在「AI 设置」中选择或填写模型。';
+const missingModelMessage = '还没有选择模型。请在「设置 › 功能与模型」中选择或填写模型。';
 
 /** `choices[0].message`, after refusal / content-filter checks. */
 function assistantMessageOf(json: Json): Json {

@@ -76,6 +76,7 @@ function fakeLocks() {
             reject(new DOMException('aborted', 'AbortError'));
           });
         }),
+      query: async () => ({ held: [...held.keys(), 'another app'].map((name) => ({ name })), pending: waiting.map(({ name }) => ({ name })) }),
     };
     const close = () => {
       for (const name of [...own]) release(name);
@@ -113,6 +114,43 @@ function browser(initial: Record<string, unknown> = {}, options: { locks?: boole
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+describe('IndexedDbStorage: whether other tabs are open', () => {
+  it('sees them come and go', async () => {
+    const b = browser({ 'draft:old': doc('closed long ago', 1) });
+    const one = b.tab();
+    expect(await one.storage.otherTabs()).toBe('none');
+    const two = b.tab();
+    await two.storage.load();
+    expect(await one.storage.otherTabs()).toBe('open');
+    expect(await two.storage.otherTabs()).toBe('open');
+    two.close();
+    expect(await one.storage.otherTabs()).toBe('none');
+  });
+
+  it('a duplicate that still waits for this tab’s draft counts', async () => {
+    const b = browser();
+    const one = b.tab();
+    await one.storage.load();
+    const copy = b.tab(fakeSession(Object.fromEntries(one.session.map)));
+    const loading = copy.storage.load();
+    await settle();
+    expect(b.held.size).toBe(1);
+    expect(await one.storage.otherTabs()).toBe('open');
+    await loading;
+    expect(await one.storage.otherTabs()).toBe('open');
+  });
+
+  it('says so when it can’t tell', async () => {
+    expect(await browser({}, { locks: false }).tab().storage.otherTabs()).toBe('unknown');
+    const locks: LockManagerLike = { request: async (_name, _options, callback) => callback({}) };
+    const storage = (query?: LockManagerLike['query']) => new IndexedDbStorage({ openDb: fakeDatabase().openDb, session: null, locks: { ...locks, query } });
+    expect(await storage().otherTabs()).toBe('unknown');
+    expect(await storage(() => Promise.reject(new Error('denied'))).otherTabs()).toBe('unknown');
+    // Not even this tab's own lock is listed.
+    expect(await storage(async () => ({ held: [], pending: [] })).otherTabs()).toBe('unknown');
+  });
+});
 
 describe('IndexedDbStorage: a draft slot per tab', () => {
   it('two tabs never see or overwrite each other’s draft', async () => {

@@ -12,18 +12,30 @@ import { geometryView } from '../model/board';
 import { rasterizePinnedNotes, type RasterizeNotesOptions } from '../canvas/noteRasterizer';
 import type { ImageCache } from '../canvas/imageCache';
 import type { KeyValueStorage } from '../model/preferences';
+import { createSettingsNavigator, type SettingsNavigator, type SettingsTarget } from '../model/settingsNavigator';
 import { copy } from '../ui/copy';
 import { AskManager, type FromAutoCheck } from './askManager';
 import { AutoChecker, type AutoCheckMark, type CheckReferenceContext } from './autoChecker';
 import { ReferenceStore, boardJoined, type FrozenReferenceSnapshot, type ReferenceRuntimeItem, type ReferenceSnapshot } from './referenceStore';
 import { createCanvasAiRenderer, type AiImageRenderer } from './render';
-import { AISettingsStore, activeAcpTargets, checkSignature, configuredAcpTargets, pageOptions, type AISettings, type SegmentationMode } from './settings';
+import {
+  AISettingsStore,
+  activeAcpTargets,
+  checkSignature,
+  configuredAcpTargets,
+  pageOptions,
+  type AISettings,
+  type SecretOperation,
+  type SegmentationMode,
+} from './settings';
 import { AITranscriber, AINotConfiguredError, AcpUnavailableError, type DocumentResult } from './transcriber';
-import { errorMessage, isCancelled } from './types';
+import { errorMessage, isCancelled, type AIModule } from './types';
 import type { FetchFn } from './openai';
 import { unitIds } from './sets';
 import { loadTranscriptRecord, saveTranscriptRecord } from './transcriptRecords';
 import { WEB_PLATFORM_INFO, createWebAdapter } from '../platform';
+import type { ReferenceByteCache } from '../platform/referenceCache';
+import type { CopyCleanupContext } from '../platform/storageUsage';
 import { BRIDGE_TOKEN_ACCOUNT, REFERENCE_LIMITS, fileNameOfPath, type AcpPresetDto, type BridgeStartRequest, type BridgeStatusDto, type PlatformAdapter, type PlatformInfo } from '../platform/types';
 import type { BridgeHealth } from './bridgeClient';
 
@@ -52,7 +64,6 @@ export interface AiSnapshot {
   job: AiJob | null;
   details: DetailsState | null;
   documentResult: { result: DocumentResult; name: string; savedTo: string | null } | null;
-  settingsOpen: boolean;
   autoCheckEnabled: boolean;
   /** Desktop: the embedded Companion Bridge server (null until first queried). */
   bridgeServer: BridgeStatusDto | null;
@@ -82,6 +93,8 @@ export interface AiControllerOptions {
   platform?: PlatformAdapter;
   /** Resolved `platform.info()` (resolved before the controller is built). */
   platformInfo?: PlatformInfo;
+  /** The app's 设置 window (a private one when omitted). */
+  settingsNavigator?: SettingsNavigator;
   /** The board's references (tests inject one with a fake PDF engine / registry). */
   referenceStore?: ReferenceStore;
   /** Desktop: a running Bridge restarts this long after its access rules changed (ms). */
@@ -101,6 +114,8 @@ export class AiController {
   readonly referenceStore: ReferenceStore;
   /** 局部提问 scheduler (independent of `job`). */
   readonly askManager: AskManager;
+  /** The app's 设置 window, shared with the menus and the canvas. */
+  readonly settingsNavigator: SettingsNavigator;
 
   private snapshotCache: AiSnapshot | null = null;
   private listeners = new Set<() => void>();
@@ -109,7 +124,6 @@ export class AiController {
   private jobController: AbortController | null = null;
   private details: DetailsState | null = null;
   private documentResult: AiSnapshot['documentResult'] = null;
-  private settingsOpen = false;
   private flash: FlashState | null = null;
   private lastSignature: string;
   private lastPixels: number;
@@ -130,8 +144,12 @@ export class AiController {
   private lastAcpTargets: string;
   private lastToolsForAsk: boolean;
   private lastToolsForCheck: boolean;
-  /** ACP sandboxes prepared for this session's documents (cleaned on switch / revoke / dispose). */
-  private readonly sandboxHashes = new Set<string>();
+  /**
+   * ACP sandboxes prepared for this session's documents (cleaned on switch / revoke / dispose), with
+   * the files copied into each. A file detached from the board stays listed: its copy, or an agent
+   * that read it, may still be there.
+   */
+  private readonly sandboxFiles = new Map<string, Set<string>>();
   private docHashState: { epoch: number; path: string | null; hash: string } | null = null;
   /** `referenceStore` → `store.context` sync is off while a document's context is being loaded. */
   private loadingContext = 0;
@@ -153,6 +171,7 @@ export class AiController {
     this.platform = options.platform ?? createWebAdapter();
     this.platformInfo = options.platformInfo ?? WEB_PLATFORM_INFO;
     this.storage = options.storage;
+    this.settingsNavigator = options.settingsNavigator ?? createSettingsNavigator();
     this.bridgeRestartDelay = options.bridgeRestartDelay ?? 800;
     const info = this.platformInfo;
     this.settings = new AISettingsStore(
@@ -162,7 +181,7 @@ export class AiController {
         keychain: info.supportsKeychain ? this.platform : null,
         acpPresets: info.supportsAcp,
         onSecretError: (operation) => {
-          const message = operation === 'read' ? copy.toasts.secretReadFailed : copy.toasts.secretWriteFailed;
+          const message = SECRET_ERRORS[operation];
           if (!store.toasts.some((toast) => toast.message === message)) store.toast(message, 'error', 6000);
         },
       },
@@ -179,6 +198,11 @@ export class AiController {
       platform: this.platform,
       platformInfo: info,
       apiKey: (id) => this.settings.apiKey(id),
+      onSandboxFiles: (docHash, paths) => {
+        const files = this.sandboxFiles.get(docHash) ?? new Set();
+        paths.forEach((path) => files.add(path));
+        this.sandboxFiles.set(docHash, files);
+      },
     });
     this.referenceStore =
       options.referenceStore ?? new ReferenceStore({ platform: this.platform, supportsPaths: info.runtime === 'tauri' && info.supportsNativeFiles });
@@ -195,7 +219,7 @@ export class AiController {
       service: this.transcriber,
       references: () => this.frozenReferences(),
       allowTools: () => this.settings.settings.referenceToolsForAsk,
-      docHash: () => this.trackedDocHash(),
+      docHash: () => this.sandboxKey(),
       layout: () => this.currentLayout(),
     });
     // Native clipboard on Tauri (WKWebView / WebView2 may refuse `navigator.clipboard`), with the
@@ -252,13 +276,7 @@ export class AiController {
     );
     this.checker.load(store.board, store.autoCheck);
     this.contextLoad = this.loadReferences();
-    // Desktop: the host's ACP presets (resolved commands, e.g. a local `claude-agent-acp`).
-    if (info.supportsAcp) {
-      this.platform.acpPresets().then(
-        (presets) => this.settings.mergePresets(presets),
-        (error) => console.warn('[sumink] acp_presets failed', error),
-      );
-    }
+    if (info.supportsAcp) void this.refreshHostPresets();
   }
 
   dispose(): void {
@@ -286,7 +304,6 @@ export class AiController {
         job: this.job,
         details: this.details,
         documentResult: this.documentResult,
-        settingsOpen: this.settingsOpen,
         autoCheckEnabled: this.checker.state.enabled,
         bridgeServer: this.bridgeServer,
         bridgeConnection: this.bridgeConnection,
@@ -468,6 +485,34 @@ export class AiController {
     return this.transcriber.acpRoute() !== null;
   }
 
+  /**
+   * The ACP presets with the commands found on this computer (e.g. a local `claude-agent-acp`
+   * instead of `npx`), or on the one behind the Bridge. Only asks: no agent is started.
+   */
+  private async refreshHostPresets(): Promise<void> {
+    const local = this.platformInfo.supportsAcp;
+    const bridge = this.lastBridgeKey;
+    try {
+      const presets = local ? await this.platform.acpPresets() : await this.transcriber.bridgeClient()?.presets();
+      // Another Bridge was set up meanwhile: this is about a computer that is not used any more.
+      if (presets && (local || bridge === this.lastBridgeKey)) this.settings.mergePresets(presets);
+    } catch (error) {
+      console.warn('[sumink] acp_presets failed', error);
+    }
+  }
+
+  /**
+   * 设置 → 服务连接 「移除全部服务连接…」: every service and its API key. The ACP presets come back only
+   * where agents can run. Called done only once the keychain has deleted the keys; when it refused,
+   * the message of `onSecretError` stands instead.
+   */
+  async removeAllProviders(): Promise<void> {
+    const acpPresets = this.acpAvailable;
+    const keysDeleted = this.settings.removeAllProviders({ acpPresets });
+    if (acpPresets) void this.refreshHostPresets();
+    if (await keysDeleted) this.store.toast(copy.toasts.providersRemoved, 'success', 4200);
+  }
+
   // MARK: - Canvas data
 
   /** Marks shown on the canvas (none while 自动检查 is off). */
@@ -569,8 +614,7 @@ export class AiController {
     }
     const on = !this.checker.state.enabled;
     if (on && !this.transcriber.isConfigured('check')) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
-      this.openSettings();
+      this.askToConfigure('check');
       return;
     }
     if (on && this.settings.settings.segmentationMode === 'aiAssisted' && this.hasUngroupedInk() && !this.job && this.transcriber.isConfigured('segmentation')) {
@@ -630,14 +674,30 @@ export class AiController {
     this.changed();
   }
 
-  private fail(error: unknown): void {
+  /** An error a settings page can fix: 「前往设置」 opens exactly that page. */
+  private toastWithSettings(message: string, target: SettingsTarget): void {
+    this.store.toast(message, 'error', 6000, { label: copy.actions.goToSettings, onClick: () => this.openSettings(target) });
+  }
+
+  /** `module` has no service or model yet. */
+  private notConfigured(module: AIModule): void {
+    this.toastWithSettings(copy.toasts.aiNotConfigured, { section: 'ai-modules', module });
+  }
+
+  /** The user just asked for `module`, which is not configured: 设置 opens on its card at once. */
+  private askToConfigure(module: AIModule): void {
+    this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
+    this.openSettings({ section: 'ai-modules', module });
+  }
+
+  private fail(error: unknown, module: AIModule): void {
     if (isCancelled(error)) return;
     if (error instanceof AINotConfiguredError) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
+      this.notConfigured(error.module);
       return;
     }
     if (error instanceof AcpUnavailableError) {
-      this.store.toast(error.message, 'error', 6000);
+      this.toastWithSettings(error.message, { section: 'ai-providers', providerId: this.settings.settings.routes[module].providerId });
       return;
     }
     this.store.toast(copy.toasts.aiRequestFailed(errorMessage(error).split('\n')[0]), 'error', 6000);
@@ -646,7 +706,7 @@ export class AiController {
   /** 局部转换: LaTeX of the formula in `rect`, copied to the clipboard. */
   async convertFormula(rect: Rect): Promise<string | null> {
     if (!this.transcriber.isConfigured('formula')) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
+      this.notConfigured('formula');
       return null;
     }
     const signal = this.startJob('formula', copy.ai.formulaWorking);
@@ -668,7 +728,7 @@ export class AiController {
       else this.store.toast(copy.toasts.copyFailed, 'error');
       return latex;
     } catch (error) {
-      this.fail(error);
+      this.fail(error, 'formula');
       return null;
     } finally {
       this.endJob(signal);
@@ -691,10 +751,10 @@ export class AiController {
         reference: this.frozenReferences(),
       });
       if (signal.aborted) return null;
-      // Desktop: a saved board also gets `<name>.md` next to it (macOS behaviour).
+      // Desktop: a saved board also gets `<name>.md` next to it (macOS behaviour; 设置 can switch it off).
       let savedTo: string | null = null;
       const path = this.store.filePath;
-      if (path && this.platformInfo.supportsNativeFiles && result.markdown.trim()) {
+      if (path && this.store.prefs.siblingMarkdown && this.platformInfo.supportsNativeFiles && result.markdown.trim()) {
         try {
           // The transcript of the last run is updated in place; attached material is never touched.
           const previous = loadTranscriptRecord(this.storage, path);
@@ -715,7 +775,7 @@ export class AiController {
       this.changed();
       return result;
     } catch (error) {
-      this.fail(error);
+      this.fail(error, 'document');
       return null;
     } finally {
       this.endJob(signal);
@@ -742,7 +802,7 @@ export class AiController {
 
   async runLabeling(): Promise<void> {
     if (!this.transcriber.isConfigured('segmentation')) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
+      this.notConfigured('segmentation');
       return;
     }
     const signal = this.startJob('labeling', copy.ai.segmentationWorking);
@@ -754,7 +814,7 @@ export class AiController {
       this.store.setLabels(labels);
       this.store.toast(copy.toasts.labelsApplied(labels.length), 'success');
     } catch (error) {
-      this.fail(error);
+      this.fail(error, 'segmentation');
     } finally {
       this.endJob(signal);
     }
@@ -762,7 +822,7 @@ export class AiController {
 
   async runSegmentation(enablingAutoCheck: boolean): Promise<void> {
     if (!this.transcriber.isConfigured('segmentation')) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
+      this.notConfigured('segmentation');
       return;
     }
     const signal = this.startJob('segmentation', copy.ai.segmentationWorking, enablingAutoCheck);
@@ -774,7 +834,7 @@ export class AiController {
       this.store.setGroups(groups);
       this.store.toast(copy.toasts.groupsApplied(groups.length), 'success');
     } catch (error) {
-      if (!isCancelled(error) && !signal.aborted) this.fail(error);
+      if (!isCancelled(error) && !signal.aborted) this.fail(error, 'segmentation');
     } finally {
       const cancelled = signal.aborted;
       this.endJob(signal);
@@ -795,8 +855,7 @@ export class AiController {
 
   private ensureAskReady(): boolean {
     if (this.transcriber.isConfigured('ask')) return true;
-    this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
-    this.openSettings();
+    this.askToConfigure('ask');
     return false;
   }
 
@@ -854,8 +913,7 @@ export class AiController {
   async convertSelectionLatex(): Promise<string | null> {
     if (!this.requireSelection(copy.ask.toasts.noSelectionLatex)) return null;
     if (!this.transcriber.isConfigured('formula')) {
-      this.store.toast(copy.toasts.aiNotConfigured, 'error', 4200);
-      this.openSettings();
+      this.askToConfigure('formula');
       return null;
     }
     const anchor = this.store.selectionBounds();
@@ -928,7 +986,7 @@ export class AiController {
       ...(allowTools && native
         ? {
             prepareSandbox: () => {
-              const hash = this.trackedDocHash();
+              const hash = this.sandboxKey();
               return hash ? this.transcriber.prepareSandbox(hash, frozen) : Promise.resolve(null);
             },
           }
@@ -938,7 +996,7 @@ export class AiController {
 
   /**
    * The ACP sandbox key of the open document: stable for a saved board (its path), per document
-   * otherwise. Every key handed out is cleaned up on switch / revoke / dispose.
+   * otherwise. Every sandbox prepared under one is cleaned up on switch / revoke / dispose.
    */
   docHash(): string {
     const epoch = this.store.documentEpoch;
@@ -951,17 +1009,15 @@ export class AiController {
     return hash;
   }
 
-  private trackedDocHash(): string | null {
-    if (!this.platformInfo.supportsAcp) return null;
-    const hash = this.docHash();
-    this.sandboxHashes.add(hash);
-    return hash;
+  /** `docHash` where agents run on this computer; null elsewhere. */
+  private sandboxKey(): string | null {
+    return this.platformInfo.supportsAcp ? this.docHash() : null;
   }
 
   private cleanupSandboxes(): void {
-    if (this.sandboxHashes.size === 0) return;
-    const hashes = [...this.sandboxHashes];
-    this.sandboxHashes.clear();
+    if (this.sandboxFiles.size === 0) return;
+    const hashes = [...this.sandboxFiles.keys()];
+    this.sandboxFiles.clear();
     this.docHashState = null;
     for (const hash of hashes) void this.platform.cleanupAcpSandbox(hash).catch(() => undefined);
   }
@@ -1107,6 +1163,33 @@ export class AiController {
     this.cleanupSandboxes();
   }
 
+  /**
+   * 「撤销」 of an authorized path. Agents lose the copies they were given of its files too, also of
+   * files that have been detached from the board since.
+   */
+  revokeReferencePath(path: string): void {
+    const { lost, saved } = this.referenceStore.revokeAuthorization(path);
+    const copied = [...this.sandboxFiles.values()].flatMap((files) => [...files]);
+    if (lost.length > 0 || copied.some((file) => !this.referenceStore.isAuthorized(file))) {
+      this.checker.revokeReferenceTools();
+      this.cleanupSandboxes();
+    }
+    if (saved) this.store.toast(copy.settings.storage.revoked, 'success');
+    else this.store.toast(copy.settings.storage.revokedForNow, 'error', 6000);
+  }
+
+  /** What the clean-up of reference copies has to know about the open board and other tabs. */
+  copyCleanupContext(cache: ReferenceByteCache, drafts: () => Promise<unknown[]>): CopyCleanupContext {
+    return {
+      cache,
+      drafts,
+      // `store.context` as well: the references may still be loading.
+      openBoard: () => [...this.referenceStore.snapshot().items, ...(this.store.context?.items ?? [])].flatMap((item) => item.sha256 ?? []),
+      // The mobile app has one window.
+      otherTabs: () => (this.platformInfo.runtime === 'tauri' ? Promise.resolve('none') : this.store.otherTabs()),
+    };
+  }
+
   /** The reader shows `refId` at `page` / `anchor` (the L1 focus). */
   setReferenceActiveView(refId: string | undefined, page?: number, anchor?: string): void {
     this.referenceStore.setActiveView(refId, page, anchor);
@@ -1139,22 +1222,23 @@ export class AiController {
     if (notes.length === 0) return [];
     let fellBack = false;
     const images = await rasterizePinnedNotes(notes, this.store.engine, { ...options, onFallback: () => (fellBack = true) });
-    if (fellBack) this.store.toast(copy.ask.pinnedNote.fallbackRasterNotice, 'info', 4200);
+    if (fellBack) this.store.toast(copy.ask.pinnedNote.fallbackRasterNotice.pdf, 'info', 4200);
     return images;
   }
 
-  // MARK: - Settings dialog
+  // MARK: - Settings window
 
-  openSettings(): void {
-    this.settingsOpen = true;
-    this.changed();
-  }
-
-  closeSettings(): void {
-    this.settingsOpen = false;
-    this.changed();
+  /** Opens 设置 (功能与模型 unless a page or card is named). */
+  openSettings(target: SettingsTarget = { section: 'ai-modules' }): void {
+    this.settingsNavigator.open(target);
   }
 }
+
+const SECRET_ERRORS: Record<SecretOperation, string> = {
+  read: copy.toasts.secretReadFailed,
+  write: copy.toasts.secretWriteFailed,
+  delete: copy.toasts.secretDeleteFailed,
+};
 
 /** The Bridge client configuration (a change invalidates the last connection test). */
 function bridgeKey(settings: AISettings): string {

@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_PEN_PRESSURE,
+  FLAT_TOUCH_PRESSURE,
   MIN_PEN_PRESSURE,
   MOUSE_PRESSURE,
   NATIVE_UP_GRACE_MS,
+  applyPressureFeel,
   normalizeWebkitForce,
   pointerPressure,
   resolveSamplePressure,
+  samplePressureOf,
   type NativePressureState,
 } from './pressure';
 
@@ -203,5 +206,91 @@ describe('resolveSamplePressure', () => {
     expect(pointerPressure('pen', 0)).toBe(DEFAULT_PEN_PRESSURE);
     expect(pointerPressure('touch', 0)).toBe(MOUSE_PRESSURE);
     expect(pointerPressure('mouse', 0.9)).toBe(MOUSE_PRESSURE);
+  });
+});
+
+describe('samplePressureOf', () => {
+  const native = (source: NativePressureState['source'], pressure: number | null): NativePressureState => ({ pressure, source, down: true, seq: 1, updatedAt: 0 });
+
+  it('names the source of the pressure', () => {
+    expect(samplePressureOf({ pointerType: 'pen', samplePressure: 0.4 })).toEqual({ pressure: 0.4, source: 'pointer' });
+    expect(samplePressureOf({ pointerType: 'mouse', samplePressure: 0.5, nativeState: native('tablet', 0.3) })).toEqual({ pressure: 0.3, source: 'tablet' });
+    expect(samplePressureOf({ pointerType: 'mouse', samplePressure: 0.5, nativeState: native('trackpad', 0.7) })).toEqual({ pressure: 0.7, source: 'trackpad' });
+    expect(samplePressureOf({ pointerType: 'mouse', samplePressure: 0.5, webkitForcePressure: 0.8 })).toEqual({ pressure: 0.8, source: 'webkitForce' });
+    expect(samplePressureOf({ pointerType: 'mouse', samplePressure: 0.5, nativeState: native('mouse', null) })).toEqual({ pressure: MOUSE_PRESSURE, source: 'fallback' });
+  });
+
+  it('a constant that is repeated stays a constant', () => {
+    const first = samplePressureOf({ pointerType: 'pen', samplePressure: 0 });
+    expect(first).toEqual({ pressure: DEFAULT_PEN_PRESSURE, source: 'fallback' });
+    expect(samplePressureOf({ pointerType: 'pen', samplePressure: 0, lastPressure: first.pressure, lastSource: first.source })).toEqual(first);
+    expect(samplePressureOf({ pointerType: 'pen', samplePressure: 0, lastPressure: 0.3 }).source).toBe('pointer');
+  });
+
+  describe('a finger', () => {
+    const flat = { pressure: FLAT_TOUCH_PRESSURE, source: 'fallback' };
+
+    it('at exactly 0.5 is on a screen without pressure: the value is kept, but it is a constant', () => {
+      const first = samplePressureOf({ pointerType: 'touch', samplePressure: 0.5, isDownEvent: true });
+      expect(first).toEqual(flat);
+      expect(samplePressureOf({ pointerType: 'touch', samplePressure: 0.5, lastPressure: first.pressure, lastSource: first.source })).toEqual(flat);
+      // A coalesced sample may have lost even that.
+      expect(samplePressureOf({ pointerType: 'touch', samplePressure: 0, parentPressure: 0.5 })).toEqual(flat);
+      expect(samplePressureOf({ pointerType: 'touch', samplePressure: 0 })).toEqual({ pressure: MOUSE_PRESSURE, source: 'fallback' });
+    });
+
+    it('that presses with a varying force is really sampled, also on the way through 0.5', () => {
+      for (const pressure of [0.02, 0.35, 0.499, 0.501, 1]) {
+        expect(samplePressureOf({ pointerType: 'touch', samplePressure: pressure })).toEqual({ pressure, source: 'pointer' });
+        expect(samplePressureOf({ pointerType: 'touch', samplePressure: 0, parentPressure: pressure })).toEqual({ pressure, source: 'pointer' });
+      }
+      expect(samplePressureOf({ pointerType: 'touch', samplePressure: 0.5, lastPressure: 0.47, lastSource: 'pointer' })).toEqual({ pressure: 0.5, source: 'pointer' });
+    });
+
+    it('does not change what 0.5 means for a pen, which is a pressure like any other', () => {
+      expect(samplePressureOf({ pointerType: 'pen', samplePressure: 0.5, isDownEvent: true })).toEqual({ pressure: 0.5, source: 'pointer' });
+      expect(samplePressureOf({ pointerType: 'pen', samplePressure: 0, parentPressure: 0.5 })).toEqual({ pressure: 0.5, source: 'pointer' });
+    });
+  });
+});
+
+describe('applyPressureFeel', () => {
+  const pen = (pressure: number) => ({ pressure, source: 'pointer' as const });
+  const range = Array.from({ length: 50 }, (_, i) => 0.02 + (i * 0.98) / 49);
+
+  it('标准 changes nothing, bit for bit', () => {
+    for (const p of range) expect(applyPressureFeel(pen(p), 'standard')).toBe(p);
+  });
+
+  it('柔和 is never lighter and 偏硬 never heavier than 标准; both keep the order and the range', () => {
+    let soft = 0;
+    let firm = 0;
+    for (const p of range) {
+      const s = applyPressureFeel(pen(p), 'soft');
+      const f = applyPressureFeel(pen(p), 'firm');
+      expect(s).toBeGreaterThanOrEqual(p);
+      expect(f).toBeLessThanOrEqual(Math.max(p, MIN_PEN_PRESSURE));
+      expect(s).toBeGreaterThan(soft);
+      expect(f).toBeGreaterThanOrEqual(firm);
+      for (const v of [s, f]) {
+        expect(v).toBeGreaterThanOrEqual(MIN_PEN_PRESSURE);
+        expect(v).toBeLessThanOrEqual(1);
+      }
+      [soft, firm] = [s, f];
+    }
+    expect(applyPressureFeel(pen(1), 'soft')).toBe(1);
+    expect(applyPressureFeel(pen(1), 'firm')).toBe(1);
+    expect(applyPressureFeel(pen(0.5), 'soft')).toBeCloseTo(0.6156, 4);
+    expect(applyPressureFeel(pen(0.5), 'firm')).toBeCloseTo(0.3789, 4);
+  });
+
+  it('关闭 is always 0.6; a constant without a real pressure is never bent', () => {
+    for (const p of [0.02, 0.5, 1]) expect(applyPressureFeel(pen(p), 'off')).toBe(MOUSE_PRESSURE);
+    for (const feel of ['off', 'soft', 'standard', 'firm'] as const) {
+      expect(applyPressureFeel({ pressure: MOUSE_PRESSURE, source: 'fallback' }, feel)).toBe(MOUSE_PRESSURE);
+    }
+    const finger = samplePressureOf({ pointerType: 'touch', samplePressure: 0.5 });
+    for (const feel of ['soft', 'standard', 'firm'] as const) expect(applyPressureFeel(finger, feel)).toBe(FLAT_TOUCH_PRESSURE);
+    expect(applyPressureFeel(finger, 'off')).toBe(MOUSE_PRESSURE);
   });
 });

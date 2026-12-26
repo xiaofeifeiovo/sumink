@@ -1389,19 +1389,29 @@ mod reference_tests {
 
     #[test]
     fn menu_actions_match_the_web_contract() {
-        let actions = crate::menu::MENU_ACTIONS;
-        for id in [
-            "new",
-            "new-in-folder",
-            "new-from-reference",
-            "toggle-reference-panel",
-            "formula",
-            "ask-selection",
-            "ask-history",
-        ] {
-            assert!(actions.contains(&id), "{id}");
+        // The ids are shared with the webview, which reads them from this very list.
+        let contract = include_str!("../../../../web/src/platform/types.ts");
+        let list = contract
+            .split_once("export const MENU_ACTIONS")
+            .and_then(|(_, rest)| rest.split_once("= ["))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list)
+            .expect("MENU_ACTIONS in platform/types.ts");
+        let web: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(web, crate::menu::MENU_ACTIONS);
+    }
+
+    /// Reads the source: a real menu can only be built on the main thread, where no test runs.
+    #[test]
+    fn every_menu_action_has_its_menu_item() {
+        let menu: String = include_str!("menu.rs")
+            .split_once("pub fn build")
+            .map(|(_, build)| build.split_whitespace().collect())
+            .unwrap();
+        for id in crate::menu::MENU_ACTIONS {
+            assert_eq!(menu.matches(&format!("app,\"{id}\",")).count(), 1, "{id}");
         }
-        let unique: std::collections::HashSet<_> = actions.iter().collect();
-        assert_eq!(unique.len(), actions.len());
+        assert!(menu.contains(r#"item(app,"settings","设置…",Some("CmdOrCtrl+,"))"#));
+        assert!(menu.contains(r#""shortcuts","快捷键说明",Some("CmdOrCtrl+/")"#));
     }
 }

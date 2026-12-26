@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SavedFile } from '../platform/types';
+import { copy } from '../ui/copy';
 import { createFallbackEngine } from '../wasm/fallbackEngine';
-import { createBoundBoard, createQuitHandler, dropPaths, saveDocument } from './documentActions';
+import { clearBoard, createBoundBoard, createDiscardGuard, createQuitHandler, dropPaths, saveDocument } from './documentActions';
 import { textDigest } from './hash';
 import { defaultPreferences } from './preferences';
 import { AppStore, type AutoSaveFileTarget } from './store';
@@ -32,6 +33,126 @@ function deferred<T>() {
 }
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A dialog the test answers when it likes, as the Tauri app shows them. */
+function dialog() {
+  const asked: string[] = [];
+  let answers: Array<ReturnType<typeof deferred<boolean>>> = [];
+  return {
+    asked,
+    confirm: (message: string) => {
+      asked.push(message);
+      const answer = deferred<boolean>();
+      answers.push(answer);
+      return answer.promise;
+    },
+    answer: (yes: boolean) => {
+      for (const a of answers) a.resolve(yes);
+      answers = [];
+    },
+  };
+}
+
+describe('createDiscardGuard (before 新建 / 打开 / 拖入画板)', () => {
+  it('gives the user’s answer, and asks only about work that is in no file', async () => {
+    const { store, ink } = setup();
+    const d = dialog();
+    const guard = createDiscardGuard(store, d.confirm);
+    expect(await guard()).toBe(true); // nothing on the board
+    ink(10);
+    for (const yes of [false, true]) {
+      const deciding = guard();
+      await tick();
+      d.answer(yes);
+      expect(await deciding).toBe(yes);
+    }
+    expect(d.asked).toEqual([copy.actions.confirmDiscardChanges, copy.actions.confirmDiscardChanges]);
+    store.markFileSaved('a', null, '/w/a.sumink');
+    expect(await guard()).toBe(true);
+    expect(d.asked).toHaveLength(2);
+  });
+
+  it('writes a bound file first; only what could not be written is asked about', async () => {
+    const { store, ink } = setup();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = dialog();
+    const guard = createDiscardGuard(store, d.confirm);
+    let full = false;
+    store.setAutoSaveFile(async () => {
+      if (full) throw new Error('disk full');
+    });
+    store.markFileSaved('a', null, '/w/a.sumink');
+    ink(10);
+    expect(await guard()).toBe(true);
+    expect(d.asked).toEqual([]);
+    full = true;
+    ink(40);
+    const deciding = guard();
+    await tick(5);
+    expect(d.asked).toHaveLength(1);
+    d.answer(false);
+    expect(await deciding).toBe(false);
+  });
+
+  it('stays taken while the question is open: a second ⌘N neither asks again nor gets through', async () => {
+    const { store, ink } = setup();
+    ink(10);
+    const d = dialog();
+    const guard = createDiscardGuard(store, d.confirm);
+    const first = guard();
+    await tick(5);
+    expect(await guard()).toBe(false);
+    await tick(5);
+    expect(await guard()).toBe(false);
+    expect(d.asked).toHaveLength(1);
+    d.answer(true);
+    expect(await first).toBe(true);
+    // Free again afterwards, also when the question failed.
+    const again = guard();
+    await tick();
+    d.answer(false);
+    expect(await again).toBe(false);
+    const failing = createDiscardGuard(store, () => Promise.reject(new Error('no window')));
+    await expect(failing()).rejects.toThrow('no window');
+    await expect(failing()).rejects.toThrow('no window');
+  });
+});
+
+describe('clearBoard (清空画布)', () => {
+  it('clears nothing until the user agreed', async () => {
+    const { store, ink } = setup();
+    ink(10);
+    const d = dialog();
+    const declined = clearBoard(store, d.confirm);
+    await tick(5);
+    expect(store.board.strokes).toHaveLength(1);
+    d.answer(false);
+    await declined;
+    expect(store.board.strokes).toHaveLength(1);
+
+    const agreed = clearBoard(store, d.confirm);
+    await tick(5);
+    expect(store.board.strokes).toHaveLength(1);
+    d.answer(true);
+    await agreed;
+    expect(store.board.strokes).toHaveLength(0);
+    expect(d.asked).toEqual([copy.actions.confirmClearBoard, copy.actions.confirmClearBoard]);
+    store.undo();
+    expect(store.board.strokes).toHaveLength(1);
+  });
+
+  it('never clears a board opened while the question was up', async () => {
+    const { store, ink } = setup();
+    ink(10);
+    const d = dialog();
+    const clearing = clearBoard(store, d.confirm);
+    store.newBoard();
+    ink(20);
+    d.answer(true);
+    await clearing;
+    expect(store.board.strokes).toHaveLength(1);
+  });
+});
 
 describe('saveDocument (保存 / 另存为)', () => {
   it('binds the document to the written file and remembers what is on disk', async () => {

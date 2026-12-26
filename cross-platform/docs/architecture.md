@@ -117,7 +117,7 @@ flowchart LR
 前端画布使用上下叠放的三层 `<canvas>`（均按 `devicePixelRatio` 缩放以保证视网膜清晰度）：
 
 1. **静态底画布（Static Layer）**：
-   - 按顺序绘制：纯白底色与可选点格背景 → 全部图片（`BoardImage` 始终位于笔迹之下）→ 全部已定形笔迹。
+   - 按顺序绘制：纯白底色与可选背景网格（点格 / 方格 / 横线，间距 16 / 24 / 32）→ 全部图片（`BoardImage` 始终位于笔迹之下）→ 全部已定形笔迹。
    - **连续同色合批与单笔增量落墨**：严格按 `strokes` 数组顺序，把连续相同 `StrokeColor` 的笔迹命令合并入同一个 `Path2D` / 上下文路径后一次 `fill('nonzero')`（跳过视口外批次），既减少状态切换与填充次数，又 100% 保持跨色叠压的 Z-order；普通抬笔新增一笔时直接增量叠加绘制到静态层，无需全图重绘。
    - 仅在选区/板面变更、视口平移/缩放或背景切换时触发全量重绘。
 2. **实时墨迹层（Live Layer，`desynchronized: true`）**：
@@ -141,10 +141,12 @@ flowchart LR
   - `pointerType === 'pen'`：使用硬件 `event.pressure`，并限制在 `[0.02, 1]`（若驱动上报 `0` 则回退 `0.5`）。
   - `pointerType === 'touch'`：若设备上报非零压力则取 `min(1, pressure)`，否则回退基准压力 `0.6`。
   - `pointerType === 'mouse'`：使用固定基准压力 `0.6`（与 macOS 原版鼠标行为一致），保证笔宽视觉稳定。
+- **压感响应**：归一化之后，`applyPressureFeel` 按用户偏好换算压力：标准为原值，柔和为 `p^0.7`，偏硬为 `p^1.4`，关闭固定为 `0.6`。只换算设备真实上报的压力，上面的固定回退值不变；文稿保存换算后的结果，之后更改偏好不影响已有笔迹。输入偏好只在落笔时读取一次，原始压力保留在当前手势上供丢失采样时回退，不会重复换算。画板与「设置」里的试写区共用同一条管线（`liveInk.ts`）。
+- **笔尾橡皮擦与笔侧键（`penButtons.ts`）**：Pointer Events 以 `button` 5 / 2（`buttons` 位 32 / 2）上报，落笔时换成临时工具，抬笔即恢复，不改变工具栏的选择。
 - **触摸与手写笔分离（防误触）**：
   - 跟踪活跃指针集合（按 `pointerId` 区分 `pen` 与 `touch`）。
   - **手写笔优先**：手写笔书写期间直接忽略并发的 `touch` 落点（防止手掌误触打断书写）。
-  - **防误触（仅笔写）开关**：用户可在工具栏开启「防误触（仅笔写）」，此时单指触摸自动转为**平移画布**而非触发书写/擦除，专供手掌搭在屏幕上使用 Apple Pencil / 触控笔；**双指捏合缩放与双指平移**在任何模式下均可正常工作。
+  - **防误触（仅笔写）开关**：用户可在工具栏开启「防误触（仅笔写）」，此时单指触摸自动转为**平移画布**而非触发书写/擦除，专供手掌搭在屏幕上使用 Apple Pencil / 触控笔；**双指捏合缩放与双指平移**在任何模式下均可正常工作。在触屏设备上第一次用手写笔书写后自动开启并提供「撤销」，仅限用户从未设置过此开关。
   - CSS 设置 `touch-action: none` 与 `user-select: none`，防止浏览器默认滚动、橡皮筋回弹或长按选字打断书写。
 
 ---
@@ -162,7 +164,7 @@ flowchart TD
     end
 
     subgraph WebAI["跨平台 AI 与参考资料管线 (web/src/ai)"]
-        Settings["AI 设置 (5 模块独立路由 + 多服务连接 + Bridge 配置 + L2 开关)"]
+        Settings["AI 配置 (5 模块独立路由 + 多服务连接 + Bridge 配置 + L2 开关)"]
         Offscreen["离屏白底渲染器 (选区双图 / 单块 / L,G 与 Bn 红框页)"]
         RefStore["ReferenceStore & pdfLoader (L0/L1/L2 + pdfjs-dist + toolHarness)"]
         Router["后端路由 (OpenAI HTTP / Tauri IPC / ACP / Companion Bridge)"]
@@ -202,7 +204,7 @@ flowchart TD
 
 ### 4.2 离屏 AI 渲染、多后端路由、局部提问与参考资料管线
 
-- **离屏纯白底渲染**：选区转 LaTeX、局部提问（精准真彩选区图 + 淡紫虚线框周边语境双图）、全局转换、分块识别与自动检查均在离屏 Canvas 上按纯白底（绝不含屏幕点格）渲染切片 PNG。
+- **离屏纯白底渲染**：选区转 LaTeX、局部提问（精准真彩选区图 + 淡紫虚线框周边语境双图）、全局转换、分块识别与自动检查均在离屏 Canvas 上按纯白底（绝不含屏幕背景网格）渲染切片 PNG。
 - **五模块独立混合路由**：五个模块（`ask`、`formula`、`document`、`segmentation`、`check`）可同时混用任意多个 OpenAI 兼容 API 与本地 ACP Agent（经 Tauri 原生 IPC 或 Companion Bridge）；所有后端共用统一的单次发送与多轮对话抽象（`PromptPart[]` = `{ type: "text" } | { type: "png", dataBase64 }`）。
 - **`AskManager` 与 `ReferenceStore` / `toolHarness`**：`AskManager` 与单任务 `job` 解耦，支持最多 3 个局部提问并发、同一提问内追问严格串行及 `documentEpoch` 隔离；`ReferenceStore` 实现 L0（确定性目录地图）、L1（活跃视图/关键词聚焦证据）与 L2（OpenAI 5 只读工具循环 / 桌面 ACP 沙箱）渐进暴露，并维护本机零信任授权注册表（`sumink.references.authorized`）与 IndexedDB `sumink` v3（`documents` / `references` / `pdfRenders`）缓存。
 - **`AutoChecker` 串行队列调度**：同一时刻只发一个请求，支持开放页翻页转写固定、对话丢失自动重建、多路径重查（`checkLatest` / `recheckModified` / `checkUnchecked` / `recheckAll` / `layoutDidChange`）、可选 `autoRecheck`、原生 MathML 详情弹窗（「忽略」与「对此块提问」联动）及参考资料防误报对照。
@@ -254,7 +256,7 @@ flowchart LR
 
 ### 5.2 Local Companion Bridge（`cross-platform/crates/sumink-bridge`）
 
-- **双运行形态**：既可作为库嵌入 Tauri 桌面端（在「AI 设置 → 服务连接」中通过 `bridge_start` / `bridge_stop` / `bridge_status` 启停），也可作为独立 CLI 运行（`cargo run -p sumink-bridge [-- --lan]`）。
+- **双运行形态**：既可作为库嵌入 Tauri 桌面端（在「设置 → 服务连接」中通过 `bridge_start` / `bridge_stop` / `bridge_status` 启停），也可作为独立 CLI 运行（`cargo run -p sumink-bridge [-- --lan]`）。
 - **安全与鉴权模型**：
   - 默认绑定 `127.0.0.1:18420`，仅显式启用 `--lan` 时监听 `0.0.0.0:<port>`；
   - 默认生成 32 字节（64 位十六进制）高熵 Bearer Token，除 `GET /health` 外全部 `/v1/*` 接口强制执行**恒定时间（constant-time）Token 比对**，未授权返回 `401 { "error": "unauthorized" }`；

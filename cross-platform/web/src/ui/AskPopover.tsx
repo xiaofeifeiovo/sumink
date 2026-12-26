@@ -128,14 +128,14 @@ function AskPopoverBody({
     const text = followUp.trim();
     if (!text) return;
     if (!ai.askConfigured) {
-      ai.openSettings();
+      ai.openSettings({ section: 'ai-modules', module: 'ask' });
       return;
     }
     if (ai.askManager.sendFollowUp(ask.id, text)) setFollowUp('');
   };
 
   const reask = () => {
-    if (!ai.askConfigured) ai.openSettings();
+    if (!ai.askConfigured) ai.openSettings({ section: 'ai-modules', module: 'ask' });
     else ai.askManager.reask(ask.id);
   };
 

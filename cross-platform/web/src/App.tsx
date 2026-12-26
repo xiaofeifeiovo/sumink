@@ -4,8 +4,10 @@ import type { EngineKind } from './wasm/engine';
 import { StrokePathCache } from './wasm/path2d';
 import { AppStore } from './model/store';
 import { browserStorage } from './model/preferences';
+import { createSettingsNavigator } from './model/settingsNavigator';
+import { exportPdf, exportPng, type ExportServices } from './model/exportActions';
 import { createDocumentStorage } from './model/storage';
-import { createBoundBoard, createQuitHandler, dropPaths, saveDocument } from './model/documentActions';
+import { clearBoard, createBoundBoard, createDiscardGuard, createQuitHandler, dropPaths, saveDocument } from './model/documentActions';
 import { baseName, isBoardFileName, pickFilesWithInput, writeBoardToHandle, type FileHandleLike } from './model/fileIO';
 import { openLaunchedFile, type LaunchQueue } from './model/launchQueue';
 import {
@@ -24,7 +26,6 @@ import { createReferenceCache, type ReferenceByteCache } from './platform/refere
 import { CanvasStage, type CanvasServices, type StageCommands } from './canvas/CanvasStage';
 import { ImageCache } from './canvas/imageCache';
 import { isImageFile, prepareImage } from './canvas/imageImport';
-import { renderBoardPng } from './canvas/exportPng';
 import { AppMenu, type AppActions } from './ui/AppMenu';
 import { AiController } from './ai/controller';
 import { suggestBoardNameFromRef } from './ai/referenceStore';
@@ -42,31 +43,40 @@ import { NewFromReferenceDialog } from './ui/NewFromReferenceDialog';
 import { NotesLayer } from './ui/NotesLayer';
 import { ReferenceCapsule } from './ui/ReferenceCapsule';
 import { ReferencePanel, lineAnchor } from './ui/ReferencePanel';
-import { SettingsDialog } from './ui/SettingsDialog';
+import { SettingsDialog } from './ui/settings/SettingsDialog';
 import { StatusBanner } from './ui/StatusBanner';
-import { ShortcutsDialog } from './ui/ShortcutsDialog';
 import { StatusBar } from './ui/StatusBar';
 import { Toasts } from './ui/Toasts';
 import { Toolbar } from './ui/Toolbar';
+import { confirmAction } from './ui/confirmAction';
 import { copy } from './ui/copy';
+import { nativeDropHandler } from './ui/fileDrop';
 import { useAskManager, useReferences } from './ui/useAi';
-import { useStore } from './ui/useStore';
+import { useSettingsNavigator, useStore } from './ui/useStore';
 
-export function createAppStore(engine: InkEngineApi, kind: EngineKind): AppStore {
-  return new AppStore({ engine, engineKind: kind, storage: createDocumentStorage(), prefsStorage: browserStorage() });
+export function createAppStore(engine: InkEngineApi, kind: EngineKind, engineFallbackReason?: string): AppStore {
+  return new AppStore({ engine, engineKind: kind, engineFallbackReason, storage: createDocumentStorage(), prefsStorage: browserStorage() });
 }
 
 /**
- * Canvas services and the AI controller, one set per store. Kept outside React state so StrictMode's
- * double render / effect passes never create a second controller hooked into the store.
+ * Canvas services, the 设置 navigator, the AI controller and the guard of document replacements, one
+ * set per store. Kept outside React state so StrictMode's double render / effect passes never create
+ * a second controller hooked into the store.
  */
-const runtimes = new WeakMap<AppStore, { services: CanvasServices; ai: AiController }>();
+const runtimes = new WeakMap<AppStore, { services: CanvasServices; ai: AiController; confirmDiscard: () => Promise<boolean> }>();
 function runtimeFor(store: AppStore, engine: InkEngineApi, adapter: PlatformAdapter, info: PlatformInfo) {
   let runtime = runtimes.get(store);
   if (!runtime) {
     const services: CanvasServices = { paths: new StrokePathCache(engine), images: new ImageCache() };
-    const ai = new AiController({ store, images: services.images, storage: browserStorage(), platform: adapter, platformInfo: info });
-    runtime = { services, ai };
+    const ai = new AiController({
+      store,
+      images: services.images,
+      storage: browserStorage(),
+      platform: adapter,
+      platformInfo: info,
+      settingsNavigator: createSettingsNavigator(),
+    });
+    runtime = { services, ai, confirmDiscard: createDiscardGuard(store, confirmAction) };
     runtimes.set(store, runtime);
   }
   return runtime;
@@ -118,7 +128,6 @@ function dirOf(path: string): string {
 
 export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store: AppStore; engine: InkEngineApi; platformInfo?: PlatformInfo }) {
   const ui = useStore(store);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [composer, setComposer] = useState<ComposerRequest | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [newRefOpen, setNewRefOpen] = useState(false);
@@ -128,9 +137,11 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
   const [nativeDrop, setNativeDrop] = useState(false);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const adapter = platform();
-  const { services, ai } = runtimeFor(store, engine, adapter, platformInfo);
+  const { services, ai, confirmDiscard } = runtimeFor(store, engine, adapter, platformInfo);
   const refs = useReferences(ai);
   const askSnapshot = useAskManager(ai);
+  const settings = ai.settingsNavigator;
+  const settingsOpen = useSettingsNavigator(settings).open;
   const desktop = platformInfo.runtime === 'tauri' && !platformInfo.isMobile;
 
   // MARK: Split view
@@ -204,29 +215,6 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     });
     return () => store.setAutoSaveFile(null);
   }, [store, adapter, platformInfo.supportsNativeFiles]);
-
-  /** True while a 新建 / 打开 is deciding whether the current board may be replaced. */
-  const discarding = useRef(false);
-
-  /**
-   * Replacing the document (新建 / 打开 / 拖入画板 / 从系统打开): a bound file first gets its pending edits
-   * written; whatever is still not in a file (unbound draft, failed write) asks before it is
-   * dropped — that cannot be undone, unlike 清空画布. Resolves false when the user declines or
-   * another replacement is already deciding (rapid ⌘N ⌘N).
-   */
-  const confirmDiscard = useCallback(async (): Promise<boolean> => {
-    if (discarding.current) return false;
-    discarding.current = true;
-    try {
-      if (store.hasBoundFile && (store.fileDirty || store.saveStatus !== 'saved')) await store.flushAutosave();
-      const snap = store.snapshot();
-      const empty = !snap.hasExportableContent && !snap.hasContext && snap.askCount === 0;
-      if (empty || !store.fileDirty) return true;
-      return window.confirm(copy.actions.confirmDiscardChanges);
-    } finally {
-      discarding.current = false;
-    }
-  }, [store]);
 
   const loadText = useCallback(
     (text: string, fileName: string, handle: FileHandleLike | null, path: string | null = null) => {
@@ -396,6 +384,18 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     [adapter, ai, store, platformInfo.supportsNativeFiles, confirmDiscard, togglePanel],
   );
 
+  const exportServices = useMemo<ExportServices>(
+    () => ({
+      store,
+      adapter,
+      nativePdf: platformInfo.supportsNativeFiles,
+      ...services,
+      notePictures: () => ai.preparePinnedNotesForExport(),
+      openExportSettings: () => settings.open({ section: 'document' }),
+    }),
+    [store, adapter, platformInfo.supportsNativeFiles, services, ai, settings],
+  );
+
   const actions = useMemo<AppActions>(
     () => ({
       newBoard: async () => {
@@ -422,88 +422,17 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
           store.toast(errorText(error), 'error');
         }
       },
-      exportPng: async () => {
-        if (!store.snapshot().hasExportableContent) {
-          store.toast(copy.toasts.emptyExport, 'error');
-          return;
-        }
-        let fellBack = false;
-        const blob = await renderBoardPng(store.board, services.paths, services.images, {
-          selection: store.selection,
-          notes: store.notes,
-          engine,
-          onNoteFallback: () => (fellBack = true),
-        });
-        if (!blob) {
-          store.toast(copy.toasts.emptyExport, 'error');
-          return;
-        }
-        if (fellBack) store.toast(copy.ask.pinnedNote.fallbackRasterNotice, 'info', 4200);
-        try {
-          const saved = await adapter.saveBinaryFile({
-            suggestedName: `${store.docName ?? copy.app.untitledBoard}.png`,
-            filterName: 'PNG',
-            extensions: ['png'],
-            bytes: new Uint8Array(await blob.arrayBuffer()),
-            mimeType: 'image/png',
-          });
-          if (saved) store.toast(copy.toasts.exportedPng, 'success');
-        } catch (error) {
-          store.toast(errorText(error), 'error');
-        }
-      },
-      exportPdf: async () => {
-        if (!store.snapshot().hasExportableContent) {
-          store.toast(copy.toasts.emptyExport, 'error');
-          return;
-        }
-        const name = store.docName ?? copy.app.untitledBoard;
-        // Pinned notes become temporary overlay pictures (drawn above the ink, never saved).
-        let overlayImages: Awaited<ReturnType<AiController['preparePinnedNotesForExport']>> = [];
-        try {
-          overlayImages = await ai.preparePinnedNotesForExport();
-        } catch (error) {
-          console.warn('[sumink] note rasterization failed', error);
-        }
-        const options = { title: name, ...(overlayImages.length ? { overlayImages } : {}) };
-        let bytes: Uint8Array | null = null;
-        // Desktop: the native Rust exporter; the WASM / TS engine everywhere else (and as fallback).
-        if (platformInfo.supportsNativeFiles) {
-          try {
-            bytes = await adapter.exportPdfNative(store.serialize(), options);
-          } catch (error) {
-            console.warn('[sumink] native PDF export failed, using the engine', error);
-          }
-        }
-        if (!bytes) {
-          try {
-            bytes = engine.exportPdf(store.board, options);
-          } catch (error) {
-            console.error('[sumink] PDF export failed', error);
-          }
-        }
-        if (!bytes) {
-          store.toast(copy.toasts.emptyExport, 'error');
-          return;
-        }
-        try {
-          const saved = await adapter.saveBinaryFile({ suggestedName: `${name}.pdf`, filterName: 'PDF', extensions: ['pdf'], bytes, mimeType: 'application/pdf' });
-          if (saved) store.toast(copy.toasts.exportedPdf, 'success');
-        } catch (error) {
-          store.toast(errorText(error), 'error');
-        }
-      },
-      openSettings: () => ai.openSettings(),
+      exportPng: () => void exportPng(exportServices),
+      exportPdf: () => void exportPdf(exportServices),
+      openSettings: () => settings.open(),
       insertImage: async () => {
         const files = await pickFilesWithInput('image/*', true);
         if (files.length > 0) void insertImageFiles(files);
       },
-      clearBoard: () => {
-        if (window.confirm(copy.actions.confirmClearBoard)) store.clearBoard();
-      },
-      showShortcuts: () => setShortcutsOpen(true),
+      clearBoard: () => void clearBoard(store, confirmAction),
+      showShortcuts: () => settings.open({ section: 'shortcuts' }),
     }),
-    [store, engine, ai, services, adapter, platformInfo, confirmDiscard, loadText, insertImageFiles, newInFolder],
+    [store, settings, adapter, exportServices, confirmDiscard, loadText, insertImageFiles, newInFolder],
   );
 
   // MARK: 局部提问
@@ -570,17 +499,17 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     () => ({
       openFile: () => void actions.openFile(),
       saveFile: (saveAs: boolean) => void actions.saveFile(saveAs),
-      exportPng: () => void actions.exportPng(),
-      exportPdf: () => void actions.exportPdf(),
+      exportPng: () => actions.exportPng(),
+      exportPdf: () => actions.exportPdf(),
       convertSelectionLatex: () => void ai.convertSelectionLatex(),
       askSelection: () => openComposer(),
       // ⌘N / ⇧⌘N only where the browser does not own them.
       ...(desktop ? { newBoard: () => actions.newBoard(), newFromReference: () => setNewRefOpen(true) } : {}),
       isOverlayOpen: () => overlayOpenRef.current,
       checkLatest: () => void ai.checkLatest(),
-      openSettings: () => ai.openSettings(),
+      openSettings: () => actions.openSettings(),
       insertImageFiles: (files: File[], center?: Point) => void insertImageFiles(files, center),
-      showShortcuts: () => setShortcutsOpen(true),
+      showShortcuts: () => actions.showShortcuts(),
       dropFiles: (files: File[], center: Point) => void dropFiles(files, center),
     }),
     [actions, ai, desktop, openComposer, insertImageFiles, dropFiles],
@@ -619,11 +548,11 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
       case 'save-as':
         return void actions.saveFile(true);
       case 'export-png':
-        return void actions.exportPng();
+        return actions.exportPng();
       case 'export-pdf':
-        return void actions.exportPdf();
+        return actions.exportPdf();
       case 'settings':
-        return ai.openSettings();
+        return actions.openSettings();
       case 'toggle-grid':
         return store.updatePrefs({ showDotGrid: !store.prefs.showDotGrid });
       case 'toggle-blocks':
@@ -643,7 +572,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
       case 'toggle-autocheck':
         return ai.toggleAutoCheck();
       case 'shortcuts':
-        return setShortcutsOpen(true);
+        return actions.showShortcuts();
     }
   };
   const openPathRef = useRef(openPath);
@@ -681,14 +610,8 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
     if (!(x >= 0 && y >= 0 && x <= rect.width && y <= rect.height)) return undefined;
     return store.screenToCanvas({ x, y });
   };
-  nativeDropRef.current = (event: NativeDropEvent) => {
-    if (event.type === 'enter' || event.type === 'over') {
-      setNativeDrop(true);
-      return;
-    }
-    setNativeDrop(false);
-    if (event.type !== 'drop' || event.paths.length === 0) return;
-    void dropPaths(event.paths, {
+  const dropNativePaths = (paths: string[], position: Point) => {
+    void dropPaths(paths, {
       isImage: (path) => imageMimeOfPath(path) !== null,
       openBoard: (path) => openPathRef.current(path),
       insertImages: async (images) => {
@@ -701,7 +624,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
             console.warn('[sumink] read dropped image failed', path, error);
           }
         }
-        if (files.length) await insertImageFiles(files, nativeDropCenter(event.position));
+        if (files.length) await insertImageFiles(files, nativeDropCenter(position));
         else store.toast(copy.toasts.invalidImage, 'error');
       },
       attachReferences: async (rest) => {
@@ -713,6 +636,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
       },
     });
   };
+  nativeDropRef.current = nativeDropHandler({ highlight: setNativeDrop, drop: dropNativePaths });
   useEffect(() => {
     if (platformInfo.runtime !== 'tauri') return;
     return adapter.subscribeNativeDrop((event) => nativeDropRef.current(event));
@@ -791,6 +715,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
           <div className="empty-hint" aria-hidden="true">
             <div className="empty-hint__title">{copy.status.emptyCanvasTitle}</div>
             <div className="empty-hint__text">{copy.status.emptyCanvasHint}</div>
+            <div className="empty-hint__keys">{copy.status.emptyCanvasShortcuts}</div>
           </div>
         )}
 
@@ -820,11 +745,12 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         <StatusBanner ai={ai} store={store} ui={ui} />
 
         <footer className="chrome chrome--bottom">
-          <StatusBar store={store} ui={ui} onShowShortcuts={() => setShortcutsOpen(true)} />
+          <StatusBar store={store} ui={ui} onShowDiagnostics={() => settings.open({ section: 'about' })} />
         </footer>
 
         <AskHistoryPanel ai={ai} store={store} open={historyOpen} onClose={() => setHistoryOpen(false)} onLocate={locateAsk} />
-        <Toasts store={store} toasts={ui.toasts} />
+        {/* 设置 covers the canvas and shows them itself: never two copies for screen readers. */}
+        {!settingsOpen && <Toasts store={store} toasts={ui.toasts} />}
 
         <AutoCheckPopover ai={ai} store={store} boundsRef={workspaceRef} onAskBlock={(tag: string, rect: Rect) => setComposer({ kind: 'autoCheck', tag, rect })} />
         <AskComposer ai={ai} store={store} request={composer} onClose={closeComposer} boundsRef={workspaceRef} />
@@ -832,7 +758,6 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         <LatexPreviewPopover ai={ai} store={store} boundsRef={workspaceRef} />
       </div>
 
-      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} desktop={desktop} />
       <NewFromReferenceDialog
         open={newRefOpen}
         onClose={() => setNewRefOpen(false)}
@@ -840,7 +765,7 @@ export function App({ store, engine, platformInfo = WEB_PLATFORM_INFO }: { store
         onPickFolder={() => void newFromReference('folder')}
       />
       <DocumentDialog ai={ai} />
-      <SettingsDialog ai={ai} />
+      <SettingsDialog ai={ai} store={store} ui={ui} desktop={desktop} />
     </div>
   );
 }

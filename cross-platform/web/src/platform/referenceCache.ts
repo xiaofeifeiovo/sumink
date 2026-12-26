@@ -18,7 +18,10 @@ export interface CachedReference {
 export interface ReferenceByteCache {
   put(entry: CachedReference): Promise<void>;
   get(sha256: string): Promise<CachedReference | null>;
-  delete(sha256: string): Promise<void>;
+  /** SHA-256 of every copy. */
+  keys(): Promise<string[]>;
+  /** Deletes the copy stored at `storedAt`; one stored again since then stays (false). */
+  delete(sha256: string, storedAt: number): Promise<boolean>;
 }
 
 /** In-memory cache (tests, or browsers with IndexedDB disabled). */
@@ -30,12 +33,15 @@ export class MemoryReferenceCache implements ReferenceByteCache {
   async get(sha256: string) {
     return this.entries.get(sha256) ?? null;
   }
-  async delete(sha256: string) {
-    this.entries.delete(sha256);
+  async keys() {
+    return [...this.entries.keys()];
+  }
+  async delete(sha256: string, storedAt: number) {
+    return this.entries.get(sha256)?.storedAt === storedAt && this.entries.delete(sha256);
   }
 }
 
-class IndexedDbReferenceCache implements ReferenceByteCache {
+export class IndexedDbReferenceCache implements ReferenceByteCache {
   async put(entry: CachedReference): Promise<void> {
     const db = await openSuminkDb();
     const tx = db.transaction(REFERENCES_STORE, 'readwrite');
@@ -54,11 +60,23 @@ class IndexedDbReferenceCache implements ReferenceByteCache {
     return { ...value, bytes: value.bytes instanceof Uint8Array ? value.bytes : new Uint8Array(value.bytes) };
   }
 
-  async delete(sha256: string): Promise<void> {
+  async keys(): Promise<string[]> {
+    const db = await openSuminkDb();
+    const keys = await idbRequest(db.transaction(REFERENCES_STORE, 'readonly').objectStore(REFERENCES_STORE).getAllKeys());
+    return keys.filter((key): key is string => typeof key === 'string');
+  }
+
+  async delete(sha256: string, storedAt: number): Promise<boolean> {
     const db = await openSuminkDb();
     const tx = db.transaction(REFERENCES_STORE, 'readwrite');
-    tx.objectStore(REFERENCES_STORE).delete(sha256);
-    await idbTransactionDone(tx);
+    const done = idbTransactionDone(tx);
+    const store = tx.objectStore(REFERENCES_STORE);
+    // Looked at and deleted in one transaction: nothing can be stored in between.
+    const current = await idbRequest<Partial<CachedReference> | undefined>(store.get(sha256));
+    const same = current?.storedAt === storedAt;
+    if (same) store.delete(sha256);
+    await done;
+    return same;
   }
 }
 

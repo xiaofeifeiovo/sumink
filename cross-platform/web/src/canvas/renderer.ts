@@ -1,25 +1,27 @@
 /**
  * Three stacked canvases, each repainted only when its content changes:
  *
- *  1. static  — white page, dot grid, pictures, resting ink (cached colour batches). A newly
+ *  1. static  — white page, background grid, pictures, resting ink (cached colour batches). A newly
  *               written stroke is filled on top of the existing pixels: no full redraw on pen-up.
  *  2. live    — only the stroke being written (`desynchronized` for low latency), painted
  *               synchronously from pointer events: finalised outline + provisional tail.
  *  3. overlay — selection, lasso / marquee, move / resize / insert-space previews, eraser ring,
  *               and the 显示分块 block & page visualisation.
  */
-import type { InkEngineApi, InkPoint, Rect, ResizeCorner, StrokeRecord } from '../wasm/contract';
-import { commandsToPath2D, type StrokePathCache } from '../wasm/path2d';
+import type { InkEngineApi, Rect, ResizeCorner, StrokeRecord } from '../wasm/contract';
+import type { StrokePathCache } from '../wasm/path2d';
 import type { AppStore } from '../model/store';
 import { boundsOfIds, type Board } from '../model/board';
 import { colorToCss } from '../model/color';
+import type { GridSpacing, GridStyle } from '../model/preferences';
 import { insetRect, intersection, offsetRect } from '../model/rect';
-import { drawDotGrid, drawImage, drawImages, fillStrokes, fillStrokesWithColor, StrokeBatcher } from './draw';
+import { drawGrid, drawImage, drawImages, fillStrokes, fillStrokesWithColor, StrokeBatcher } from './draw';
 import { drawLayoutOverlay } from './blocksOverlay';
 import { drawAutoCheckOverlay } from './autoCheckOverlay';
 import type { AiController } from '../ai/controller';
 import type { ImageCache } from './imageCache';
-import { staticExclusions, type DrawGesture, type InteractionState, type InsertSpaceGesture } from './interaction';
+import { effectiveTool, staticExclusions, type InteractionState, type InsertSpaceGesture } from './interaction';
+import { provisionalTail } from './liveInk';
 
 export const Layer = { static: 1, live: 2, overlay: 4, all: 7 } as const;
 
@@ -48,6 +50,8 @@ interface StaticKey {
   worldW: number;
   worldH: number;
   grid: boolean;
+  gridStyle: GridStyle;
+  gridSpacing: GridSpacing;
   exStrokes: ReadonlySet<string> | null;
   exImages: ReadonlySet<string> | null;
   imageEpoch: number;
@@ -155,6 +159,8 @@ export class CanvasRenderer {
       worldW: store.world.width,
       worldH: store.world.height,
       grid: store.prefs.showDotGrid,
+      gridStyle: store.prefs.gridStyle,
+      gridSpacing: store.prefs.gridSpacing,
       exStrokes: ex.strokes,
       exImages: ex.images,
       imageEpoch: this.imageEpoch,
@@ -183,7 +189,7 @@ export class CanvasRenderer {
       ctx.beginPath();
       ctx.rect(page.x, page.y, page.width, page.height);
       ctx.clip();
-      drawDotGrid(ctx, page, v.scale);
+      drawGrid(ctx, page, v.scale, store.prefs.gridStyle, store.prefs.gridSpacing);
       ctx.restore();
     }
     drawImages(ctx, board.images, this.images, visible, ex.images);
@@ -200,7 +206,8 @@ export class CanvasRenderer {
       a.images !== b.images ||
       prev.x !== next.x || prev.y !== next.y || prev.scale !== next.scale ||
       prev.width !== next.width || prev.height !== next.height || prev.dpr !== next.dpr ||
-      prev.worldW !== next.worldW || prev.worldH !== next.worldH || prev.grid !== next.grid ||
+      prev.worldW !== next.worldW || prev.worldH !== next.worldH ||
+      prev.grid !== next.grid || prev.gridStyle !== next.gridStyle || prev.gridSpacing !== next.gridSpacing ||
       prev.exStrokes !== next.exStrokes || prev.exImages !== next.exImages || prev.imageEpoch !== next.imageEpoch ||
       b.strokes.length <= a.strokes.length
     ) {
@@ -222,18 +229,8 @@ export class CanvasRenderer {
     this.worldTransform(ctx);
     ctx.fillStyle = colorToCss(gesture.color);
     ctx.fill(gesture.committed, 'nonzero');
-    const tail = this.tailPath(gesture);
+    const tail = provisionalTail(this.engine, gesture);
     if (tail) ctx.fill(tail, 'nonzero');
-  }
-
-  /** Provisional part: from the last finalised point through the raw tail and predicted samples. */
-  private tailPath(g: DrawGesture): Path2D | null {
-    const points: InkPoint[] = [];
-    if (g.lastCommitted) points.push(g.lastCommitted);
-    for (const p of g.session.tail()) points.push(p);
-    for (const p of g.predicted) points.push(p);
-    if (points.length < 2) return null;
-    return commandsToPath2D(this.engine.strokeOutlineCommands(points, g.width));
   }
 
   /** Clears the live layer together with the next static repaint (no flicker on pen-up). */
@@ -325,13 +322,14 @@ export class CanvasRenderer {
     }
 
     const hover = this.interaction.hover;
-    if (!gesture && store.tool === 'insertSpace' && hover) {
+    const tool = effectiveTool(this.interaction, store.tool);
+    if (!gesture && tool === 'insertSpace' && hover) {
       horizontalLine(ctx, hover.y, visible, ACCENT, 1 / scale, [6 / scale, 4 / scale]);
     }
 
     // Eraser ring for pens and fingers (the mouse gets a matching CSS cursor instead).
     const erasing = gesture?.kind === 'erase';
-    if (store.tool === 'eraser' && hover && (erasing || this.interaction.hoverType === 'pen') && this.interaction.hoverType !== 'mouse') {
+    if (tool === 'eraser' && hover && (erasing || this.interaction.hoverType === 'pen') && this.interaction.hoverType !== 'mouse') {
       const r = store.prefs.eraserRadius / scale;
       ctx.beginPath();
       ctx.arc(hover.x, hover.y, r, 0, Math.PI * 2);

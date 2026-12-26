@@ -436,6 +436,26 @@ async function drawPagePng(doc: PDFDocumentProxy, pageNumber: number, options: P
   return { base64: await canvasPngBase64(canvas), width, height };
 }
 
+/**
+ * 「清除 PDF 页面渲染缓存」: deletes the rendered pages, in memory and in IndexedDB, and closes the
+ * documents nobody uses. A document in use stays open. Returns how many pictures there were.
+ */
+export async function clearPdfRenderCache(): Promise<number> {
+  const pictures = new Set<IDBValidKey>(pngMemory.keys());
+  pngMemory.clear();
+  await Promise.all([...documents].filter(([, entry]) => entry.uses === 0).map(([key, entry]) => destroyDocument(key, entry)));
+  if (typeof indexedDB !== 'undefined') {
+    const db = await openSuminkDb();
+    const tx = db.transaction(PDF_RENDERS_STORE, 'readwrite');
+    const done = idbTransactionDone(tx);
+    const store = tx.objectStore(PDF_RENDERS_STORE);
+    for (const key of await idbRequest(store.getAllKeys())) pictures.add(key);
+    store.clear();
+    await done;
+  }
+  return pictures.size;
+}
+
 /** @internal Test hook: forget every cached document, metadata and PNG. */
 export async function resetPdfCachesForTests(): Promise<void> {
   pngMemory.clear();

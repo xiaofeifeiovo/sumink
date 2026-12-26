@@ -80,7 +80,7 @@ flowchart LR
    - `pdf.rs`：零 OS 依赖的纯 Rust 矢量 PDF 1.4 生成器，复用 `InkLayout` + `PageAssembler` A4 纵向装页，矢量非零填充路径 + JPEG `/DCTDecode` 无损直通与 PNG `/FlateDecode` + `/SMask` 嵌入，完整支持 `wasm32-unknown-unknown`。
    - Golden 基线扩展：新增 `stage2-vectors-golden.json` 与 `stage2_golden_tests.rs`，经 `sumink-wasm` 暴露全部 Stage 2 API 至 Web。
 2. **四模块独立 AI 配置与 OpenAI 兼容多服务后端**
-   - 在「AI 设置」提供 **「功能与模型」** 与 **「服务连接」** 两页，支持为 **局部转换**、**全局转换**、**分块识别**、**自动检查** 各自独立绑定 OpenAI 兼容服务、模型（含 `/models` 拉取与「其他模型…」）及可选 `reasoning_effort` 思考强度；支持 Base URL 自动规范化、可选 CORS 代理前缀、局部/全局自定义提示词及全局单图最长边（800–4000 px）配置。
+   - 在「设置」提供 **「功能与模型」** 与 **「服务连接」** 两页，支持为 **局部转换**、**全局转换**、**分块识别**、**自动检查** 各自独立绑定 OpenAI 兼容服务、模型（含 `/models` 拉取与「其他模型…」）及可选 `reasoning_effort` 思考强度；支持 Base URL 自动规范化、可选 CORS 代理前缀、局部/全局自定义提示词及全局单图最长边（800–4000 px）配置。
    - **局部转换**（框选公式 → LaTeX → 剪贴板）、**全局转换**（分块装页 + 从第一页起复用未改动固定页转写 → Markdown 预览/复制/下载）、**分块识别**（本地计算「识别分块类型」与 AI 辅助「AI 识别分块」联动切换）。
 3. **自动检查调度、画布标记与原生 MathML 详情弹窗**
    - 实现 `AutoChecker` 串行队列调度：仅新落笔推进 `WritingTracker`、开放页翻页转写固定、对话丢失自动重建、`recheckModified` / `checkUnchecked` / `recheckAll` / `checkLatest` / `dismiss` / `layoutDidChange` 与「自动重新检查改过的块」开关，异常时横幅展示错误与重试。

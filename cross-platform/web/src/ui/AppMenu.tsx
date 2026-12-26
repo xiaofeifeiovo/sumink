@@ -22,6 +22,7 @@ import {
   TrashIcon,
 } from './icons';
 import { Popover } from './Popover';
+import { modKey } from './shortcuts';
 import { keepFocus } from './ToolPopovers';
 
 export interface AppActions {
@@ -34,14 +35,12 @@ export interface AppActions {
   saveFile(saveAs: boolean): void;
   exportPng(): void;
   exportPdf(): void;
+  /** 设置, on the page shown last. */
   openSettings(): void;
   insertImage(): void;
   clearBoard(): void;
   showShortcuts(): void;
 }
-
-const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
-export const modKey = (key: string, shift = false) => (isMac ? `${shift ? '⇧' : ''}⌘${key}` : `Ctrl+${shift ? 'Shift+' : ''}${key}`);
 
 /** Top-left document pill: app mark, title with an "edited" dot, and the main menu. */
 export function AppMenu({

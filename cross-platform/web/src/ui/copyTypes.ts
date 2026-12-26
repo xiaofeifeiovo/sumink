@@ -1,3 +1,7 @@
+import type { GridSpacing, GridStyle, PdfMargin, PdfPaper, PenBarrelAction, PngBackground, PngPadding, PressureFeel } from '../model/preferences';
+import type { SettingsGroup, SettingsSection } from '../model/settingsNavigator';
+import type { NamedKey, ShortcutGroup, ShortcutId } from './shortcuts';
+
 /**
  * Frozen TypeScript interface for all Chinese UI copy in `cross-platform/web`.
  * Authored and polished by Gemini 4 Neon in `cross-platform/web/src/ui/copy.ts`.
@@ -86,8 +90,14 @@ export interface AppCopy {
     zoomIn: string;
     zoomOut: string;
     fitContent: string;
+    close: string;
     shortcutsHelp: string;
+    /** 设置… (the whole settings window). */
     openSettings: string;
+    /** AI 设置… (功能与模型). */
+    openAiSettings: string;
+    /** Button of an error that a settings page can fix. */
+    goToSettings: string;
   };
   view: {
     showDotGrid: string;
@@ -107,13 +117,19 @@ export interface AppCopy {
     pageLabel: (index: number) => string;
   };
   status: {
-    engineReady: string;
-    engineFallback: string;
+    /** Accessible name of the bottom bar. */
+    barLabel: string;
     engineLoading: string;
     engineError: string;
+    /** Shown only while the TypeScript engine replaces the WASM core; opens 关于与诊断. */
+    engineFallbackChip: string;
+    engineFallbackHint: string;
     savedLocal: string;
     savedDraft: string;
     savedDraftHint: string;
+    /** The draft of an unbound board when IndexedDB is unavailable. */
+    memoryDraft: string;
+    memoryDraftHint: string;
     savingLocal: string;
     unsavedChanges: string;
     strokesCount: (count: number) => string;
@@ -124,6 +140,8 @@ export interface AppCopy {
     insertSpaceHint: string;
     emptyCanvasTitle: string;
     emptyCanvasHint: string;
+    /** Under the empty canvas hint, on devices with a mouse and keyboard. */
+    emptyCanvasShortcuts: string;
   };
   toasts: {
     openedFile: (name: string) => string;
@@ -133,7 +151,13 @@ export interface AppCopy {
     insertedImages: (count: number) => string;
     invalidFile: string;
     invalidImage: string;
+    /** Nothing on the board at all. */
     emptyExport: string;
+    /** Only pinned notes, which 「包含画布便签」 (off) leaves out of exports. */
+    notesExcludedExport: string;
+    /** There was something to draw, but the browser refused the canvas or its PNG. */
+    pngExportFailed: string;
+    pdfExportFailed: string;
     autoCheckPreservedHint: string;
     formulaCopied: (preview: string) => string;
     formulaEmptyBox: string;
@@ -154,27 +178,17 @@ export interface AppCopy {
     boundFileUnavailable: (name: string) => string;
     /** Relaunch: the user kept the local draft of a file that changed on disk. */
     draftKeptUnbound: (name: string) => string;
-    /** Reading / writing the system keychain failed. */
+    /** Reading / writing / deleting in the system keychain failed. */
     secretReadFailed: string;
     secretWriteFailed: string;
+    secretDeleteFailed: string;
     palmRejectionOn: string;
     palmRejectionOff: string;
-  };
-  shortcutsDialog: {
-    title: string;
-    close: string;
-    groups: {
-      tools: string;
-      navigation: string;
-      editing: string;
-      files: string;
-      ai: string;
-    };
-    items: Array<{
-      group: 'tools' | 'navigation' | 'editing' | 'files' | 'ai';
-      keys: string;
-      description: string;
-    }>;
+    /** A pen wrote on a touch screen: 防误触 turned on by itself (with 「撤销」). */
+    palmRejectionAuto: string;
+    pageReset: string;
+    providersRemoved: string;
+    diagnosticsCopied: string;
   };
   // MARK: - Stage 2 Copy Sections
   ai: {
@@ -202,6 +216,8 @@ export interface AppCopy {
     tooltipError: string;
     turnOn: string;
     turnOff: string;
+    /** 检查设置… (the 自动检查 card). */
+    openSettings: string;
     autoRecheckToggle: string;
     autoRecheckHint: string;
     pictureContextToggle: string;
@@ -241,12 +257,178 @@ export interface AppCopy {
   settings: {
     title: string;
     close: string;
+    /** Accessible name of the sidebar. */
+    navLabel: string;
     autoSavedHint: string;
-    resetDefaults: string;
-    confirmResetDefaults: string;
-    tabs: {
-      modules: string;
-      providers: string;
+    resetPage: string;
+    groups: Record<SettingsGroup, string>;
+    sections: Record<SettingsSection, string>;
+    input: {
+      touchHeading: string;
+      pressureLabel: string;
+      pressureFeels: Record<PressureFeel, string>;
+      pressureHints: Record<PressureFeel, string>;
+      eraserTip: string;
+      eraserTipHint: string;
+      barrelLabel: string;
+      barrelHint: string;
+      barrelActions: Record<PenBarrelAction, string>;
+      tryHeading: string;
+      tryPrompt: string;
+      tryNote: string;
+      tryClear: string;
+      tryIdle: string;
+      pointerTypes: { pen: string; touch: string; mouse: string };
+      /** Shown instead of 手写笔 when that part of the pen is used. */
+      penParts: { eraser: string; barrel: string };
+      pressureValue: (pressure: number) => string;
+      /** 压感响应 changed the value. */
+      pressureBent: (pressure: number, ink: number) => string;
+      toolsHeading: string;
+      toolsHint: string;
+    };
+    canvas: {
+      gridHeading: string;
+      showGrid: string;
+      showGridHint: string;
+      gridStyleLabel: string;
+      gridStyles: Record<GridStyle, string>;
+      gridSpacingLabel: string;
+      gridSpacings: Record<GridSpacing, string>;
+      previewLabel: string;
+      blocksHeading: string;
+      showBlocks: string;
+      showBlocksHint: string;
+      segmentationLink: string;
+    };
+    document: {
+      autosaveHeading: string;
+      autosaveFile: string;
+      autosaveDraft: string;
+      autosaveMemoryOnly: string;
+      /** Browsers forget which file a board belongs to when the page reloads. */
+      autosaveReload: string;
+      /** Browsers and mobile apps that can only save copies. */
+      autosaveDownloadOnly: string;
+      pngHeading: string;
+      pngScaleLabel: string;
+      pngScale: (scale: number) => string;
+      pngPaddingLabel: string;
+      pngPaddings: Record<PngPadding, string>;
+      pngBackgroundLabel: string;
+      pngBackgrounds: Record<PngBackground, string>;
+      pdfHeading: string;
+      pdfPaperLabel: string;
+      pdfPapers: Record<PdfPaper, string>;
+      pdfOrientationLabel: string;
+      portrait: string;
+      landscape: string;
+      pdfMarginLabel: string;
+      pdfMargins: Record<PdfMargin, string>;
+      contentHeading: string;
+      includeNotes: string;
+      includeNotesHint: string;
+      conversionHeading: string;
+      siblingMarkdown: string;
+      siblingMarkdownHint: string;
+    };
+    shortcuts: {
+      groups: Record<ShortcutGroup, string>;
+      items: Record<ShortcutId, string>;
+      keys: Record<NamedKey, string>;
+      /** Between two alternatives of one shortcut. */
+      or: string;
+    };
+    storage: {
+      overviewHeading: string;
+      typeLabel: string;
+      typeIndexedDb: string;
+      typeMemory: string;
+      memoryWarning: string;
+      unreadable: string;
+      usageLabel: string;
+      usageHint: string;
+      usage: (used: string, quota: string | null) => string;
+      unknown: string;
+      measuring: string;
+      draftsLabel: string;
+      drafts: (total: number, unsaved: number) => string;
+      draftsHint: string;
+      persistLabel: string;
+      persistHint: string;
+      persistGranted: string;
+      persistDenied: string;
+      persistUnsupported: string;
+      persistRequest: string;
+      cleanupHeading: string;
+      pdfCacheLabel: string;
+      pdfCacheHint: string;
+      clearPdfCache: string;
+      pdfCacheCleared: (pictures: number) => string;
+      copiesLabel: string;
+      copiesHint: string;
+      cleanCopies: string;
+      confirmCleanCopies: (count: number, size: string) => string;
+      copiesCleaned: (count: number, size: string) => string;
+      copiesNone: string;
+      copiesOtherTab: string;
+      copiesTabsUnknown: string;
+      copiesDraftUnreadable: string;
+      cleanupFailed: (message: string) => string;
+      authorizedHeading: string;
+      authorizedHint: string;
+      authorizedEmpty: string;
+      revoke: string;
+      revokeLabel: (path: string) => string;
+      revoked: string;
+      /** The change could not be saved. */
+      revokedForNow: string;
+    };
+    about: {
+      engineHeading: string;
+      engineReady: string;
+      engineFallback: string;
+      engineFallbackDescription: string;
+      fallbackReasonLabel: string;
+      environmentHeading: string;
+      labels: {
+        version: string;
+        runtime: string;
+        engine: string;
+        pressure: string;
+        nativePressure: string;
+        lowLatency: string;
+        storage: string;
+        acp: string;
+        bridge: string;
+        keychain: string;
+        userAgent: string;
+      };
+      version: (version: string, commit: string | null) => string;
+      runtimes: { tauriDesktop: string; tauriMobile: string; pwa: string; browser: string };
+      systems: Record<'macos' | 'windows' | 'linux' | 'ios' | 'android' | 'web', string>;
+      /** Where the last ink pressure came from. */
+      pressureSources: { tablet: string; trackpad: string; pointer: string; webkitForce: string; fallback: string };
+      pressureNone: string;
+      nativePressure: { active: string; idle: string };
+      supported: string;
+      unsupported: string;
+      unknown: string;
+      available: string;
+      unavailable: string;
+      storageIndexedDb: string;
+      storageMemory: string;
+      acpNative: string;
+      acpBridge: string;
+      bridgeRunning: string;
+      bridgeStopped: string;
+      bridgeConnected: string;
+      bridgeEnabled: string;
+      bridgeOff: string;
+      copyDiagnostics: string;
+      copyHint: string;
+      /** Stands in for anything removed from the diagnostics text. */
+      redacted: string;
     };
     modules: {
       ask: { title: string; description: string };
@@ -262,6 +444,7 @@ export interface AppCopy {
       thoughtLevelDefault: string;
       refreshModels: string;
       refreshingModels: string;
+      confirmResetPage: string;
       customPromptToggle: string;
       promptDefaultBadge: string;
       promptCustomBadge: string;
@@ -282,6 +465,9 @@ export interface AppCopy {
       addProvider: string;
       removeProvider: string;
       confirmRemoveProvider: (name: string) => string;
+      removeAll: string;
+      removeAllHint: string;
+      confirmRemoveAll: string;
       cannotRemoveLast: string;
       usedByHeading: string;
       notUsed: string;
@@ -406,7 +592,8 @@ export interface AppCopy {
       copy: string;
       remove: string;
       locateAsk: string;
-      fallbackRasterNotice: string;
+      /** A note's formulas were drawn as plain text; worded for the format of the export. */
+      fallbackRasterNotice: { png: string; pdf: string };
     };
     history: {
       menuItem: string;

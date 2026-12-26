@@ -39,6 +39,7 @@ import { splitL0, type FrozenReferenceSnapshot, type L1Source, type ReferenceQue
 import { runReferenceToolLoop } from './toolHarness';
 import {
   FORMULA_MAX_PIXELS,
+  bridgeHost,
   connectionKey,
   isRouteConfigured,
   normalizeBaseUrl,
@@ -86,6 +87,8 @@ export interface TranscriberOptions {
   platformInfo?: PlatformInfo;
   /** API key of a service (desktop: lazily from the keychain); `provider.apiKey` when omitted. */
   apiKey?: (providerId: string) => Promise<string>;
+  /** Reference files are about to be copied into the ACP sandbox of `docHash`. */
+  onSandboxFiles?: (docHash: string, sourcePaths: readonly string[]) => void;
 }
 
 export interface DocumentProgress {
@@ -180,6 +183,7 @@ export class AITranscriber implements AutoCheckService {
   private readonly platform: PlatformAdapter | null;
   private readonly platformInfo: PlatformInfo;
   private readonly apiKeyFn: ((providerId: string) => Promise<string>) | null;
+  private readonly onSandboxFiles: TranscriberOptions['onSandboxFiles'];
   private readonly backends = new Map<string, ModelBackend>();
   private bridge: { key: string; client: BridgeClient } | null = null;
 
@@ -191,6 +195,7 @@ export class AITranscriber implements AutoCheckService {
     this.platform = options.platform ?? null;
     this.platformInfo = options.platformInfo ?? WEB_PLATFORM_INFO;
     this.apiKeyFn = options.apiKey ?? null;
+    this.onSandboxFiles = options.onSandboxFiles;
   }
 
   // MARK: - Routing
@@ -207,7 +212,7 @@ export class AITranscriber implements AutoCheckService {
   bridgeClient(): BridgeClient | null {
     const bridge = this.settings().bridge;
     if (!bridge.enabled || !normalizeBridgeUrl(bridge.url)) return null;
-    const key = JSON.stringify([normalizeBridgeUrl(bridge.url), bridge.token.trim()]);
+    const key = bridgeHost(bridge);
     if (this.bridge?.key !== key) this.bridge = { key, client: new BridgeClient({ url: bridge.url, token: bridge.token, fetchFn: this.fetchFn }) };
     return this.bridge.client;
   }
@@ -644,6 +649,7 @@ export class AITranscriber implements AutoCheckService {
     const platform = this.platform;
     const entries = frozen.sandboxEntries();
     if (!platform || !this.platformInfo.supportsAcp || entries.length === 0) return null;
+    this.onSandboxFiles?.(docHash, entries.map((e) => e.sourcePath));
     try {
       const result = await platform.prepareAcpSandbox(docHash, entries);
       if (!result.sandboxDir || result.files.length === 0) return null;

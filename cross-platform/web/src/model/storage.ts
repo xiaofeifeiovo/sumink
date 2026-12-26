@@ -37,12 +37,19 @@ export const MAX_CLEAN_DRAFTS = 5;
 /** How long a reloaded page waits for its previous self to let go of the slot. */
 const RELOAD_LOCK_WAIT = 1500;
 
-export const draftLockName = (slot: string): string => `sumink-draft:${slot}`;
+const DRAFT_LOCK_PREFIX = 'sumink-draft:';
+export const draftLockName = (slot: string): string => DRAFT_LOCK_PREFIX + slot;
+
+/** Whether Sumink is open in other tabs of this browser. */
+export type OtherTabs = 'none' | 'open' | 'unknown';
 
 export interface DocumentStorage {
+  /** False: kept in memory only, so drafts are gone once the page closes. */
+  readonly persistent?: boolean;
   load(): Promise<StoredDocument | null>;
   save(doc: StoredDocument): Promise<void>;
   clear(): Promise<void>;
+  otherTabs?(): Promise<OtherTabs>;
 }
 
 /** The part of `navigator.locks` used here. */
@@ -52,6 +59,7 @@ export interface LockManagerLike {
     options: { ifAvailable?: boolean; signal?: AbortSignal },
     callback: (lock: unknown) => Promise<unknown> | undefined,
   ): Promise<unknown>;
+  query?(): Promise<{ held?: Array<{ name?: string }>; pending?: Array<{ name?: string }> }>;
 }
 
 export interface DraftStorageOptions {
@@ -96,6 +104,7 @@ function isStoredDocument(value: unknown): value is StoredDocument {
 }
 
 export class IndexedDbStorage implements DocumentStorage {
+  readonly persistent = true;
   private readonly openDb: () => Promise<IDBDatabase>;
   private readonly session: Pick<Storage, 'getItem' | 'setItem'> | null;
   private locks: LockManagerLike | null;
@@ -141,6 +150,20 @@ export class IndexedDbStorage implements DocumentStorage {
   async clear(): Promise<void> {
     await this.remove(await this.slot());
     await this.pruneCleanDrafts(0);
+  }
+
+  /**
+   * Every live tab holds the lock of its draft (a starting one may still wait for it). Unknown
+   * without Web Locks, and when this tab's own lock isn't listed: another tab's may be missing too.
+   */
+  async otherTabs(): Promise<OtherTabs> {
+    const own = draftLockName(await this.slot());
+    const state = await this.locks?.query?.().catch(() => null);
+    if (!state) return 'unknown';
+    const names = (locks: Array<{ name?: string }> = []) => locks.map((lock) => lock.name ?? '').filter((name) => name.startsWith(DRAFT_LOCK_PREFIX));
+    const held = names(state.held);
+    if (names(state.pending).length > 0 || held.some((name) => name !== own)) return 'open';
+    return held.includes(own) ? 'none' : 'unknown';
   }
 
   // MARK: - Slots
@@ -241,6 +264,7 @@ function browserLocks(): LockManagerLike | null {
 
 /** In-memory storage (tests, or browsers with IndexedDB disabled). */
 export class MemoryStorage implements DocumentStorage {
+  readonly persistent = false;
   doc: StoredDocument | null = null;
   async load() {
     return this.doc;

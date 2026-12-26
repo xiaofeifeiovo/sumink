@@ -1,6 +1,6 @@
 import type { AppStore, UiSnapshot } from '../model/store';
 import { copy } from './copy';
-import { FitIcon, KeyboardIcon, MinusIcon, PlusIcon } from './icons';
+import { FitIcon, MinusIcon, PlusIcon, WarningIcon } from './icons';
 import { keepFocus } from './ToolPopovers';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 2, 2.5, 3, 4, 5];
@@ -10,14 +10,15 @@ function nextZoom(current: number, direction: 1 | -1): number {
   return [...ZOOM_STEPS].reverse().find((z) => z < current - 1e-3) ?? ZOOM_STEPS[0];
 }
 
-export type SaveIndicatorMode = 'saving' | 'unsaved' | 'draft' | 'saved';
+export type SaveIndicatorMode = 'saving' | 'unsaved' | 'draft' | 'memory' | 'saved';
 
 /**
  * What the save dot says. Green 「已自动保存」 only when the edits really are in a file (or there is
- * nothing to save); an unbound board whose edits sit in the offline cache is a 「草稿」, and a bound
- * file with edits not yet written is 「未保存」.
+ * nothing to save); an unbound board whose edits sit in the offline cache is a 「草稿」 (「仅暂存内存」
+ * without IndexedDB: gone once the page closes), and a bound file with edits not yet written is
+ * 「未保存」.
  */
-export function saveIndicator(ui: Pick<UiSnapshot, 'saveStatus' | 'fileDirty' | 'hasBoundFile'>): {
+export function saveIndicator(ui: Pick<UiSnapshot, 'saveStatus' | 'fileDirty' | 'hasBoundFile'> & Partial<Pick<UiSnapshot, 'draftMemoryOnly'>>): {
   mode: SaveIndicatorMode;
   text: string;
   title: string;
@@ -26,15 +27,19 @@ export function saveIndicator(ui: Pick<UiSnapshot, 'saveStatus' | 'fileDirty' | 
   if (ui.saveStatus === 'unsaved' || (ui.hasBoundFile && ui.fileDirty)) {
     return { mode: 'unsaved', text: copy.status.unsavedChanges, title: copy.status.unsavedChanges };
   }
-  if (!ui.hasBoundFile && ui.fileDirty) return { mode: 'draft', text: copy.status.savedDraft, title: copy.status.savedDraftHint };
+  if (!ui.hasBoundFile && ui.fileDirty) {
+    if (ui.draftMemoryOnly) return { mode: 'memory', text: copy.status.memoryDraft, title: copy.status.memoryDraftHint };
+    return { mode: 'draft', text: copy.status.savedDraft, title: copy.status.savedDraftHint };
+  }
   return { mode: 'saved', text: copy.status.savedLocal, title: copy.status.savedLocal };
 }
 
-/** Bottom pill: zoom, counts, engine and autosave state, shortcuts. */
-export function StatusBar({ store, ui, onShowShortcuts }: { store: AppStore; ui: UiSnapshot; onShowShortcuts: () => void }) {
+/** Bottom pill: zoom, counts and the save state; a way to 关于与诊断 only while the WASM core is missing. */
+export function StatusBar({ store, ui, onShowDiagnostics }: { store: AppStore; ui: UiSnapshot; onShowDiagnostics: () => void }) {
   const save = saveIndicator(ui);
   return (
-    <div className="status glass" role="status">
+    // Not a live region: the counts change with every stroke.
+    <div className="status glass" role="group" aria-label={copy.status.barLabel}>
       <div className="status__zoom">
         <button type="button" className="mini-button" aria-label={copy.actions.zoomOut} title={copy.actions.zoomOut} onPointerDown={keepFocus} onClick={() => store.setZoom(nextZoom(ui.zoom, -1))}>
           <MinusIcon size={16} />
@@ -71,24 +76,19 @@ export function StatusBar({ store, ui, onShowShortcuts }: { store: AppStore; ui:
         {ui.blockCount !== null && <span className="status__blocks">{copy.status.blocksCount(ui.blockCount)}</span>}
       </div>
 
-      <span className="status__divider status__optional" aria-hidden="true" />
+      <span className="status__divider" aria-hidden="true" />
 
-      <span
-        className={`status__engine status__optional status__engine--${ui.engineKind}`}
-        title={ui.engineKind === 'wasm' ? copy.status.engineReady : copy.status.engineFallback}
-      >
+      <span className={`status__save status__save--${save.mode}`} title={save.title}>
         <span className="status__dot" aria-hidden="true" />
-        {ui.engineKind === 'wasm' ? copy.status.engineReady : copy.status.engineFallback}
+        <span className="status__save-text">{save.text}</span>
       </span>
 
-      <span className={`status__save status__optional status__save--${save.mode}`} title={save.title}>
-        <span className="status__dot" aria-hidden="true" />
-        {save.text}
-      </span>
-
-      <button type="button" className="mini-button" aria-label={copy.actions.shortcutsHelp} title={copy.actions.shortcutsHelp} onPointerDown={keepFocus} onClick={onShowShortcuts}>
-        <KeyboardIcon size={17} />
-      </button>
+      {ui.engineKind === 'fallback' && (
+        <button type="button" className="status__alert" title={copy.status.engineFallbackHint} onPointerDown={keepFocus} onClick={onShowDiagnostics}>
+          <WarningIcon size={14} />
+          <span className="status__alert-text">{copy.status.engineFallbackChip}</span>
+        </button>
+      )}
     </div>
   );
 }

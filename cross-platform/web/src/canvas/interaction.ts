@@ -1,6 +1,10 @@
 /** Live gesture state shared by the input pipeline and the renderer (canvas coordinates). */
 import type { InkPoint, LiveSmootherSession, Point, Rect, ResizeCorner, StrokeColor } from '../wasm/contract';
 import type { Board } from '../model/board';
+import type { PressureFeel } from '../model/preferences';
+import type { ToolId } from '../model/tools';
+import type { PenTool } from './penButtons';
+import type { SampledPressure } from './pressure';
 
 export interface DrawGesture {
   kind: 'draw';
@@ -8,6 +12,13 @@ export interface DrawGesture {
   session: LiveSmootherSession;
   width: number;
   color: StrokeColor;
+  /** 压感响应 when the stroke began. */
+  feel: PressureFeel;
+  /**
+   * The last sample before `feel` bent it. A sample that lost its pressure repeats this one, so the
+   * curve is never applied twice.
+   */
+  sampled: SampledPressure | null;
   /** Outline of the finalised part, extended incrementally (never rebuilt while writing). */
   committed: Path2D;
   /** Last finalised dense point (start of the provisional tail). */
@@ -101,10 +112,17 @@ export interface InteractionState {
   /** Pointer type of the hovering / active pointer. */
   hoverType: string | null;
   spaceDown: boolean;
+  /** The pen writes or hovers with its eraser end or side button: this tool instead of the picked one. */
+  penTool: PenTool | null;
 }
 
 export function createInteractionState(): InteractionState {
-  return { gesture: null, hover: null, hoverType: null, spaceDown: false };
+  return { gesture: null, hover: null, hoverType: null, spaceDown: false, penTool: null };
+}
+
+/** The tool in effect, for the gesture as well as for the cursor and the eraser ring. */
+export function effectiveTool(interaction: InteractionState, picked: ToolId): ToolId | 'pan' {
+  return interaction.penTool ?? picked;
 }
 
 /**

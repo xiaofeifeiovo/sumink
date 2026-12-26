@@ -5,6 +5,7 @@
 import type { BoardImageRecord, Rect, StrokeColor, StrokeRecord } from '../wasm/contract';
 import type { StrokePathCache } from '../wasm/path2d';
 import { colorKey, colorToCss } from '../model/color';
+import type { GridStyle } from '../model/preferences';
 import { rectsIntersect } from '../model/rect';
 import type { ImageCache } from './imageCache';
 
@@ -173,20 +174,38 @@ export function drawImage(
   }
 }
 
-/** Dot grid every 24 units, doubling the spacing when dots would get closer than 14 px on screen. */
-export function drawDotGrid(ctx: CanvasRenderingContext2D, rect: Rect, scale: number): void {
-  let spacing = 24;
-  while (spacing * scale < 14) spacing *= 2;
-  const size = 1.6 / scale;
-  const half = size / 2;
-  const x0 = Math.floor(rect.x / spacing) * spacing;
-  const y0 = Math.floor(rect.y / spacing) * spacing;
-  ctx.fillStyle = 'rgb(204 204 204)';
+const DOT_COLOR = 'rgb(204 204 204)';
+const LINE_COLOR = 'rgb(226 226 231)';
+/** Marks never get closer than this on screen. */
+const MIN_GRID_SCREEN_SPACING = 14;
+
+/**
+ * Background grid (点格 / 方格 / 横线) every `spacing` units, doubled as often as needed when the marks
+ * would get too close on screen. A guide for writing: exports never call this.
+ */
+export function drawGrid(ctx: CanvasRenderingContext2D, rect: Rect, scale: number, style: GridStyle, spacing: number): void {
+  let step = spacing;
+  while (step * scale < MIN_GRID_SCREEN_SPACING) step *= 2;
+  const x0 = Math.floor(rect.x / step) * step;
+  const y0 = Math.floor(rect.y / step) * step;
+  const right = rect.x + rect.width;
+  const bottom = rect.y + rect.height;
   ctx.beginPath();
-  for (let x = x0; x <= rect.x + rect.width + spacing; x += spacing) {
-    for (let y = y0; y <= rect.y + rect.height + spacing; y += spacing) {
-      ctx.rect(x - half, y - half, size, size);
+  if (style === 'dots') {
+    const size = 1.6 / scale;
+    const half = size / 2;
+    for (let x = x0; x <= right + step; x += step) {
+      for (let y = y0; y <= bottom + step; y += step) ctx.rect(x - half, y - half, size, size);
     }
+    ctx.fillStyle = DOT_COLOR;
+  } else {
+    // One CSS pixel wide and on whole device pixels: lines stay equally crisp while scrolling.
+    const m = ctx.getTransform();
+    const width = Math.max(1, Math.round(m.a / scale)) / m.a;
+    const snap = (value: number, offset: number) => (Math.round(value * m.a + offset) - offset) / m.a;
+    for (let y = y0; y <= bottom; y += step) ctx.rect(rect.x, snap(y, m.f), rect.width, width);
+    if (style === 'squares') for (let x = x0; x <= right; x += step) ctx.rect(snap(x, m.e), rect.y, width, rect.height);
+    ctx.fillStyle = LINE_COLOR;
   }
   ctx.fill();
 }

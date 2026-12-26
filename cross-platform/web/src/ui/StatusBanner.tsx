@@ -8,7 +8,7 @@ import { useAi } from './useAi';
 
 /**
  * Floating banners under the toolbar (never blocking alerts): the running AI job with its
- * progress and a 自动检查 failure with 重试.
+ * progress and a 自动检查 failure with 重试 and the way to its settings.
  */
 export function StatusBanner({ ai }: { ai: AiController; store?: AppStore; ui?: UiSnapshot }) {
   const snapshot = useAi(ai);
@@ -45,6 +45,9 @@ export function StatusBanner({ ai }: { ai: AiController; store?: AppStore; ui?: 
           <button type="button" className="banner__button" onPointerDown={keepFocus} onClick={() => ai.checker.retry()}>
             <RefreshIcon size={14} />
             {copy.autoCheck.retry}
+          </button>
+          <button type="button" className="banner__button" onPointerDown={keepFocus} onClick={() => ai.openSettings({ section: 'ai-modules', module: 'check' })}>
+            {copy.actions.goToSettings}
           </button>
           <button
             type="button"

@@ -24,7 +24,7 @@ export function NewFromReferenceDialog({
       <div className="sheet__panel new-ref">
         <header className="sheet__header new-ref__header">
           <h2 id="new-from-reference-title">{D.title}</h2>
-          <button type="button" className="mini-button" aria-label={copy.shortcutsDialog.close} title={copy.shortcutsDialog.close} onClick={onClose}>
+          <button type="button" className="mini-button" aria-label={copy.actions.close} title={copy.actions.close} onClick={onClose}>
             <CloseIcon size={18} />
           </button>
         </header>

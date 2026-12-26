@@ -84,7 +84,7 @@ export function AskHistoryPanel({
         <HistoryIcon size={17} />
         <h3>{H.title}</h3>
         <span className="badge">{asks.length}</span>
-        <button type="button" className="mini-button" aria-label={copy.shortcutsDialog.close} title={copy.shortcutsDialog.close} onClick={onClose}>
+        <button type="button" className="mini-button" aria-label={copy.actions.close} title={copy.actions.close} onClick={onClose}>
           <CloseIcon size={15} />
         </button>
       </header>

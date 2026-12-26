@@ -1,7 +1,7 @@
 /**
- * AI settings (「AI 设置」): the services (OpenAI-compatible APIs and ACP agents) and the route
- * (service + model + thinking level) of each of the four modules, plus prompts, the page-image
- * limit, 分块方式, 自动重新检查 and the Local Companion Bridge. Mirrors macOS `AISettings`
+ * AI settings (设置 → 功能与模型 / 服务连接): the services (OpenAI-compatible APIs and ACP agents) and
+ * the route (service + model + thinking level) of each of the five modules, plus prompts, the
+ * page-image limit, 分块方式, 自动重新检查 and the Local Companion Bridge. Mirrors macOS `AISettings`
  * (UserDefaults `ai.v2.config` / `ai.v2.modelCatalogs`) in `localStorage` under
  * `sumink.ai.v2.config` / `sumink.ai.v2.catalogs`.
  *
@@ -13,6 +13,7 @@
 import type { PageOptions } from '../wasm/contract';
 import type { KeyValueStorage } from '../model/preferences';
 import { providerSecretAccount, type AcpPresetDto } from '../platform/types';
+import { normalizeBridgeUrl } from './bridgeClient';
 import { AI_MODULES, type AIModule } from './types';
 
 export type ProviderKind = 'openAI' | 'acp';
@@ -81,6 +82,11 @@ export interface AISettings {
   /** Built-in ACP presets the user removed (not added back). */
   dismissedPresets: string[];
   /**
+   * The ACP presets as this computer, or the one behind the Bridge, reported them last. Tells
+   * commands taken over from there from ones the user typed, also after a relaunch.
+   */
+  hostPresets: HostPreset[];
+  /**
    * L2 「按需深查」 for 局部提问: the API tool loop (OpenAI-compatible) and the per-document read-only
    * ACP sandbox (desktop). Default on.
    */
@@ -132,6 +138,9 @@ export const ACP_PRESETS: readonly AcpPresetDefinition[] = [
 ];
 
 export const acpPresetById = (id: string): AcpPresetDefinition | null => ACP_PRESETS.find((p) => p.id === id) ?? null;
+
+/** The command a computer runs a built-in preset with (`acp_presets` / Bridge `GET /v1/presets`). */
+export type HostPreset = Pick<AcpPresetDto, 'id' | 'command' | 'arguments'>;
 
 function blankProvider(id: string, kind: ProviderKind): AIProvider {
   return {
@@ -191,10 +200,50 @@ export function defaultSettings(prompts: PromptDefaults, env: SettingsEnvironmen
     autoRecheck: false,
     bridge: defaultBridgeConfig(),
     dismissedPresets: [],
+    hostPresets: [],
     referenceToolsForAsk: DEFAULT_REFERENCE_TOOLS_FOR_ASK,
     referenceToolsForCheck: DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
     pictureContextForCheck: DEFAULT_PICTURE_CONTEXT_FOR_CHECK,
   };
+}
+
+/**
+ * 功能与模型 「恢复本页默认设置」: prompts, image limit, 分块方式, the feature switches and the thinking
+ * levels. The services, the chosen services and models, API keys and the Bridge stay as they are.
+ */
+export function resetModuleOptions(settings: AISettings, prompts: PromptDefaults): AISettings {
+  const defaults = defaultSettings(prompts);
+  const routes = { ...settings.routes };
+  for (const module of AI_MODULES) routes[module] = { ...routes[module], thoughtLevel: defaults.routes[module].thoughtLevel };
+  return {
+    ...settings,
+    routes,
+    formulaPrompt: defaults.formulaPrompt,
+    documentPrompt: defaults.documentPrompt,
+    maxImagePixels: defaults.maxImagePixels,
+    segmentationMode: defaults.segmentationMode,
+    autoRecheck: defaults.autoRecheck,
+    referenceToolsForAsk: defaults.referenceToolsForAsk,
+    referenceToolsForCheck: defaults.referenceToolsForCheck,
+    pictureContextForCheck: defaults.pictureContextForCheck,
+  };
+}
+
+/**
+ * 服务连接 「移除全部服务连接…」: back to the empty OpenAI-compatible service, plus the ACP presets where
+ * ACP can run (`acpPresets`), with the host's resolved commands instead of the `npx` defaults.
+ * Every module needs a model again; prompts, switches, thinking levels and the Bridge stay.
+ */
+export function withoutServices(settings: AISettings, options: { acpPresets: boolean }): AISettings {
+  const routes = { ...settings.routes };
+  for (const module of AI_MODULES) routes[module] = { ...routes[module], providerId: DEFAULT_PROVIDER_ID, model: '' };
+  const cleared: AISettings = { ...settings, providers: [defaultProvider()], routes, dismissedPresets: [] };
+  return options.acpPresets ? mergeAcpPresets(cleared, settings.hostPresets) : cleared;
+}
+
+/** `provider` running another agent: what was read from the previous one is dropped. */
+function withCommand(provider: AIProvider, { command, arguments: args }: Pick<HostPreset, 'command' | 'arguments'>): AIProvider {
+  return { ...provider, command, arguments: args, cachedModels: [], modelNames: {}, modelThoughtLevels: {}, lastError: null };
 }
 
 /**
@@ -203,7 +252,7 @@ export function defaultSettings(prompts: PromptDefaults, env: SettingsEnvironmen
  * preset still on its built-in default (e.g. a locally installed `claude-agent-acp` over `npx`).
  * Returns `settings` itself when nothing changes.
  */
-export function mergeAcpPresets(settings: AISettings, hostPresets: readonly AcpPresetDto[] = []): AISettings {
+export function mergeAcpPresets(settings: AISettings, hostPresets: readonly HostPreset[] = []): AISettings {
   let changed = false;
   const providers = settings.providers.map((p) => {
     const preset = acpPresetById(p.id);
@@ -212,7 +261,7 @@ export function mergeAcpPresets(settings: AISettings, hostPresets: readonly AcpP
     const onDefault = (p.command === preset.command && p.arguments === preset.arguments) || p.command.trim() === '';
     if (!onDefault || (p.command === host.command && p.arguments === host.arguments)) return p;
     changed = true;
-    return { ...p, command: host.command, arguments: host.arguments, cachedModels: [], modelNames: {}, modelThoughtLevels: {}, lastError: null };
+    return withCommand(p, host);
   });
   for (const preset of ACP_PRESETS) {
     if (providers.some((p) => p.id === preset.id) || settings.dismissedPresets.includes(preset.id)) continue;
@@ -221,6 +270,20 @@ export function mergeAcpPresets(settings: AISettings, hostPresets: readonly AcpP
     changed = true;
   }
   return changed ? { ...settings, providers } : settings;
+}
+
+/**
+ * Another Bridge is used from now on: presets still on the command the last computer reported go back
+ * to their built-in one, so that they take over the next computer's. Commands the user typed stay.
+ */
+function withoutHostPresets(settings: AISettings): AISettings {
+  const providers = settings.providers.map((p) => {
+    const preset = acpPresetById(p.id);
+    const host = settings.hostPresets.find((h) => h.id === p.id);
+    const taken = p.kind === 'acp' && p.command === host?.command && p.arguments === host.arguments;
+    return preset && taken ? withCommand(p, preset) : p;
+  });
+  return { ...settings, providers, hostPresets: [] };
 }
 
 /**
@@ -272,6 +335,11 @@ export function connectionKey(provider: AIProvider): string {
   return provider.kind === 'acp'
     ? JSON.stringify(['acp', provider.command.trim(), provider.arguments.trim()])
     : JSON.stringify(['openAI', normalizeBaseUrl(provider.baseUrl) ?? provider.baseUrl]);
+}
+
+/** Which computer is behind the Bridge (in a browser or a mobile app, agents run there). */
+export function bridgeHost(bridge: Pick<BridgeConfig, 'url' | 'token'>): string {
+  return JSON.stringify([normalizeBridgeUrl(bridge.url) ?? bridge.url.trim(), bridge.token.trim()]);
 }
 
 /** Changes when the 自动检查 route changes in a way that invalidates its conversation. */
@@ -377,6 +445,7 @@ interface StoredConfig {
   autoRecheck: boolean;
   bridge?: Partial<BridgeConfig>;
   dismissedPresets?: string[];
+  hostPresets?: HostPreset[];
   referenceToolsForAsk?: boolean;
   referenceToolsForCheck?: boolean;
   pictureContextForCheck?: boolean;
@@ -428,6 +497,9 @@ function loadBridge(raw: unknown): BridgeConfig {
   };
 }
 
+const isHostPreset = (v: unknown): v is HostPreset =>
+  isRecord(v) && typeof v.id === 'string' && typeof v.command === 'string' && typeof v.arguments === 'string';
+
 /** Stage 2 configs have no `kind` (every service was OpenAI-compatible) and no `bridge`. */
 export function loadSettings(storage: KeyValueStorage | null, prompts: PromptDefaults, env: SettingsEnvironment = {}): AISettings {
   const defaults = defaultSettings(prompts, env);
@@ -458,6 +530,7 @@ export function loadSettings(storage: KeyValueStorage | null, prompts: PromptDef
     autoRecheck: raw.autoRecheck === true,
     bridge: loadBridge(raw.bridge),
     dismissedPresets: Array.isArray(raw.dismissedPresets) ? raw.dismissedPresets.filter((x): x is string => typeof x === 'string') : [],
+    hostPresets: Array.isArray(raw.hostPresets) ? raw.hostPresets.filter(isHostPreset) : [],
     referenceToolsForAsk: typeof raw.referenceToolsForAsk === 'boolean' ? raw.referenceToolsForAsk : DEFAULT_REFERENCE_TOOLS_FOR_ASK,
     referenceToolsForCheck: typeof raw.referenceToolsForCheck === 'boolean' ? raw.referenceToolsForCheck : DEFAULT_REFERENCE_TOOLS_FOR_CHECK,
     pictureContextForCheck: typeof raw.pictureContextForCheck === 'boolean' ? raw.pictureContextForCheck : DEFAULT_PICTURE_CONTEXT_FOR_CHECK,
@@ -530,6 +603,7 @@ export function saveSettings(storage: KeyValueStorage | null, settings: AISettin
     autoRecheck: settings.autoRecheck,
     bridge: settings.bridge,
     dismissedPresets: settings.dismissedPresets,
+    hostPresets: settings.hostPresets,
     referenceToolsForAsk: settings.referenceToolsForAsk,
     referenceToolsForCheck: settings.referenceToolsForCheck,
     pictureContextForCheck: settings.pictureContextForCheck,
@@ -557,13 +631,23 @@ export interface SecretStore {
   deleteSecret(account: string): Promise<void>;
 }
 
+export type SecretOperation = 'read' | 'write' | 'delete';
+
 export interface AISettingsStoreOptions extends SettingsEnvironment {
   /** API keys in the OS keychain (desktop): lazily loaded, never written to `storage`. */
   keychain?: SecretStore | null;
   /** Debounce of keychain writes while typing a key (ms). */
   secretWriteDelay?: number;
-  /** The keychain could not be read (the next `apiKey()` tries again) or written (kept for a retry). */
-  onSecretError?: (operation: 'read' | 'write', error: unknown) => void;
+  /**
+   * The keychain refused to give a key (the next `apiKey()` tries again), or to store or delete one
+   * (tried again with the next change and by `flushSecrets`).
+   */
+  onSecretError?: (operation: SecretOperation, error: unknown) => void;
+}
+
+interface PendingSecret {
+  secret: string | null;
+  edit: number;
 }
 
 /** Observable settings with persistence (React reads it through `useSyncExternalStore`). */
@@ -572,11 +656,15 @@ export class AISettingsStore {
   private listeners = new Set<() => void>();
   private readonly keychain: SecretStore | null;
   private readonly env: SettingsEnvironment;
+  private readonly connectionRevisions = new Map<string, number>();
   /** Providers whose key is in memory (loaded from, or already written to, the keychain). */
   private readonly loadedKeys = new Set<string>();
   private readonly keyLoads = new Map<string, Promise<string>>();
-  /** Keys the keychain does not have yet (null: to be deleted); a failed write stays here. */
-  private readonly pendingSecrets = new Map<string, string | null>();
+  /** What the keychain has not taken over yet (null: a key to delete); a refused change stays here. */
+  private readonly pendingSecrets = new Map<string, PendingSecret>();
+  private secretEdits = 0;
+  /** The newest edit of each key: an older change that fails late must not come back after it. */
+  private readonly newestSecretEdit = new Map<string, number>();
   /** Plaintext keys of an earlier version, kept in `storage` until the keychain accepted them. */
   private readonly unmigratedKeys = new Set<string>();
   private secretTimer: ReturnType<typeof setTimeout> | null = null;
@@ -619,6 +707,7 @@ export class AISettingsStore {
     next.maxImagePixels = clampMaxImagePixels(next.maxImagePixels);
     if (next === previous) return;
     this.current = next;
+    this.trackConnections(previous, next);
     if (this.keychain) this.syncSecrets(previous, next);
     this.persist();
     for (const listener of this.listeners) listener();
@@ -632,8 +721,39 @@ export class AISettingsStore {
     this.update((s) => ({ ...s, routes: { ...s.routes, [module]: { ...s.routes[module], ...patch } } }));
   }
 
+  /** Another address or token means another computer, whose agents and presets are its own. */
   updateBridge(patch: Partial<BridgeConfig>): void {
-    this.update((s) => ({ ...s, bridge: { ...s.bridge, ...patch, port: clampPort(patch.port ?? s.bridge.port) } }));
+    this.update((s) => {
+      const next = { ...s, bridge: { ...s.bridge, ...patch, port: clampPort(patch.port ?? s.bridge.port) } };
+      return this.usesOtherHost(s, next) ? withoutHostPresets(next) : next;
+    });
+  }
+
+  /** Agents run on another computer than before (never on the desktop, which has its own). */
+  private usesOtherHost(previous: AISettings, next: AISettings): boolean {
+    return !this.env.acpPresets && bridgeHost(previous.bridge) !== bridgeHost(next.bridge);
+  }
+
+  /**
+   * Changes when requests to a service would go elsewhere or carry another key: its connection was
+   * edited, or the service removed. An answer to a request sent before says nothing about it any more.
+   * (Reading its key from the keychain does not change the connection.)
+   */
+  connectionRevision(providerId: string): number {
+    return this.connectionRevisions.get(providerId) ?? 0;
+  }
+
+  private connectionChanged(providerId: string): void {
+    this.connectionRevisions.set(providerId, this.connectionRevision(providerId) + 1);
+  }
+
+  private trackConnections(previous: AISettings, next: AISettings): void {
+    const otherHost = this.usesOtherHost(previous, next);
+    for (const p of previous.providers) {
+      const now = providerById(next, p.id);
+      const same = now && connectionKey(now) === connectionKey(p) && now.corsProxy === p.corsProxy && now.apiKey === p.apiKey;
+      if (!same || (otherHost && p.kind === 'acp')) this.connectionChanged(p.id);
+    }
   }
 
   /** Adds an OpenAI-compatible API (default) or an empty ACP agent. */
@@ -656,12 +776,36 @@ export class AISettingsStore {
   }
 
   /** Built-in ACP presets (desktop, or after a Bridge reported its host presets). */
-  mergePresets(hostPresets: readonly AcpPresetDto[] = []): void {
-    this.update((s) => mergeAcpPresets(s, hostPresets));
+  mergePresets(reported: readonly AcpPresetDto[] = []): void {
+    const hostPresets = reported.map((p): HostPreset => ({ id: p.id, command: p.command, arguments: p.arguments }));
+    this.update((s) => mergeAcpPresets(hostPresets.length > 0 ? { ...s, hostPresets } : s, hostPresets));
   }
 
-  resetDefaults(): void {
-    this.update(() => defaultSettings(this.promptDefaults, this.env));
+  /** 功能与模型 「恢复本页默认设置」 (see `resetModuleOptions`). */
+  resetModules(): void {
+    this.update((s) => resetModuleOptions(s, this.promptDefaults));
+  }
+
+  /**
+   * 「移除全部服务连接…」 (see `withoutServices`): also deletes every service's API key, including
+   * keys the keychain holds but this session never read, and the default service's key even when
+   * that service had been removed. The list is empty at once; resolves false when the keychain
+   * refused to delete a key now or before (`onSecretError` was told, and it will be tried again).
+   */
+  async removeAllProviders(options: { acpPresets?: boolean } = {}): Promise<boolean> {
+    const removed = new Set([DEFAULT_PROVIDER_ID, ...this.current.providers.map((p) => p.id)]);
+    this.update((s) => withoutServices(s, { acpPresets: options.acpPresets ?? this.env.acpPresets === true }));
+    // The default service may look the same as before, but it is a new, unused one.
+    for (const id of removed) this.connectionChanged(id);
+    if (!this.keychain) return true; // elsewhere the keys went with the saved JSON
+    for (const id of removed) {
+      this.queueSecret(id, null);
+      // Known to be empty from now on: a read still under way must not bring the old key back.
+      this.loadedKeys.add(id);
+    }
+    const asked = this.secretEdits;
+    await this.flushSecrets();
+    return ![...this.pendingSecrets.values()].some(({ secret, edit }) => secret === null && edit <= asked);
   }
 
   /**
@@ -731,7 +875,7 @@ export class AISettingsStore {
       if (p.apiKey === '') continue;
       this.loadedKeys.add(p.id);
       this.unmigratedKeys.add(p.id);
-      this.pendingSecrets.set(p.id, p.apiKey);
+      this.queueSecret(p.id, p.apiKey);
     }
     this.writePendingSecrets();
   }
@@ -743,15 +887,25 @@ export class AISettingsStore {
       if (!before && p.apiKey === '') continue;
       this.loadedKeys.add(p.id);
       this.unmigratedKeys.delete(p.id); // a newly typed key is never written in plaintext
-      this.pendingSecrets.set(p.id, p.apiKey === '' ? null : p.apiKey);
+      this.queueSecret(p.id, p.apiKey === '' ? null : p.apiKey);
     }
     for (const p of previous.providers) {
       if (!providerById(next, p.id)) {
         this.loadedKeys.delete(p.id);
         this.unmigratedKeys.delete(p.id);
-        this.pendingSecrets.set(p.id, null);
+        this.queueSecret(p.id, null);
       }
     }
+    this.scheduleSecretWrites();
+  }
+
+  private queueSecret(id: string, secret: string | null): void {
+    const edit = ++this.secretEdits;
+    this.newestSecretEdit.set(id, edit);
+    this.pendingSecrets.set(id, { secret, edit });
+  }
+
+  private scheduleSecretWrites(): void {
     if (this.pendingSecrets.size === 0) return;
     if (this.secretTimer) clearTimeout(this.secretTimer);
     this.secretTimer = setTimeout(() => {
@@ -766,23 +920,25 @@ export class AISettingsStore {
     const batch = [...this.pendingSecrets];
     this.pendingSecrets.clear();
     this.secretWrites = this.secretWrites.then(async () => {
-      let failure: { error: unknown } | null = null;
+      const failures = new Map<SecretOperation, unknown>();
       let migrated = false;
-      for (const [id, secret] of batch) {
+      for (const [id, pending] of batch) {
         const account = providerSecretAccount(id);
         try {
-          if (secret === null) await keychain.deleteSecret(account);
-          else await keychain.setSecret(account, secret);
+          if (pending.secret === null) await keychain.deleteSecret(account);
+          else await keychain.setSecret(account, pending.secret);
           if (this.unmigratedKeys.delete(id)) migrated = true;
         } catch (error) {
-          console.warn('[sumink] keychain write failed', error);
-          // Tried again with the next change or flush, unless a newer edit already waits.
-          if (!this.pendingSecrets.has(id)) this.pendingSecrets.set(id, secret);
-          failure ??= { error };
+          const operation = pending.secret === null ? 'delete' : 'write';
+          console.warn(`[sumink] keychain ${operation} failed`, error);
+          // The key was edited since: only what becomes of the newer edit matters.
+          if (this.newestSecretEdit.get(id) !== pending.edit) continue;
+          this.pendingSecrets.set(id, pending); // tried again with the next change or flush
+          if (!failures.has(operation)) failures.set(operation, error);
         }
       }
       if (migrated) this.persist();
-      if (failure) this.onSecretError('write', failure.error);
+      for (const [operation, error] of failures) this.onSecretError(operation, error);
     });
   }
 }

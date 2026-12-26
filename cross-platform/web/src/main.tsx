@@ -6,6 +6,7 @@ import type { InkEngineApi } from './wasm/contract';
 import { loadInkEngineWithInfo } from './wasm/engine';
 import { platform, resolvePlatformInfo, type PlatformInfo } from './platform';
 import { AppMark } from './ui/icons';
+import { confirmAction } from './ui/confirmAction';
 import { copy } from './ui/copy';
 import './styles/app.css';
 
@@ -20,16 +21,16 @@ let booting: Promise<{ store: AppStore; engine: InkEngineApi; platformInfo: Plat
 function boot() {
   if (!booting) {
     booting = (async () => {
-      const [{ engine, kind }, platformInfo] = await Promise.all([loadInkEngineWithInfo(), resolvePlatformInfo()]);
+      const [{ engine, kind, fallbackReason }, platformInfo] = await Promise.all([loadInkEngineWithInfo(), resolvePlatformInfo()]);
       document.documentElement.dataset.runtime = platformInfo.runtime;
       document.documentElement.dataset.os = platformInfo.os;
-      const store = createAppStore(engine, kind);
+      const store = createAppStore(engine, kind, fallbackReason);
       // Desktop: the bound file may have changed since the cached copy was written.
       await store.restoreAutosave(
         platformInfo.supportsNativeFiles
           ? {
               readDiskFile: (path) => platform().readBoardPath(path),
-              confirmOverwriteDraft: (name) => window.confirm(copy.actions.confirmDiskConflict(name)),
+              confirmOverwriteDraft: (name) => confirmAction(copy.actions.confirmDiskConflict(name)),
             }
           : {},
       );

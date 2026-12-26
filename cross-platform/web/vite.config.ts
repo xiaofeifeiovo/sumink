@@ -2,8 +2,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import { buildCommit } from './src/buildCommit';
 import { cacheVersion, versionedServiceWorker } from './src/pwa/buildServiceWorker';
 
 /** pdf.js resource folders the reader needs at runtime (served at `pdfjs/<folder>/…`). */
@@ -75,8 +77,16 @@ function pdfjsAssets(): Plugin {
   };
 }
 
+/** The version and commit 设置 → 关于与诊断 names (`src/buildInfo.ts`); no commit outside a checkout. */
+function buildInfo(): { version: string; commit: string | null } {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const { version } = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')) as { version: string };
+  return { version, commit: buildCommit(here)?.slice(0, 8) ?? null };
+}
+
 export default defineConfig({
   plugins: [react(), pdfjsAssets()],
+  define: { __SUMINK_BUILD__: JSON.stringify(buildInfo()) },
   // Relative base so the PWA can be hosted from any sub-path (GitHub Pages, intranet, file servers).
   base: './',
   build: {
